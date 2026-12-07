@@ -186,6 +186,8 @@ names! {
       /// Changes nothing; taking it succeeds only where `open-url` takes music app and Steam
       /// store links and opens `discord.com/channels` links in Discord.
       AppLinks = "app-links",
+      /// The User Volume slider goes to 400%.
+      VolumeBoost = "volume-boost",
    }
 }
 

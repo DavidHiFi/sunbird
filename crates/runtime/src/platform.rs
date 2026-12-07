@@ -168,6 +168,9 @@ pub enum Tweak {
    /// music app and Steam store links and opens `discord.com/channels` links
    /// in Discord. Refused on builds without that.
    AppLinks,
+   /// The User Volume slider goes to 400%, past the 200% the media engine
+   /// plays.
+   VolumeBoost,
    /// The message hover bar shows this many quick reactions.
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
@@ -210,6 +213,7 @@ impl FromStr for Tweak {
          "commands-in-runtime" => Self::CommandsInRuntime,
          "streamer-mode" => Self::StreamerMode,
          "app-links" => Self::AppLinks,
+         "volume-boost" => Self::VolumeBoost,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);

@@ -316,7 +316,8 @@ impl Platform for Mobile {
          | Tweak::GifPaste
          | Tweak::CommandsInRuntime
          | Tweak::StreamerMode => Err(UiRefusal::NotOnThisPlatform),
-         | Tweak::AppLinks => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::AppLinks
+         | Tweak::VolumeBoost => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 

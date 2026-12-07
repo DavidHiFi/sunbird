@@ -109,6 +109,7 @@ mod toolbar;
 mod typing_dots;
 mod user_link;
 mod user_panel;
+mod user_volume;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
@@ -563,6 +564,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("stereo", || stereo::install(&image, &ix, home));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("streamer_mode", || streamer_mode::install(&ix, home));
+   feature("user_volume", || user_volume::install(&image, &ix, home));
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
@@ -1104,6 +1106,7 @@ impl Platform for Desktop {
          Tweak::CommandsInRuntime => Hold::CommandsInRuntime,
          Tweak::StreamerMode if cfg!(all(target_os = "linux", x86_desktop)) => Hold::StreamerMode,
          Tweak::AppLinks => Hold::AppLinks,
+         Tweak::VolumeBoost => Hold::VolumeBoost,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },

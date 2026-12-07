@@ -66,6 +66,7 @@ members  = [
   "view-icons",
   "view-raw",
   "voice-indicator",
+  "volume-booster",
 ]
 resolver = "3"
 
