@@ -1684,6 +1684,22 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
       .await
       .ok_or("no thread")?
    }
+
+   async fn find_message(accessor: &Accessor<T, Self>, id: u64) -> Option<Resource<Entity>> {
+      let drawn = crate::platform()
+         .and_then(|platform| platform.drawn_message(id))
+         .and_then(|json| serde_json::from_str::<Json>(&json).ok());
+      let message = if let Some(message) = drawn {
+         message
+      } else {
+         let files = crate::state()?.files_dir();
+         off_thread(&owner(accessor), move || crate::store::message(&files, id))
+            .await
+            .flatten()?
+      };
+      let root = Lease::new(&Doc::shared(message), false).root();
+      accessor.with(|mut access| access.get().table.push(root).ok())
+   }
 }
 
 impl http::Host for Guest {

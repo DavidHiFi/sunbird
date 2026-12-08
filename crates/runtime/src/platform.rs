@@ -985,6 +985,12 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Message `id` as JSON, as the client last drew it, for messages its
+   /// cache never stored. `None` sends `stores.find-message` to the cache.
+   fn drawn_message(&self, _id: u64) -> Option<Arc<str>> {
+      None
+   }
+
    /// Asks every visible window for a frame, for a native library drawing
    /// something that moves.
    fn request_frames(&self) {}

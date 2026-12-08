@@ -47,6 +47,9 @@ interface gateway {
 
 /// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.
 interface stores {
+   use types.{snowflake};
+   use entities.{message};
+
    variant cell {
       null,
       integer(s64),
@@ -63,6 +66,9 @@ interface stores {
 
    /// `args` bind to `?` as text.
    sql: async func(query: string, args: list<string>) -> result<rows, string>;
+   /// Message `id` as Discord last drew it in chat, which holds messages the cache never stored,
+   /// else as the cache holds it. Desktop keeps drawn messages while a plugin decorates them.
+   find-message: async func(id: snowflake) -> option<message>;
 }
 
 interface gateway-handler {

@@ -1216,6 +1216,10 @@ impl Platform for Desktop {
       recovery::restart().map_err(LookError::Failed)
    }
 
+   fn drawn_message(&self, id: u64) -> Option<Arc<str>> {
+      rows::json(id)
+   }
+
    fn native_query(&self, what: &str) -> Option<String> {
       #[cfg(target_os = "linux")]
       if let Some(target) = what.strip_prefix("window-input:") {
