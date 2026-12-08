@@ -1,7 +1,8 @@
 //! Native GPUI message accessories (`phoenix.ui.addMessageAccessory`) for
 //! Desktop Phoenix. A detour on `MessageRow::render` wraps the rendered row in
 //! a `Div` with the plugins' lines underneath and an optional tinted accent
-//! bar, and a detour on the body builder recolors the body text for a tint.
+//! bar, and a detour on the body builder recolors the body text for a tint or
+//! a text color.
 
 use std::{
    ffi::c_void,
@@ -36,6 +37,7 @@ use phoenix_sigs::locate::{
    message,
    settings,
 };
+use phoenix_themes::Color;
 
 use crate::{
    cache::{
@@ -97,23 +99,26 @@ type RenderRowFn = unsafe extern "C" fn(
 ) -> *mut RawAnyElement;
 
 /// One rendered plugin message accessory line for Desktop GPUI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderedAccessory {
-   pub priority: i32,
-   pub text:     String,
-   pub color:    Option<u32>,
-   pub tint:     Option<u32>,
+   pub priority:   i32,
+   pub text:       String,
+   pub color:      Option<u32>,
+   pub tint:       Option<u32>,
+   /// Mixed into the body text's own color, its alpha the share. Only the body
+   /// text takes it, and a tint wins over it.
+   pub text_color: Option<u32>,
    /// Discord's own SVG icons with their colors, drawn in place of `text`
    /// where icons can be drawn.
-   pub icons:    Vec<gpui::Icon>,
+   pub icons:      Vec<gpui::Icon>,
    /// Where in a channel row it draws.
-   pub side:     Side,
+   pub side:       Side,
    /// From a `message-header` decorator: drawn after the author's name where
    /// the message has a header, under its content where it has none.
-   pub header:   bool,
+   pub header:     bool,
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
-   pub markup:   Option<Arc<crate::markup::Prepared>>,
+   pub markup:     Option<Arc<crate::markup::Prepared>>,
 }
 
 /// Where a channel decoration draws in its row.
@@ -137,10 +142,35 @@ impl RenderedAccessory {
          text: rendered.text(),
          color: rendered.color(),
          tint: rendered.tint,
+         text_color: None,
          icons: rendered.icons().take(8).filter_map(icon_of).collect(),
          side,
          header: false,
          markup: None,
+      }
+   }
+
+   /// What a wasm decorator at message place `decoration` drew on message
+   /// `message_id`. One at `message-text` only colors the body text, with its
+   /// tint.
+   fn of_message(decoration: Decoration, rendered: &Rendered, message_id: u64) -> Self {
+      match decoration {
+         Decoration::MessageText => {
+            Self {
+               priority: rendered.priority,
+               text_color: rendered.tint,
+               ..Self::default()
+            }
+         },
+         _ => {
+            Self {
+               header: decoration == Decoration::MessageHeader,
+               markup: (decoration == Decoration::MessageContentMarkup)
+                  .then(|| crate::markup::prepare(&rendered.text(), message_id))
+                  .flatten(),
+               ..Self::from_wasm(rendered, Side::Start)
+            }
+         },
       }
    }
 
@@ -235,10 +265,18 @@ pub fn active() -> bool {
    ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
 }
 
+/// The places wasm decorators draw on a message.
+const MESSAGE_PLACES: [Decoration; 4] = [
+   Decoration::MessageContent,
+   Decoration::MessageHeader,
+   Decoration::MessageContentMarkup,
+   Decoration::MessageText,
+];
+
 fn wasm_active() -> bool {
-   phoenix_runtime::wasm_decorates(Decoration::MessageContent)
-      || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
-      || phoenix_runtime::wasm_decorates(Decoration::MessageContentMarkup)
+   MESSAGE_PLACES
+      .into_iter()
+      .any(phoenix_runtime::wasm_decorates)
 }
 
 /// Forgets what was drawn for `message_id`, or for every message, so wasm
@@ -411,26 +449,13 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                         crate::js::ui::render_accessories(&engine, mid, revision)
                      })
                   };
-                  for decoration in [Decoration::MessageContent, Decoration::MessageHeader] {
-                     items.extend(phoenix_runtime::wasm_decorate(decoration, mid).into_iter().map(
-                        |rendered| {
-                           RenderedAccessory {
-                              header: decoration == Decoration::MessageHeader,
-                              ..RenderedAccessory::from_wasm(&rendered, Side::Start)
-                           }
-                        },
-                     ));
+                  for decoration in MESSAGE_PLACES {
+                     items.extend(
+                        phoenix_runtime::wasm_decorate(decoration, mid)
+                           .iter()
+                           .map(|rendered| RenderedAccessory::of_message(decoration, rendered, mid)),
+                     );
                   }
-                  items.extend(
-                     phoenix_runtime::wasm_decorate(Decoration::MessageContentMarkup, mid)
-                        .into_iter()
-                        .map(|rendered| {
-                           RenderedAccessory {
-                              markup: crate::markup::prepare(&rendered.text(), mid),
-                              ..RenderedAccessory::from_wasm(&rendered, Side::Start)
-                           }
-                        }),
-                  );
                   any_visible |= complete(mid, items, revision);
                }
                if any_visible {
@@ -472,9 +497,12 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
       let _ = ensure_worker().send(message_id);
       return None;
    };
-   // The body's tint was read earlier in this render, so a tint needs another.
-   let tinted = items.iter().any(|item| item.tint.is_some());
-   if publish(message_id, items, revision) && tinted {
+   // The body's colors were read earlier in this render, so new ones need
+   // another.
+   let recolors = items
+      .iter()
+      .any(|item| item.tint.is_some() || item.text_color.is_some());
+   if publish(message_id, items, revision) && recolors {
       render.redraw_tint();
    }
    cached()
@@ -516,11 +544,48 @@ pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
    }
 }
 
-/// Fast read-only tint lookup for the body and header detours (called inside
+/// Fast read-only tint lookup for the header detours (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
 pub fn cached_tint(message_id: u64) -> Option<u32> {
    CACHE.read().ok()?.get(message_id)?.shown().iter().rev().find_map(|item| item.tint)
+}
+
+/// How plugins recolor a message's body text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyColor {
+   /// A tint, in place of the text's color.
+   Tint(u32),
+   /// A text color, mixed into the text's color by its alpha.
+   Mix(u32),
+}
+
+impl BodyColor {
+   /// The body text color, as GPUI's `0xRRGGBBAA`, that replaces `own`.
+   fn over(self, own: u32) -> u32 {
+      match self {
+         Self::Tint(argb) => argb_to_rgba(argb),
+         Self::Mix(argb) => {
+            let [r, g, b, share] = argb_to_rgba(argb).to_be_bytes();
+            let own = Color::from_rgba_u32(own);
+            own.mix(Color::rgba(r, g, b, own.a), f32::from(share) / 255.0)
+               .to_rgba_u32()
+         },
+      }
+   }
+}
+
+/// How plugins recolor `message_id`'s body text, for the body detour (called
+/// inside `MessageRow::render`). The last tint wins over every text color.
+fn cached_body_color(message_id: u64) -> Option<BodyColor> {
+   let cache = CACHE.read().ok()?;
+   let items = cache.get(message_id)?.shown();
+   let last = |color: fn(&RenderedAccessory) -> Option<u32>| items.iter().rev().find_map(color);
+   let color = last(|item| item.tint)
+      .map(BodyColor::Tint)
+      .or_else(|| last(|item| item.text_color).map(BodyColor::Mix));
+   drop(cache);
+   color
 }
 
 /// Converts plugin ARGB (`0xAARRGGBB`, with `0x00RRGGBB` treated as opaque)
@@ -726,8 +791,8 @@ unsafe extern "C" fn build_body_detour(
    unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
 }
 
-/// Runs `build` with the body text colors set to the tint of the message
-/// `msg` views, if it has one.
+/// Runs `build` with the body text colors plugins asked for the message
+/// `msg` views, if any.
 ///
 /// # Safety
 ///
@@ -742,14 +807,13 @@ unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl F
    // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
    // decoded from `build_message_body`'s own `message_id` read.
    let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
-   let Some(argb) = (message_id != 0)
-      .then(|| cached_tint(message_id))
+   let Some(color) = (message_id != 0)
+      .then(|| cached_body_color(message_id))
       .flatten()
    else {
       return build();
    };
 
-   let rgba = argb_to_rgba(argb);
    let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
    // SAFETY: `config` lives on `MessageRow::render`'s thread-local stack frame;
    // we temporarily override the two POD `u32` `0xRRGGBBAA` body text color
@@ -760,8 +824,12 @@ unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl F
       let muted_ptr = config.cast::<u8>().add(base_off + ROW_COLORS_MUTED_DELTA);
       let saved_default = default_ptr.cast::<u32>().read_unaligned();
       let saved_muted = muted_ptr.cast::<u32>().read_unaligned();
-      default_ptr.cast::<u32>().write_unaligned(rgba);
-      muted_ptr.cast::<u32>().write_unaligned(rgba);
+      default_ptr
+         .cast::<u32>()
+         .write_unaligned(color.over(saved_default));
+      muted_ptr
+         .cast::<u32>()
+         .write_unaligned(color.over(saved_muted));
       let out = build();
       default_ptr.cast::<u32>().write_unaligned(saved_default);
       muted_ptr.cast::<u32>().write_unaligned(saved_muted);
@@ -1039,6 +1107,20 @@ mod tests {
       assert_eq!(argb_to_rgba(0x8058_65F2), 0x5865_F280);
       assert_eq!(argb_to_rgba(0x00F2_3F43), 0xF23F_43FF);
       assert_eq!(argb_to_rgba(0), 0);
+   }
+
+   #[test]
+   fn text_color_mixes_into_the_theme_text_by_its_alpha() {
+      let theme = 0xDBDE_E1FF;
+      // 0x4D is 30% of 255: each channel moves 30% of the way to red.
+      assert_eq!(BodyColor::Mix(0x4DFF_0000).over(theme), 0xE69B_9DFF);
+      assert_eq!(BodyColor::Mix(0xFFFF_0000).over(theme), 0xFF00_00FF);
+      // No alpha counts as opaque, as for every plugin color.
+      assert_eq!(BodyColor::Mix(0x00FF_0000).over(theme), 0xFF00_00FF);
+      // The text keeps its own alpha.
+      assert_eq!(BodyColor::Mix(0xFF00_FF00).over(0x1020_3080), 0x00FF_0080);
+      // A tint ignores the theme's color.
+      assert_eq!(BodyColor::Tint(0xFF00_FF00).over(theme), 0x00FF_00FF);
    }
 }
 

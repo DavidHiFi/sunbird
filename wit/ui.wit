@@ -233,7 +233,8 @@ interface ui {
    /// other places join them into one run.
    record rendered {
       pieces: list<piece>,
-      /// Under a message's content, also the color of its author and text.
+      /// Under a message's content, also the color of its author and text. At `message-text`,
+      /// mixed into the body text's own color with its alpha as the share.
       tint: option<argb>,
    }
 

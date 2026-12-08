@@ -208,6 +208,7 @@ fn parse_rendered(
          text,
          color: None,
          tint: None,
+         text_color: None,
          icons: Vec::new(),
          side: Side::Start,
          header: false,
@@ -230,8 +231,13 @@ fn parse_rendered(
          .ok()
          .flatten()
          .map(to_argb);
+      let text_color = obj
+         .get::<_, Option<f64>>("textColor")
+         .ok()
+         .flatten()
+         .map(to_argb);
       let icons = parse_icons(obj, may_load);
-      if text.is_empty() && tint.is_none() && icons.is_empty() {
+      if text.is_empty() && tint.is_none() && text_color.is_none() && icons.is_empty() {
          return None;
       }
       let markup = message
@@ -242,6 +248,7 @@ fn parse_rendered(
          text,
          color,
          tint,
+         text_color,
          icons,
          side: Side::Start,
          header: false,

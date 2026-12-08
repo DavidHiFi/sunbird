@@ -212,6 +212,9 @@ pub enum Decoration {
    MessageContent,
    /// After a message's timestamp, by message id.
    MessageHeader,
+   /// A message's body text, which a decorator's tint mixes into, by message
+   /// id.
+   MessageText,
    /// After a name in the member and DM lists, by user id.
    MemberName,
    /// After the author's name in message headers, by user id.

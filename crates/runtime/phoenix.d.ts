@@ -1443,6 +1443,8 @@ declare namespace Phoenix {
 
   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
+  /// `textColor` (32-bit ARGB) mixes into the message's body text color alone, its alpha the
+  /// share, on Desktop Phoenix; `tint` wins over it.
   /// `icons` are drawn in place of `text` where the client can draw them (member and header
   /// decorations), and `text` shows everywhere else. With `markup`, a message accessory's `text`
   /// is Discord markup (mentions, emojis, `<t:...>` timestamps and markdown) drawn like a message
@@ -1450,7 +1452,14 @@ declare namespace Phoenix {
   /// and runtimes without it show the text as it is.
   type Rendered =
     | string
-    | { text?: string; color?: number; tint?: number; icons?: RenderedIcon[]; markup?: boolean }
+    | {
+        text?: string;
+        color?: number;
+        tint?: number;
+        textColor?: number;
+        icons?: RenderedIcon[];
+        markup?: boolean;
+      }
     | null
     | undefined
     | false;

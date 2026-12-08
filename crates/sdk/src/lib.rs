@@ -242,6 +242,10 @@ names! {
       MessageContentMarkup = "message-content-markup",
       /// After a message's timestamp, on phones. Desktop draws it under the content.
       MessageHeader = "message-header",
+      /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
+      /// tint mixes into the text's own color with its alpha as the share, and the author's name
+      /// keeps its color.
+      MessageText = "message-text",
       /// After a name in the member and DM lists. The id is the user's.
       MemberName = "member-name",
       /// After the author's name in message headers. The id is the user's.

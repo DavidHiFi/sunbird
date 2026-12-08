@@ -1718,7 +1718,8 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
    match decoration {
       Decoration::MessageContent
       | Decoration::MessageHeader
-      | Decoration::MessageContentMarkup => accessories::redecorate(id),
+      | Decoration::MessageContentMarkup
+      | Decoration::MessageText => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},
       Decoration::MemberName
