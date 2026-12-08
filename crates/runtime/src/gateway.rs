@@ -343,10 +343,8 @@ pub fn observe_send(frame_json: &str) -> SendAction {
       return js;
    }
    after_js_send(js, frame_json, |frame| {
-      IN_JS.set(true);
-      let action = crate::wasm::imports::intercept_gateway_send(&wasm, op, frame);
-      IN_JS.set(false);
-      action
+      guarded(|| crate::wasm::imports::intercept_gateway_send(&wasm, op, frame))
+         .unwrap_or(SendAction::Pass)
    })
 }
 
@@ -675,10 +673,8 @@ fn wasm_before(
       Before::Replace(json) => Some(json),
    };
    let rewritten = if wasm {
-      IN_JS.set(true);
-      let rewritten = crate::wasm::imports::before(id, name, js.as_deref().unwrap_or(data));
-      IN_JS.set(false);
-      rewritten
+      guarded(|| crate::wasm::imports::before(id, name, js.as_deref().unwrap_or(data)))
+         .unwrap_or(Rewritten::Kept(None))
    } else {
       Rewritten::Kept(None)
    };
@@ -707,9 +703,7 @@ fn after_all(
       run_js(state, |engine| engine.after(id, name, data, ok));
    }
    if Owner::Wasm.among(owners) {
-      IN_JS.set(true);
-      crate::wasm::imports::after(id, name, data, parsed);
-      IN_JS.set(false);
+      guarded(|| crate::wasm::imports::after(id, name, data, parsed));
    }
 }
 
@@ -859,32 +853,30 @@ unsafe fn text<'a>(raw: RawStr) -> Option<&'a str> {
 }
 
 /// Runs `work` on the engine, logging JS errors and panics instead of unwinding
-/// into the host. Nested gateway calls made while JS runs go straight to the
-/// original.
+/// into the host.
 fn run_js<T>(
    state: &State,
    work: impl FnOnce(&mut crate::js::Engine) -> Result<T, Error>,
 ) -> Option<T> {
-   IN_JS.set(true);
-   let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+   let outcome = guarded(|| {
       let mut engine = state
          .js
          .lock()
          .unwrap_or_else(std::sync::PoisonError::into_inner);
       work(&mut engine)
-   }));
+   })?;
+   outcome.inspect_err(|err| log::error!("{err}")).ok()
+}
+
+/// Runs a plugin hook, logging a panic instead of unwinding into the host.
+/// Nested gateway calls made while it runs go straight to the original.
+fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
+   IN_JS.set(true);
+   let outcome = panic::catch_unwind(AssertUnwindSafe(work));
    IN_JS.set(false);
-   match outcome {
-      Ok(Ok(value)) => Some(value),
-      Ok(Err(err)) => {
-         log::error!("{err}");
-         None
-      },
-      Err(_) => {
-         log::error!("a gateway hook panicked, the event went through unmodified");
-         None
-      },
-   }
+   outcome
+      .inspect_err(|_| log::error!("a gateway hook panicked, the event went through unmodified"))
+      .ok()
 }
 
 #[cfg(test)]
@@ -923,6 +915,16 @@ mod tests {
          SendAction::Replace(edited.to_owned())
       });
       assert_eq!(action, SendAction::Replace(edited.to_owned()));
+   }
+
+   #[test]
+   fn a_panicking_hook_leaves_later_hooks_running() {
+      assert_eq!(
+         guarded(|| -> SendAction { panic!("plugin host call") }),
+         None
+      );
+      assert!(!IN_JS.get(), "later hooks on this thread are not skipped");
+      assert_eq!(guarded(|| IN_JS.get()), Some(true));
    }
 
    #[test]
