@@ -65,7 +65,12 @@ use crate::{
       Authorization,
       RequestAction,
    },
-   gateway::Owner,
+   gateway::{
+      Owner,
+      SendAction,
+      SendHandler,
+      WasmSend,
+   },
    permissions::{
       Links,
       Permission,
@@ -81,6 +86,7 @@ use crate::{
       actions,
       bindings::{
          exports::sunbird::plugin::{
+            gateway_send_handler::Verdict as FrameVerdict,
             messages_handler::Verdict as SendVerdict,
             rewrite_handler::Verdict,
             ui_handler::Event as UiEvent,
@@ -89,6 +95,7 @@ use crate::{
             discord,
             discord_write,
             gateway,
+            gateway_send,
             host,
             http,
             log as guest_log,
@@ -1055,6 +1062,96 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
       }
    }
    Some(current)
+}
+
+pub struct GatewaySendHook {
+   id: u64,
+}
+
+impl Drop for GatewaySendHook {
+   fn drop(&mut self) {
+      crate::gateway::unregister_send_hook(self.id);
+   }
+}
+
+impl gateway_send::Host for Guest {
+   fn intercept(
+      &mut self,
+      tag: u32,
+      op: u32,
+   ) -> wasmtime::Result<Result<Resource<GatewaySendHook>, gateway_send::SendError>> {
+      let handler = SendHandler::Wasm {
+         session: self.session.clone(),
+         tag,
+      };
+      let Ok(id) = crate::gateway::register_send_hook(&self.plugin.name, op, handler) else {
+         return Ok(Err(gateway_send::SendError::Refused));
+      };
+      Ok(Ok(self.table.push(GatewaySendHook { id })?))
+   }
+}
+
+impl gateway_send::HostSendHook for Guest {
+   fn drop(&mut self, hook: Resource<GatewaySendHook>) -> wasmtime::Result<()> {
+      self.table.delete(hook)?;
+      Ok(())
+   }
+}
+
+/// Runs the wasm send hooks `hooks` on `frame`, a gateway frame with opcode
+/// `op` the client is about to send.
+#[must_use]
+pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -> SendAction {
+   thread_send(frame, hooks, |hook, d| {
+      if !crate::gateway::send_hook_registered(hook.id) {
+         return None;
+      }
+      let session = hook.session.upgrade()?;
+      session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.gateway_send.as_ref() else {
+            return Ok(FrameVerdict::Keep);
+         };
+         handler.call_on_send(accessor, hook.tag, op, d).await
+      })
+   })
+}
+
+/// `frame` after each of `hooks` in turn, where `call` runs one on the frame's
+/// `d` as the hooks before it left it, and `None` (a gone or trapped store)
+/// keeps the frame.
+fn thread_send(
+   frame: &str,
+   hooks: &[WasmSend],
+   mut call: impl FnMut(&WasmSend, String) -> Option<FrameVerdict>,
+) -> SendAction {
+   let Ok(mut fields) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(frame) else {
+      return SendAction::Pass;
+   };
+   let mut changed = false;
+   for hook in hooks {
+      let d = fields.get("d").map_or("null", |d| d.get()).to_owned();
+      match call(hook, d) {
+         Some(FrameVerdict::Drop) => return SendAction::Drop,
+         Some(FrameVerdict::Replace(d))
+            if fields.get("d").is_some_and(|current| current.get() == d) => {},
+         Some(FrameVerdict::Replace(d)) => {
+            if let Ok(d) = RawValue::from_string(d) {
+               fields.insert("d".to_owned(), d);
+               changed = true;
+            } else {
+               log::warn!(
+                  "[{}] a gateway send hook's `d` is not JSON, frame kept",
+                  hook.plugin
+               );
+            }
+         },
+         Some(FrameVerdict::Keep) | None => {},
+      }
+   }
+   if !changed {
+      return SendAction::Pass;
+   }
+   serde_json::to_string(&fields).map_or(SendAction::Pass, SendAction::Replace)
 }
 
 /// Paths whose bodies carry passwords, MFA codes and tokens.
@@ -2634,14 +2731,21 @@ mod tests {
 
    use super::{
       Draft,
+      FrameVerdict,
+      GatewaySendHook,
       Json,
       Lease,
       Links,
       PanelButtonId,
       Permissions,
+      SendAction,
+      SendHandler,
       Vouched,
+      WasmSend,
+      Weak,
       button_ids,
       remember,
+      thread_send,
       written,
    };
 
@@ -2798,5 +2902,114 @@ mod tests {
          button_ids(&[5, 0, 0], &ids(&[(0, 101), (0, 107)]), &mut fresh),
          ids(&[(5, 105), (0, 101), (0, 107)])
       );
+   }
+
+   fn hook(plugin: &str) -> WasmSend {
+      WasmSend {
+         id:      0,
+         plugin:  plugin.to_owned(),
+         session: Weak::new(),
+         tag:     0,
+      }
+   }
+
+   fn frame_d(action: &SendAction) -> Json {
+      let SendAction::Replace(frame) = action else {
+         panic!("expected a replaced frame, got {action:?}");
+      };
+      serde_json::from_str::<Json>(frame).unwrap()
+   }
+
+   #[test]
+   fn wasm_send_hooks_thread_the_frame_in_order() {
+      let frame = r#"{"op":3,"d":{"status":"online","afk":false},"s":null}"#;
+      let hooks = [hook("first"), hook("bad"), hook("last")];
+      let mut seen = Vec::new();
+      let action = thread_send(frame, &hooks, |hook, d| {
+         seen.push((hook.plugin.clone(), d));
+         Some(match hook.plugin.as_str() {
+            "first" => FrameVerdict::Replace(r#"{"status":"idle","afk":true}"#.to_owned()),
+            "bad" => FrameVerdict::Replace("{not json".to_owned()),
+            _ => FrameVerdict::Keep,
+         })
+      });
+      let after_first = r#"{"status":"idle","afk":true}"#;
+      assert_eq!(
+         seen,
+         [
+            (
+               "first".to_owned(),
+               r#"{"status":"online","afk":false}"#.to_owned()
+            ),
+            ("bad".to_owned(), after_first.to_owned()),
+            ("last".to_owned(), after_first.to_owned()),
+         ],
+         "each hook sees the `d` the hooks before it left, and bad JSON changes nothing"
+      );
+      let sent = frame_d(&action);
+      assert_eq!(sent["op"], 3, "other fields stay");
+      assert_eq!(sent["s"], Json::Null, "other fields stay");
+      assert_eq!(
+         sent["d"],
+         serde_json::from_str::<Json>(after_first).unwrap()
+      );
+   }
+
+   #[test]
+   fn a_dropping_wasm_send_hook_ends_the_frame() {
+      let mut called = Vec::new();
+      let hooks = [hook("rewrites"), hook("drops"), hook("never")];
+      let action = thread_send(r#"{"op":4,"d":{}}"#, &hooks, |hook, _| {
+         called.push(hook.plugin.clone());
+         Some(match hook.plugin.as_str() {
+            "rewrites" => FrameVerdict::Replace("{\"self_mute\":true}".to_owned()),
+            "drops" => FrameVerdict::Drop,
+            _ => FrameVerdict::Keep,
+         })
+      });
+      assert_eq!(action, SendAction::Drop);
+      assert_eq!(called, ["rewrites", "drops"]);
+   }
+
+   #[test]
+   fn kept_and_unreachable_wasm_send_hooks_pass_the_frame() {
+      let hooks = [hook("keeps"), hook("gone")];
+      let action = thread_send(r#"{"op":3,"d":null}"#, &hooks, |hook, d| {
+         assert_eq!(d, "null");
+         (hook.plugin == "keeps").then_some(FrameVerdict::Keep)
+      });
+      assert_eq!(action, SendAction::Pass);
+      let unchanged = thread_send(r#"{"op":3}"#, &hooks, |_, d| Some(FrameVerdict::Replace(d)));
+      assert_eq!(
+         frame_d(&unchanged)["d"],
+         Json::Null,
+         "a frame without `d` gets the one set"
+      );
+      let same = thread_send(r#"{"op":1,"d":42}"#, &hooks, |_, d| Some(FrameVerdict::Replace(d)));
+      assert_eq!(same, SendAction::Pass, "an identical `d` leaves the frame as it was");
+   }
+
+   #[test]
+   fn dropping_a_gateway_send_hook_unhooks_it() {
+      const OP: u32 = 9101;
+      let mut table = wasmtime::component::ResourceTable::new();
+      for _ in 0..2 {
+         let handler = SendHandler::Wasm {
+            session: Weak::new(),
+            tag:     7,
+         };
+         let id = crate::gateway::register_send_hook("dropper", OP, handler).unwrap();
+         table.push(GatewaySendHook { id }).unwrap();
+      }
+      let one = crate::gateway::matching_send_hooks(OP);
+      assert_eq!(one.wasm.len(), 2);
+      assert!(
+         one.wasm
+            .iter()
+            .all(|hook| hook.tag == 7 && hook.plugin == "dropper")
+      );
+      // A store dropped after a trap or a stop drops its table.
+      drop(table);
+      assert!(crate::gateway::matching_send_hooks(OP).wasm.is_empty());
    }
 }

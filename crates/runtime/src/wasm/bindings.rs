@@ -5,6 +5,7 @@ wasmtime::component::bindgen!({
    imports: {
       "sunbird:plugin/entities.[method]message.json": trappable,
       "sunbird:plugin/gateway.[method]payload.json": trappable,
+      "sunbird:plugin/gateway-send.intercept": trappable,
       "sunbird:plugin/messages.hook-send": trappable,
       "sunbird:plugin/messages.hook-emoji-picks": trappable,
       "sunbird:plugin/messages.hook-sticker-picks": trappable,
@@ -26,6 +27,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/gateway.payload": crate::wasm::imports::Payload,
       "sunbird:plugin/json.value": crate::wasm::entities::Entity,
       "sunbird:plugin/gateway.subscription": crate::wasm::imports::Subscription,
+      "sunbird:plugin/gateway-send.send-hook": crate::wasm::imports::GatewaySendHook,
       "sunbird:plugin/messages.pick-hook": crate::wasm::picks::PickHook,
       "sunbird:plugin/messages.send-hook": crate::wasm::imports::SendHook,
       "sunbird:plugin/regex.pattern": crate::wasm::regex::Pattern,

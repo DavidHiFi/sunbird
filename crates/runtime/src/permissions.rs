@@ -30,8 +30,8 @@ use crate::banner;
 #[derive(Debug, flub::Error)]
 pub enum PermissionError {
    #[error(
-      "@permissions: {0} is not one of gateway, rewrite, discord, discord-read, discord-write, \
-       http, messages, hooks, native"
+      "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
+       discord-write, http, messages, hooks, native"
    )]
    Unknown(String),
 }
@@ -43,6 +43,9 @@ pub enum Permission {
    Gateway,
    /// Changing or dropping gateway events before Discord handles them.
    Rewrite,
+   /// Changing or dropping the gateway frames the client sends, like presence
+   /// and voice state.
+   GatewaySend,
    /// Discord API reads as the user, and seeing the client's own requests.
    DiscordRead,
    /// Discord API writes as the user, and changing the client's requests and
@@ -52,8 +55,7 @@ pub enum Permission {
    Http,
    /// Reading and rewriting message and composer text.
    Messages,
-   /// Host modules, the raw view tree and outgoing gateway frames. Implies the
-   /// rest but `Native`.
+   /// Host modules and the raw view tree. Implies the rest but `Native`.
    Hooks,
    /// `phoenix.native` and the plugin's own native library, which reaches
    /// anything. Granted only once the user accepts it (`crate::native`).
@@ -66,6 +68,7 @@ impl Permission {
       match self {
          Self::Gateway => "Gateway events",
          Self::Rewrite => "Event rewrites",
+         Self::GatewaySend => "Gateway sends",
          Self::DiscordRead => "Discord API reads",
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
@@ -80,6 +83,7 @@ impl Permission {
       match self {
          Self::Gateway => "every event and the message cache",
          Self::Rewrite => "change or drop events",
+         Self::GatewaySend => "change or drop what Discord sends, like presence and voice",
          Self::DiscordRead => "read anything as you",
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
@@ -95,6 +99,7 @@ impl fmt::Display for Permission {
       formatter.write_str(match self {
          Self::Gateway => "gateway",
          Self::Rewrite => "rewrite",
+         Self::GatewaySend => "gateway-send",
          Self::DiscordRead => "discord-read",
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
@@ -112,6 +117,7 @@ impl FromStr for Permission {
       match name {
          "gateway" => Ok(Self::Gateway),
          "rewrite" => Ok(Self::Rewrite),
+         "gateway-send" => Ok(Self::GatewaySend),
          "discord-read" => Ok(Self::DiscordRead),
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
@@ -601,6 +607,18 @@ mod tests {
          );
       }
       assert!(Permissions::Console.points_anywhere());
+   }
+
+   #[test]
+   fn gateway_sends_come_with_hooks_and_reach_nothing_else() {
+      let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
+      assert!(hooks.allows(Permission::GatewaySend));
+      let sends: Permissions = "// @permissions gateway-send".parse().unwrap();
+      assert!(sends.allows(Permission::GatewaySend));
+      assert!(!sends.allows(Permission::Http));
+      assert!(!sends.allows(Permission::Hooks));
+      let legacy: Permissions = "// @permissions gateway".parse().unwrap();
+      assert!(!legacy.allows(Permission::GatewaySend));
    }
 
    #[test]
