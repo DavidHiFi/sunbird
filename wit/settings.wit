@@ -56,6 +56,10 @@ interface settings {
    /// Calling it again replaces the page.
    define: func(specs: list<spec>);
    get: func(key: string) -> value;
+   /// Saves `value` as setting `key`, as if the user picked it, without calling `on-change`;
+   /// `none` puts the default back. False when `key` isn't defined or `value` doesn't fit its
+   /// kind: a switch takes a switch, a select one of its options, and text at most 64 KiB.
+   set: func(key: string, value: value) -> bool;
 }
 
 interface settings-handler {

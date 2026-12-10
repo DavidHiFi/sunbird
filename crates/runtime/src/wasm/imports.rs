@@ -19,6 +19,7 @@ use std::{
       PoisonError,
       Weak,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -419,6 +420,33 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
    }
 }
 
+/// The most bytes a plugin may save in a text setting itself.
+const SETTING_TEXT_MOST: usize = 64 << 10;
+
+/// What `settings.set` saves for `value` in a setting of `kind`, or `None`
+/// when it doesn't fit.
+fn chosen_for(kind: &settings::Kind, value: settings::Value) -> Option<Chosen> {
+   match (kind, value) {
+      (settings::Kind::Switch(_), settings::Value::Switch(on)) => Some(Chosen::Switch(on)),
+      (
+         settings::Kind::Text(_) | settings::Kind::Multiline(_) | settings::Kind::Secret(_),
+         settings::Value::Text(text),
+      ) if text.len() <= SETTING_TEXT_MOST => Some(Chosen::Text(text)),
+      (settings::Kind::Select(select), settings::Value::Text(text))
+         if select.options.iter().any(|option| option.value == text) =>
+      {
+         Some(Chosen::Text(text))
+      },
+      (settings::Kind::Number(_), settings::Value::Number(number)) if number.is_finite() => {
+         Some(Chosen::Number(number))
+      },
+      _ => None,
+   }
+}
+
+/// Set while a thread is on its way to save settings a plugin set itself.
+static SAVING_SETTINGS: AtomicBool = AtomicBool::new(false);
+
 /// The setting as the platform's settings page shows it.
 #[must_use]
 pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
@@ -492,6 +520,41 @@ impl settings::Host for Guest {
          Control::Number(number) => settings::Value::Number(number),
          Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
       }
+   }
+
+   fn set(&mut self, key: String, value: settings::Value) -> bool {
+      let Some(kind) = lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.key == key)
+         .map(|spec| spec.kind.clone())
+      else {
+         return false;
+      };
+      if matches!(value, settings::Value::None) {
+         lock(&self.plugin.chosen).remove(&key);
+      } else {
+         let Some(chosen) = chosen_for(&kind, value) else {
+            return false;
+         };
+         lock(&self.plugin.chosen).insert(key, chosen);
+      }
+      self.sync_holds();
+      // Saving takes the JS engine, which may be waiting on this plugin, so
+      // it happens on its own thread, one at a time; one already on its way
+      // saves this change too.
+      if !SAVING_SETTINGS.swap(true, Ordering::AcqRel) {
+         let spawned = std::thread::Builder::new()
+            .name("sunbird-wasm-settings".to_owned())
+            .spawn(|| {
+               SAVING_SETTINGS.store(false, Ordering::Release);
+               crate::save_choices();
+               crate::refresh_settings();
+            });
+         if spawned.is_err() {
+            SAVING_SETTINGS.store(false, Ordering::Release);
+         }
+      }
+      true
    }
 }
 
@@ -2777,6 +2840,36 @@ mod tests {
       remember,
       written,
    };
+
+   #[test]
+   fn plugins_set_only_values_that_fit_the_setting() {
+      use super::{
+         Chosen,
+         SETTING_TEXT_MOST,
+         chosen_for,
+         settings::{
+            Choice,
+            Kind,
+            Select,
+            SwitchSpec,
+            Value,
+         },
+      };
+      let switch = Kind::Switch(SwitchSpec { default: false, holds: None });
+      let select = Kind::Select(Select {
+         options: vec![Choice { value: "a".to_owned(), label: "A".to_owned() }],
+         default: "a".to_owned(),
+      });
+      let text = |len: usize| Value::Text("x".repeat(len));
+      assert!(matches!(chosen_for(&switch, Value::Switch(true)), Some(Chosen::Switch(true))));
+      assert!(chosen_for(&switch, Value::Number(1.0)).is_none());
+      assert!(matches!(chosen_for(&select, Value::Text("a".to_owned())), Some(Chosen::Text(_))));
+      assert!(chosen_for(&select, Value::Text("b".to_owned())).is_none());
+      assert!(chosen_for(&Kind::Multiline(String::new()), text(SETTING_TEXT_MOST)).is_some());
+      assert!(chosen_for(&Kind::Text(String::new()), text(SETTING_TEXT_MOST + 1)).is_none());
+      assert!(chosen_for(&Kind::Number(0.0), Value::Number(f64::NAN)).is_none());
+      assert!(chosen_for(&Kind::Button(None), Value::Text(String::new())).is_none());
+   }
 
    #[test]
    fn save_names_keep_only_a_windows_file_name() {
