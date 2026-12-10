@@ -34,6 +34,7 @@ use crate::wasm::{
       MessageFlags,
       StickerFormat,
       StickerItem,
+      UserFlags,
    },
 };
 
@@ -419,6 +420,13 @@ impl entities::HostUser for Guest {
          .unwrap_or(false)
    }
 
+   fn flags(&mut self, user: Resource<Entity>) -> UserFlags {
+      self
+         .with_entity(&user, |user| user.read(|json| Some(user_flags(json))))
+         .flatten()
+         .unwrap_or_else(UserFlags::empty)
+   }
+
    fn drop(&mut self, user: Resource<Entity>) -> wasmtime::Result<()> {
       self.drop_entity(user)
    }
@@ -558,6 +566,33 @@ const ATTACHMENT_BITS: [(AttachmentFlags, u64); 8] = [
    (AttachmentFlags::CONTAINS_GORE_CONTENT, 1 << 6),
    (AttachmentFlags::CONTAINS_SELF_HARM_CONTENT, 1 << 7),
 ];
+
+const USER_BITS: [(UserFlags, u64); 15] = [
+   (UserFlags::STAFF, 1 << 0),
+   (UserFlags::PARTNER, 1 << 1),
+   (UserFlags::HYPESQUAD, 1 << 2),
+   (UserFlags::BUG_HUNTER_LEVEL_1, 1 << 3),
+   (UserFlags::HYPESQUAD_ONLINE_HOUSE_1, 1 << 6),
+   (UserFlags::HYPESQUAD_ONLINE_HOUSE_2, 1 << 7),
+   (UserFlags::HYPESQUAD_ONLINE_HOUSE_3, 1 << 8),
+   (UserFlags::PREMIUM_EARLY_SUPPORTER, 1 << 9),
+   (UserFlags::TEAM_PSEUDO_USER, 1 << 10),
+   (UserFlags::BUG_HUNTER_LEVEL_2, 1 << 14),
+   (UserFlags::VERIFIED_BOT, 1 << 16),
+   (UserFlags::VERIFIED_DEVELOPER, 1 << 17),
+   (UserFlags::CERTIFIED_MODERATOR, 1 << 18),
+   (UserFlags::BOT_HTTP_INTERACTIONS, 1 << 19),
+   (UserFlags::ACTIVE_DEVELOPER, 1 << 22),
+];
+
+/// A user object's badges. Gateway users carry `public_flags`, and the signed-in user `flags`.
+fn user_flags(user: &Json) -> UserFlags {
+   let raw = ["public_flags", "flags"]
+      .iter()
+      .find_map(|key| user.get(key)?.as_u64())
+      .unwrap_or(0);
+   decode_flags(raw, UserFlags::empty(), &USER_BITS)
+}
 
 fn decode_flags<F: Copy + BitOr<Output = F>>(raw: u64, none: F, bits: &[(F, u64)]) -> F {
    bits
@@ -978,4 +1013,24 @@ fn sticker_item(item: &Json) -> Option<StickerItem> {
       name: item.get("name")?.as_str()?.to_owned(),
       format,
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use serde_json::json;
+
+   use super::*;
+
+   #[test]
+   fn user_flags_read_public_flags_then_flags() {
+      let staff_partner = json!({ "public_flags": 3, "flags": 1 << 22 });
+      assert_eq!(user_flags(&staff_partner), UserFlags::STAFF | UserFlags::PARTNER);
+      let developer = json!({ "flags": (1 << 22) | (1 << 17) | (1 << 30) });
+      assert_eq!(
+         user_flags(&developer),
+         UserFlags::ACTIVE_DEVELOPER | UserFlags::VERIFIED_DEVELOPER
+      );
+      assert_eq!(user_flags(&json!({ "public_flags": "1" })), UserFlags::empty());
+      assert_eq!(user_flags(&json!({})), UserFlags::empty());
+   }
 }
