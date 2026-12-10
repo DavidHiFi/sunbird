@@ -68,6 +68,11 @@ pub trait DesktopOs {
    fn set_app_icon(_png: Option<&[u8]>) -> Result<(), phoenix_runtime::UiRefusal> {
       Err(phoenix_runtime::UiRefusal::NotOnThisPlatform)
    }
+
+   /// Plays `wav` in place of the last sound, or stops it without one.
+   fn play_sound(_wav: Option<Vec<u8>>) -> Result<(), phoenix_runtime::UiRefusal> {
+      Err(phoenix_runtime::UiRefusal::NotOnThisPlatform)
+   }
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -202,6 +207,15 @@ mod windows {
       fn GetSystemMetrics(index: i32) -> i32;
    }
 
+   #[link(name = "winmm")]
+   unsafe extern "system" {
+      fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
+   }
+
+   /// The WAV `play_sound` is playing, which Windows reads from until it ends
+   /// or the next `PlaySoundW` stops it.
+   static SOUND: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
    pub struct Windows;
 
    impl DesktopOs for Windows {
@@ -311,6 +325,27 @@ mod windows {
             }
          }
          Ok(())
+      }
+
+      fn play_sound(wav: Option<Vec<u8>>) -> Result<(), phoenix_runtime::UiRefusal> {
+         const SND_ASYNC: u32 = 0x0001;
+         const SND_NODEFAULT: u32 = 0x0002;
+         const SND_MEMORY: u32 = 0x0004;
+         let mut current = SOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+         let played = wav.as_ref().map_or_else(
+            // SAFETY: a null sound only stops the one playing.
+            || unsafe { PlaySoundW(std::ptr::null(), 0, 0) },
+            // SAFETY: a whole WAV file the caller checked, kept alive in
+            // `SOUND` until the next call stops it.
+            |wav| unsafe {
+               PlaySoundW(wav.as_ptr().cast(), 0, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)
+            },
+         );
+         // The old WAV stays alive until the call above has stopped it.
+         let old = std::mem::replace(&mut *current, wav.filter(|_| played != 0));
+         drop(current);
+         drop(old);
+         if played != 0 { Ok(()) } else { Err(phoenix_runtime::UiRefusal::Failed) }
       }
 
       fn hung() -> bool {

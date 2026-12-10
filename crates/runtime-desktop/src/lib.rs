@@ -1269,6 +1269,10 @@ impl Platform for Desktop {
       Os::set_app_icon(png)
    }
 
+   fn play_sound(&self, wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
+      Os::play_sound(wav)
+   }
+
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       ctx.store_userdata(js::Desktop::default())
          .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;

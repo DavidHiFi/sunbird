@@ -400,6 +400,10 @@ interface ui {
    /// Shows `png` (a PNG of at most 1 MiB) as the icon of Discord's open windows and their
    /// taskbar buttons, or Discord's own again without one. Desktop on Windows only.
    set-app-icon: func(png: option<list<u8>>) -> result<_, ui-error>;
+   /// Plays `wav` (a WAV file of at most 4 MiB) at `volume` percent, from 0 to 100, through the
+   /// default output device, cutting off the last sound any plugin played; without `wav`, stops
+   /// that sound. A volume under 100 needs PCM or float samples. Desktop on Windows only.
+   play-sound: func(wav: option<list<u8>>, volume: u8) -> result<_, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;

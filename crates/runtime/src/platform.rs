@@ -939,6 +939,13 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Plays `wav` through the default output device in place of the last
+   /// sound, or stops that sound without one. Returns once playback starts.
+   /// Callers have checked it is a WAV of at most [`crate::wav::MOST`] bytes.
+   fn play_sound(&self, _wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Holds `tweak` for plugin `plugin`.
    fn take(&self, _plugin: &str, _tweak: Tweak) -> Result<Holding, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)

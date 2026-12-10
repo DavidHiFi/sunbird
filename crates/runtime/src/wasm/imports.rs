@@ -2636,6 +2636,23 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn play_sound(&mut self, wav: Option<Vec<u8>>, volume: u8) -> Result<(), ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let wav = match wav {
+         Some(mut wav) => {
+            if volume > 100 || !crate::wav::check(&wav) {
+               return Err(ui::UiError::Invalid);
+            }
+            if volume < 100 && !crate::wav::scale(&mut wav, volume) {
+               return Err(ui::UiError::Invalid);
+            }
+            Some(wav)
+         },
+         None => None,
+      };
+      platform.play_sound(wav).map_err(refusal)
+   }
+
    fn toast(&mut self, text: String) {
       crate::toast(&text);
    }
