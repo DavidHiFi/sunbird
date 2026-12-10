@@ -388,6 +388,10 @@ interface ui {
    /// with the text and up to three buttons, the first the main one. The index picked, or
    /// `none` when dismissed.
    choose: async func(title: option<string>, message: option<string>, options: list<choice>) -> option<u32>;
+   /// Asks where to save `bytes` (at most 256 MiB) with Windows' Save dialog, suggesting `name`,
+   /// and writes them there. False when the user cancels. `name` loses any folders and
+   /// characters Windows refuses, and must keep at least one. Desktop on Windows only.
+   save-file: async func(name: string, bytes: list<u8>) -> result<bool, ui-error>;
 
    /// The channel open on screen, which composer and header buttons act on.
    current-place: func() -> place;

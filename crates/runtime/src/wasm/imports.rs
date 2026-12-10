@@ -737,6 +737,23 @@ fn subject(json: &Json) -> Option<u64> {
       .or_else(|| snowflake(json.get("user_id")))
 }
 
+/// The most bytes a plugin may hand `save-file`.
+pub(crate) const SAVE_MOST: usize = 256 << 20;
+
+/// `name` as a file name to suggest: its last path part without characters
+/// Windows refuses or trailing dots and spaces, cut to 200 characters.
+/// `None` when nothing is left.
+pub(crate) fn save_name(name: &str) -> Option<String> {
+   let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+   let name: String = name
+      .chars()
+      .filter(|&c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+      .take(200)
+      .collect();
+   let name = name.trim_end_matches(['.', ' ']).trim_start();
+   (!name.is_empty()).then(|| name.to_owned())
+}
+
 /// The largest app icon a plugin may hand over, in bytes.
 const APP_ICON_MOST: usize = 1 << 20;
 
@@ -2760,6 +2777,19 @@ mod tests {
       remember,
       written,
    };
+
+   #[test]
+   fn save_names_keep_only_a_windows_file_name() {
+      use super::save_name;
+      assert_eq!(save_name("export.json").as_deref(), Some("export.json"));
+      assert_eq!(save_name("../../Windows/evil.dll").as_deref(), Some("evil.dll"));
+      assert_eq!(save_name("C:\\Users\\x\\a<b>?.txt").as_deref(), Some("ab.txt"));
+      assert_eq!(save_name(" chat log. . ").as_deref(), Some("chat log"));
+      assert_eq!(save_name("nul\u{0}\u{7}x").as_deref(), Some("nulx"));
+      assert_eq!(save_name("folder/"), None);
+      assert_eq!(save_name("..."), None);
+      assert_eq!(save_name(&"a".repeat(500)).map(|name| name.len()), Some(200));
+   }
 
    #[test]
    fn app_icons_are_capped_pngs() {

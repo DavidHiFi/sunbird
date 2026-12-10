@@ -1041,6 +1041,13 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Asks where to save `bytes`, suggesting the file name `name`, and
+   /// writes them there. `Ok(false)` when the user cancels. Blocks, so call
+   /// it off Discord's UI threads.
+   fn save_file(&self, _name: &str, _bytes: &[u8]) -> Result<bool, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Whether pages can hold `control`, drawn by the client's own component.
    fn page_control(&self, _control: PageControl) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)

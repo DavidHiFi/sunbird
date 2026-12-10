@@ -73,6 +73,12 @@ pub trait DesktopOs {
    fn play_sound(_wav: Option<Vec<u8>>) -> Result<(), phoenix_runtime::UiRefusal> {
       Err(phoenix_runtime::UiRefusal::NotOnThisPlatform)
    }
+
+   /// Asks where to save a file, suggesting `name`, and waits for the
+   /// answer: `None` when the user cancels.
+   fn save_path(_name: &str) -> Result<Option<std::path::PathBuf>, phoenix_runtime::UiRefusal> {
+      Err(phoenix_runtime::UiRefusal::NotOnThisPlatform)
+   }
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -212,6 +218,39 @@ mod windows {
       fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
    }
 
+   /// `OPENFILENAMEW`.
+   #[repr(C)]
+   struct OpenFileName {
+      size:          u32,
+      owner:         isize,
+      instance:      isize,
+      filter:        *const u16,
+      custom_filter: *mut u16,
+      custom_max:    u32,
+      filter_index:  u32,
+      file:          *mut u16,
+      file_max:      u32,
+      file_title:    *mut u16,
+      title_max:     u32,
+      initial_dir:   *const u16,
+      title:         *const u16,
+      flags:         u32,
+      file_offset:   u16,
+      extension:     u16,
+      default_ext:   *const u16,
+      cust_data:     isize,
+      hook:          *const c_void,
+      template:      *const u16,
+      reserved:      *mut c_void,
+      reserved_size: u32,
+      flags_ex:      u32,
+   }
+
+   #[link(name = "comdlg32")]
+   unsafe extern "system" {
+      fn GetSaveFileNameW(ofn: *mut OpenFileName) -> i32;
+   }
+
    /// The WAV `play_sound` is playing, which Windows reads from until it ends
    /// or the next `PlaySoundW` stops it.
    static SOUND: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
@@ -346,6 +385,54 @@ mod windows {
          drop(current);
          drop(old);
          if played != 0 { Ok(()) } else { Err(phoenix_runtime::UiRefusal::Failed) }
+      }
+
+      fn save_path(name: &str) -> Result<Option<std::path::PathBuf>, phoenix_runtime::UiRefusal> {
+         use std::os::windows::ffi::OsStringExt;
+
+         const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+         const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+         const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+         const OFN_EXPLORER: u32 = 0x0008_0000;
+         let mut file = vec![0u16; 32_768];
+         for (slot, unit) in file.iter_mut().zip(name.encode_utf16().take(32_767)) {
+            *slot = unit;
+         }
+         let filter: Vec<u16> = "All files (*.*)\0*.*\0\0".encode_utf16().collect();
+         let mut ofn = OpenFileName {
+            size:          u32::try_from(size_of::<OpenFileName>()).unwrap_or(0),
+            owner:         0,
+            instance:      0,
+            filter:        filter.as_ptr(),
+            custom_filter: std::ptr::null_mut(),
+            custom_max:    0,
+            filter_index:  1,
+            file:          file.as_mut_ptr(),
+            file_max:      u32::try_from(file.len()).unwrap_or(0),
+            file_title:    std::ptr::null_mut(),
+            title_max:     0,
+            initial_dir:   std::ptr::null(),
+            title:         std::ptr::null(),
+            flags:         OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+            file_offset:   0,
+            extension:     0,
+            default_ext:   std::ptr::null(),
+            cust_data:     0,
+            hook:          std::ptr::null(),
+            template:      std::ptr::null(),
+            reserved:      std::ptr::null_mut(),
+            reserved_size: 0,
+            flags_ex:      0,
+         };
+         // SAFETY: every pointer in `ofn` outlives the modal call, and `file`
+         // ends in a NUL the name never reaches.
+         if unsafe { GetSaveFileNameW(&raw mut ofn) } == 0 {
+            // Cancel and errors both give 0; `CommDlgExtendedError` would
+            // tell them apart, but neither leaves a path to write.
+            return Ok(None);
+         }
+         let len = file.iter().position(|&unit| unit == 0).unwrap_or(file.len());
+         Ok(Some(std::ffi::OsString::from_wide(&file[..len]).into()))
       }
 
       fn hung() -> bool {
