@@ -62,6 +62,12 @@ pub trait DesktopOs {
    fn hung() -> bool {
       false
    }
+
+   /// Shows `png` as the icon of this process's windows and their taskbar
+   /// buttons, or their own again without one.
+   fn set_app_icon(_png: Option<&[u8]>) -> Result<(), phoenix_runtime::UiRefusal> {
+      Err(phoenix_runtime::UiRefusal::NotOnThisPlatform)
+   }
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -98,6 +104,80 @@ mod windows {
       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
       fn IsHungAppWindow(hwnd: isize) -> i32;
+      fn CreateIconFromResourceEx(
+         bits: *const u8,
+         len: u32,
+         icon: i32,
+         version: u32,
+         cx: i32,
+         cy: i32,
+         flags: u32,
+      ) -> isize;
+      fn DestroyIcon(icon: isize) -> i32;
+      fn SendMessageTimeoutW(
+         hwnd: isize,
+         msg: u32,
+         wparam: usize,
+         lparam: isize,
+         flags: u32,
+         timeout: u32,
+         result: *mut usize,
+      ) -> isize;
+   }
+
+   /// The `(small, big)` icons the last `set_app_icon` gave the windows, kept
+   /// until replaced.
+   static APP_ICONS: std::sync::Mutex<Option<(isize, isize)>> = std::sync::Mutex::new(None);
+
+   /// Discord's own `(small, big)` icons, from the first window that gave
+   /// them up to `set_app_icon`.
+   static OWN_ICONS: std::sync::OnceLock<(isize, isize)> = std::sync::OnceLock::new();
+
+   /// What `set_icon_on` sets, and what it found.
+   struct IconSet {
+      pid:   u32,
+      small: isize,
+      big:   isize,
+      /// Whether every window answered.
+      took:  bool,
+      /// The icons the first window had before.
+      had:   Option<(isize, isize)>,
+   }
+
+   /// Gives `hwnd`, when it is one of this process's visible windows, the
+   /// icons in `lparam`'s [`IconSet`]. Null icons bring back its class's.
+   unsafe extern "system" fn set_icon_on(hwnd: isize, lparam: isize) -> i32 {
+      const WM_SETICON: u32 = 0x0080;
+      const SMTO_ABORTIFHUNG: u32 = 0x0002;
+      // SAFETY: `lparam` is the `IconSet` `set_app_icon` passed.
+      let set = unsafe { &mut *(lparam as *mut IconSet) };
+      let mut pid = 0u32;
+      // SAFETY: Win32 queries and messages on a window handle EnumWindows
+      // passed. A window that doesn't answer in time keeps its icon handle,
+      // which then is never destroyed.
+      unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         if pid != set.pid || IsWindowVisible(hwnd) == 0 {
+            return 1;
+         }
+         let mut had = [0; 2];
+         for (which, icon) in [(0, set.small), (1, set.big)] {
+            let answered = SendMessageTimeoutW(
+               hwnd,
+               WM_SETICON,
+               which,
+               icon,
+               SMTO_ABORTIFHUNG,
+               1000,
+               &raw mut had[which],
+            );
+            set.took &= answered != 0;
+         }
+         if set.had.is_none() {
+            set.had = Some((had[0].cast_signed(), had[1].cast_signed()));
+         }
+      }
+      1
    }
 
    #[repr(C)]
@@ -179,6 +259,58 @@ mod windows {
          // SAFETY: no preconditions.
          let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
          Some(state < 0)
+      }
+
+      fn set_app_icon(png: Option<&[u8]>) -> Result<(), phoenix_runtime::UiRefusal> {
+         const SM_CXICON: i32 = 11;
+         const SM_CXSMICON: i32 = 49;
+         let icon = |png: &[u8], metric: i32| {
+            // SAFETY: `png` is a whole PNG, which Windows reads as an icon
+            // resource of version 3, and the size is a system metric.
+            unsafe {
+               let size = GetSystemMetrics(metric);
+               let len = u32::try_from(png.len()).unwrap_or(u32::MAX);
+               CreateIconFromResourceEx(png.as_ptr(), len, 1, 0x0003_0000, size, size, 0)
+            }
+         };
+         let (small, big) = match png {
+            Some(png) => {
+               let (small, big) = (icon(png, SM_CXSMICON), icon(png, SM_CXICON));
+               if small == 0 || big == 0 {
+                  for made in [small, big].into_iter().filter(|&made| made != 0) {
+                     // SAFETY: an icon made above and never handed out.
+                     unsafe { DestroyIcon(made) };
+                  }
+                  return Err(phoenix_runtime::UiRefusal::Failed);
+               }
+               (small, big)
+            },
+            None => OWN_ICONS.get().copied().unwrap_or((0, 0)),
+         };
+         let mut current = APP_ICONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+         if png.is_none() && current.is_none() {
+            return Ok(());
+         }
+         let mut set = IconSet { pid: std::process::id(), small, big, took: true, had: None };
+         // SAFETY: `set_icon_on` uses `set` only during this call.
+         unsafe { EnumWindows(set_icon_on, (&raw mut set).addr().cast_signed()) };
+         if current.is_none()
+            && let Some(had) = set.had
+         {
+            let _ = OWN_ICONS.set(had);
+         }
+         let ours = png.is_some().then_some((small, big));
+         let old = std::mem::replace(&mut *current, ours);
+         drop(current);
+         if let Some((old_small, old_big)) = old.filter(|_| set.took) {
+            // SAFETY: every window answered the swap, so none still shows
+            // the icons this replaced.
+            unsafe {
+               DestroyIcon(old_small);
+               DestroyIcon(old_big);
+            }
+         }
+         Ok(())
       }
 
       fn hung() -> bool {
