@@ -389,6 +389,10 @@ pub mod buttons {
       } else if in_panel && id == ACCOUNT_ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
       }
+      #[cfg(all(windows, x86_desktop))]
+      if id == crate::stereo::ui::ANCHOR {
+         let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::stereo::ui::join(out)));
+      }
       out
    }
 

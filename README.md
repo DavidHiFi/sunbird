@@ -305,6 +305,14 @@ Questions and bug reports are welcome in [Discord](https://discord.gg/HuJbSbZctZ
 
 If you are changing code, read [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are reviewed, and [AGENTS.md](AGENTS.md) before touching code. AGENTS.md is the detailed map of the crates, build and debug workflows, signing and privacy rules, and code style. For Phoenix internals, start with the generated schema in [`docs/phoenix-356207.md`](docs/phoenix-356207.md) before decompiling anything again.
 
+## Stereo voice
+
+This fork adds a Stereo voice section to Discord's own Voice & Video settings page, just above Mic Test. It sends your mic in true stereo at a bitrate you pick (up to 510 kbps), with switches for constant bitrate, music mode, full bandwidth, silence skipping, encoder effort, sample depth and a gain boost with a soft limiter. Every control has its own reset and there is a Reset all button. Changes apply to a live call where the encoder allows; the stereo switch applies on the next call.
+
+The encoder settings and the limiter come from [Phoenix Stereo](https://github.com/99f9) by Zak ([99f9](https://github.com/99f9)). The Sunbird port finds the encoder in each Discord build by its code, not by fixed offsets, and turns itself off when it cannot.
+
+To pull the newest Sunbird under this work, run `scripts/halocord-update.ps1`. It rebases on upstream, rebuilds and installs.
+
 ## Contributors
 
 <a href="https://github.com/sunbird-tools/sunbird/graphs/contributors">
