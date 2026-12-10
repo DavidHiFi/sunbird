@@ -737,6 +737,15 @@ fn subject(json: &Json) -> Option<u64> {
       .or_else(|| snowflake(json.get("user_id")))
 }
 
+/// The largest app icon a plugin may hand over, in bytes.
+const APP_ICON_MOST: usize = 1 << 20;
+
+/// Whether `png` is small enough and starts like a PNG, which is all Windows
+/// takes in place of an icon resource.
+fn app_icon_png(png: &[u8]) -> bool {
+   png.len() <= APP_ICON_MOST && png.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
 /// Discord sends a presence's activities uncapped; plugins get this many.
 const PRESENCE_ACTIVITIES: usize = 16;
 
@@ -2617,6 +2626,16 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn set_app_icon(&mut self, png: Option<Vec<u8>>) -> Result<(), ui::UiError> {
+      if png.as_deref().is_some_and(|png| !app_icon_png(png)) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .set_app_icon(png.as_deref())
+         .map_err(refusal)
+   }
+
    fn toast(&mut self, text: String) {
       crate::toast(&text);
    }
@@ -2724,6 +2743,24 @@ mod tests {
       remember,
       written,
    };
+
+   #[test]
+   fn app_icons_are_capped_pngs() {
+      use super::{
+         APP_ICON_MOST,
+         app_icon_png,
+      };
+      let png = |len: usize| {
+         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+         png.resize(len, 0);
+         png
+      };
+      assert!(app_icon_png(&png(64)));
+      assert!(app_icon_png(&png(APP_ICON_MOST)));
+      assert!(!app_icon_png(&png(APP_ICON_MOST + 1)));
+      assert!(!app_icon_png(b"GIF89a"));
+      assert!(!app_icon_png(&[]));
+   }
 
    #[test]
    fn presence_reads_status_clients_and_capped_activities() {

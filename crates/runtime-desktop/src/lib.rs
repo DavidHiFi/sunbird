@@ -1265,6 +1265,10 @@ impl Platform for Desktop {
       if navigate::open(link) { Ok(()) } else { Err(UiRefusal::Failed) }
    }
 
+   fn set_app_icon(&self, png: Option<&[u8]>) -> Result<(), UiRefusal> {
+      Os::set_app_icon(png)
+   }
+
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       ctx.store_userdata(js::Desktop::default())
          .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;

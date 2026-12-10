@@ -933,6 +933,12 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Shows `png` as the icon of the client's windows, or the client's own
+   /// without one. Callers have checked it is a PNG.
+   fn set_app_icon(&self, _png: Option<&[u8]>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Holds `tweak` for plugin `plugin`.
    fn take(&self, _plugin: &str, _tweak: Tweak) -> Result<Holding, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
