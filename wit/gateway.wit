@@ -9,6 +9,7 @@ interface gateway {
    record filter {
       channel: option<snowflake>,
       guild: option<snowflake>,
+      /// Matches `payload.author`.
       author: option<snowflake>,
    }
 
@@ -20,6 +21,40 @@ interface gateway {
       refused,
    }
 
+   /// A status as Discord sends it. Others see an invisible user as offline.
+   enum status {
+      online,
+      idle,
+      dnd,
+      invisible,
+      offline,
+   }
+
+   record activity {
+      /// Discord's activity type: 0 playing, 1 streaming, 2 listening, 3 watching, 4 custom
+      /// status, 5 competing.
+      kind: u8,
+      name: string,
+      /// A custom status's text, or the second line of other kinds.
+      state: option<string>,
+      details: option<string>,
+      /// A stream's link.
+      url: option<string>,
+   }
+
+   /// A `PRESENCE_UPDATE`, resources/presence.
+   record presence {
+      user: snowflake,
+      guild: option<snowflake>,
+      status: status,
+      /// Each client's status, none where that client is not signed in.
+      desktop: option<status>,
+      mobile: option<status>,
+      web: option<status>,
+      /// The first 16.
+      activities: list<activity>,
+   }
+
    /// Parsed once by the host and shared by every plugin it reaches.
    resource payload {
       /// The event's dispatch name, like `MESSAGE_CREATE`.
@@ -27,8 +62,11 @@ interface gateway {
       id: func() -> option<snowflake>;
       channel: func() -> option<snowflake>;
       guild: func() -> option<snowflake>;
+      /// A message's author, or the user a presence, typing, voice or member event is about.
       author: func() -> option<snowflake>;
       content: func() -> option<string>;
+      /// The user, status and activities a `PRESENCE_UPDATE` carries.
+      presence: func() -> option<presence>;
       /// The message a message event carries.
       message: func() -> option<message>;
       /// The channels the event carries: a channel event's own, a guild's, and READY's guilds' and
