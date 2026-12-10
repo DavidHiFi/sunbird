@@ -41,6 +41,7 @@ use phoenix_sigs::{
 use crate::permissions::Permissions;
 
 pub mod account;
+pub mod activity;
 pub mod arguments;
 mod atomic_file;
 pub mod console;

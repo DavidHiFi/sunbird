@@ -1286,6 +1286,13 @@ impl discord_write::Host for Guest {
    }
 }
 
+impl discord_write::HostActivity for Guest {
+   fn drop(&mut self, activity: Resource<crate::activity::Holding>) -> wasmtime::Result<()> {
+      self.table.delete(activity)?;
+      Ok(())
+   }
+}
+
 /// The plugin whose store `accessor` reaches.
 pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
    accessor.with(|mut access| Arc::clone(&access.get().plugin))
@@ -1383,6 +1390,22 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       })
       .await
       .ok_or("no thread")?
+   }
+
+   async fn show_activity(
+      accessor: &Accessor<T, Self>,
+      client_id: u64,
+      activity: String,
+   ) -> Result<Resource<crate::activity::Holding>, String> {
+      let plugin = owner(accessor);
+      let name = plugin.name.clone();
+      let holding =
+         off_thread(&plugin, move || crate::activity::show(&name, client_id, &activity))
+            .await
+            .ok_or("no thread")??;
+      accessor
+         .with(|mut access| access.get().table.push(holding))
+         .map_err(|err| err.to_string())
    }
 }
 
