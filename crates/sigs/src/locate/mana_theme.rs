@@ -380,6 +380,13 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
       b"background-brand",
       b"text-default",
    ];
+   // 2.0.101368 compares names up to 32 bytes against inline constants, so
+   // only the longer ones are still loaded, by the `memcmp` calls.
+   const LONG_TOKENS: [&[u8]; 3] = [
+      b"activity-timebar-progress-background",
+      b"android-navigation-bar-background",
+      b"background-app-launcher-card-default",
+   ];
 
    let exact_loaders = |needle: &[u8]| -> Vec<usize> {
       let mut starts = Vec::new();
@@ -391,32 +398,64 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
       starts
    };
 
-   let mut common = exact_loaders(TOKENS[0]);
-   for token in &TOKENS[1..] {
-      let next = exact_loaders(token);
-      common.retain(|start| next.binary_search(start).is_ok());
+   let loading_all = |tokens: &[&[u8]]| {
+      let mut common = exact_loaders(tokens[0]);
+      for token in &tokens[1..] {
+         let next = exact_loaders(token);
+         common.retain(|start| next.binary_search(start).is_ok());
+      }
+      common
+   };
+   let mut common = loading_all(&TOKENS);
+   if common.is_empty() {
+      common = loading_all(&LONG_TOKENS);
    }
 
    // Count 4-byte `u32` loads across the full function (excluding string
    // comparison / length checks in the prefix is unnecessary because `get` and
    // `get_mut` share the exact same match tree, so `get` has strictly more
    // 4-byte color loads than `get_mut`, or `get_mut` has zero).
-   let mut scored: Vec<(usize, usize)> = common
+   // 2.0.101368 loads name bytes as `u32` in both, so the plain count ties.
+   // What still sets them apart: `get` reads the color out of the field
+   // (`[self + 0xbbc]`, or `[ptr]` after `ptr = self + 0xbbc`), while
+   // `get_mut` only hands the pointer back.
+   const FIELD_MIN: isize = 0x400;
+   let field_reads = |steps: &[crate::index::Step]| {
+      let mut pointers = Vec::new();
+      let mut reads = 0;
+      for step in steps {
+         match step.op {
+            Op::Load { size: 4, base, offset, .. }
+               if offset >= FIELD_MIN || (offset == 0 && pointers.contains(&base)) =>
+            {
+               reads += 1;
+            },
+            Op::Offset { reg, offset, .. } if offset >= FIELD_MIN => {
+               if !pointers.contains(&reg) {
+                  pointers.push(reg);
+               }
+            },
+            _ => {},
+         }
+      }
+      reads
+   };
+   let mut scored: Vec<((usize, usize), usize)> = common
       .into_iter()
       .filter_map(|start| {
          let func = ix.func(start).ok()?;
-         let u32_loads = func
-            .steps()
+         let steps = func.steps();
+         let u32_loads = steps
             .iter()
             .filter(|step| matches!(step.op, Op::Load { size: 4, .. }))
             .count();
-         Some((u32_loads, start))
+         Some(((field_reads(&steps), u32_loads), start))
       })
       .collect();
    scored.sort_unstable();
 
    match scored.as_slice() {
-      [(0, start)] => Ok(*start),
+      [((0, _), start)] => Ok(*start),
       [(lo, start), (hi, _)] if lo < hi => Ok(*start),
       _ => {
          let addrs: Vec<usize> = scored.into_iter().map(|(_, s)| s).collect();

@@ -30,7 +30,10 @@ use crate::{
    locate::{
       self,
       header,
-      serde_layout,
+      serde_layout::{
+         self,
+         debug,
+      },
    },
    only,
 };
@@ -101,8 +104,76 @@ impl GifLayout {
    }
 }
 
+/// Where `MediaItem` keeps the fields the star reads, and `GifFavorite`'s
+/// layout.
+struct ItemLayout {
+   url:       usize,
+   favorite:  usize,
+   kind:      usize,
+   animation: usize,
+   width:     usize,
+   height:    usize,
+   gif:       GifLayout,
+}
+
 pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    let abi = Abi::of(ix.isa)?;
+   let ItemLayout {
+      url,
+      favorite,
+      kind,
+      animation,
+      width,
+      height,
+      gif,
+   } = serde_item_layout(ix).or_else(|serde| {
+      debug_item_layout(ix).map_err(|debug| format!("{serde}; {debug}"))
+   })?;
+   let (build, attachment, test) = media_builder(ix, &gif)?;
+   let string_from_slice = string_constructor(ix, attachment)?;
+   let animated_call = animated_check(build, test)?;
+   let embed_animated_call = embed_animated_check(ix, build, test)?;
+   let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
+   let video = video_star(ix, abi, accessory, animated)?;
+   let render = attachment_renderer(ix, animation)?;
+   let poster = poster_star(ix, abi, render, &video).ok();
+   let clickable = clickable_wrapper(ix, abi, render)?;
+   let item_size = item_stride(ix, abi, build)?;
+   let image_kind = media_kind(ix, b"image")
+      .or_else(|serde| debug_media_kind(ix, b"Image").map_err(|debug| format!("{serde}; {debug}")))?;
+   validate_ranges(item_size, &mut [
+      (url, 24),
+      (favorite, gif.size),
+      (width, 8),
+      (height, 8),
+      (kind, 1),
+      (animation, 24),
+   ])?;
+   Ok(FavoriteMedia {
+      build: build.start,
+      string_from_slice,
+      accessory,
+      gif_format,
+      animated_call,
+      embed_animated_call,
+      render,
+      clickable,
+      animation,
+      item_size,
+      url,
+      favorite,
+      width,
+      height,
+      kind,
+      image_kind,
+      gif,
+      video,
+      poster,
+   })
+}
+
+/// The layout from `MediaItem`'s and `GifFavorite`'s derived `Serialize`.
+fn serde_item_layout(ix: &Index<'_>) -> Found<ItemLayout> {
    let fields = serde_layout::serializer(ix, b"MediaItem", &[
       b"url",
       b"kind",
@@ -140,47 +211,51 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    }) {
       return Err("MediaItem optional String niche changed".to_owned());
    }
-
-   let (build, attachment, test) = media_builder(ix, &gif)?;
-   let string_from_slice = string_constructor(ix, attachment)?;
-   let animated_call = animated_check(build, test)?;
-   let embed_animated_call = embed_animated_check(ix, build, test)?;
-   let (accessory, gif_format, animated) = accessory_selector(ix, abi)?;
-   let video = video_star(ix, abi, accessory, animated)?;
-   let render = attachment_renderer(ix, animation)?;
-   let poster = poster_star(ix, abi, render, &video).ok();
-   let clickable = clickable_wrapper(ix, abi, render)?;
-   let item_size = item_stride(ix, abi, build)?;
-   let image_kind = media_kind(ix, b"image")?;
-   validate_ranges(item_size, &mut [
-      (url, 24),
-      (favorite, gif.size),
-      (width, 8),
-      (height, 8),
-      (kind, 1),
-      (animation, 24),
-   ])?;
-   Ok(FavoriteMedia {
-      build: build.start,
-      string_from_slice,
-      accessory,
-      gif_format,
-      animated_call,
-      embed_animated_call,
-      render,
-      clickable,
-      animation,
-      item_size,
+   Ok(ItemLayout {
       url,
       favorite,
+      kind,
+      animation,
       width,
       height,
-      kind,
-      image_kind,
       gif,
-      video,
-      poster,
    })
+}
+
+/// The layout from `MediaItem`'s and `GifFavorite`'s compact `Debug`, for
+/// builds that stopped serializing them (2.0.101368).
+fn debug_item_layout(ix: &Index<'_>) -> Found<ItemLayout> {
+   let item = debug::struct_fields(ix, b"MediaItem")?;
+   let gif_fields = debug::struct_fields(ix, b"GifFavorite")?;
+   let mut offsets = [0; 5];
+   for (offset, name) in offsets.iter_mut().zip(["url", "src", "width", "height", "video"]) {
+      *offset = gif_fields.offset(name)?;
+   }
+   let gif = GifLayout::new(offsets)?;
+   let string = item.vtable("url")?;
+   if gif_fields.vtable("url")? != string || gif_fields.vtable("src")? != string {
+      return Err("MediaItem and GifFavorite URLs are not one String layout".to_owned());
+   }
+   if !debug::none_is_max(ix, debug::vtable_fmt(ix, item.vtable("gif_favorite")?)?) {
+      return Err("MediaItem optional String niche changed".to_owned());
+   }
+   Ok(ItemLayout {
+      url: item.offset("url")?,
+      favorite: item.offset("gif_favorite")?,
+      kind: item.offset("kind")?,
+      animation: item.offset("animation")?,
+      width: item.offset("width")?,
+      height: item.offset("height")?,
+      gif,
+   })
+}
+
+/// `MediaKind`'s discriminant for `name`, from the `Debug` `fmt` `MediaItem`
+/// prints its `kind` with.
+fn debug_media_kind(ix: &Index<'_>, name: &[u8]) -> Found<u8> {
+   let vtable = debug::struct_fields(ix, b"MediaItem")?.vtable("kind")?;
+   let value = debug::enum_variant(ix, debug::vtable_fmt(ix, vtable)?, name)?;
+   u8::try_from(value).map_err(|_| format!("MediaKind discriminant {value} is not a byte"))
 }
 
 /// Room the runtime reserves for the video player's root `Div` while it adds
