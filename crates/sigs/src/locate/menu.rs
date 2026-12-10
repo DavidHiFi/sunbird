@@ -79,11 +79,11 @@ const HEAD: usize = 40;
 pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
    let sp = ix.isa.sp();
    let len = ix.isa.arg(2).ok_or("ISA has no arg2 register")?;
-   let mut found = ix
+   let ctors = ix
       .heads(HEAD, |head| shape(head, sp, |_| Some(0)).is_some())
       .iter()
       .filter_map(|func| {
-         shape(&func.head(HEAD), sp, |target| {
+         let layout = shape(&func.head(HEAD), sp, |target| {
             // The length goes to memcpy's third argument.
             ix.outlined(target, 4)?.iter().find_map(|step| {
                match step.op {
@@ -91,11 +91,30 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
                   _ => None,
                }
             })
-         })
+         })?;
+         Some((func.start, layout))
       })
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
+   let distinct = |ctors: &[(usize, SubmenuLayout)]| {
+      let mut layouts = ctors.iter().map(|&(_, layout)| layout).collect::<Vec<_>>();
+      layouts.sort_unstable();
+      layouts.dedup();
+      layouts
+   };
+   let mut found = distinct(&ctors);
+   if found.len() > 1 {
+      // 2.0.101368 has a second variant shaped the same under another tag.
+      // The message menu's own "Apps" and "Create Reminder" are submenus.
+      let called = message_menu_calls(ix);
+      let used = ctors
+         .iter()
+         .filter(|(start, _)| called.binary_search(start).is_ok())
+         .copied()
+         .collect::<Vec<_>>();
+      if !used.is_empty() {
+         found = distinct(&used);
+      }
+   }
    match found.as_slice() {
       [layout] => Ok(*layout),
       [] => Err("no MenuItem::submenu constructor".to_owned()),
@@ -105,6 +124,28 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
          ))
       },
    }
+}
+
+/// What the functions that load the bare `MessageContextMenu` name call,
+/// sorted.
+fn message_menu_calls(ix: &Index<'_>) -> Vec<usize> {
+   let mut builders = ix
+      .text(b"MessageContextMenu")
+      .into_iter()
+      .flat_map(|hit| ix.loads_of(hit..hit + 1))
+      .filter_map(|(site, _)| ix.function(site))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   builders.dedup();
+   let mut called = builders
+      .into_iter()
+      .filter_map(|start| ix.func(start).ok())
+      .flat_map(|func| func.calls())
+      .collect::<Vec<_>>();
+   called.sort_unstable();
+   called.dedup();
+   called
 }
 
 /// What a store wrote, with constants loaded into a register first (arm64
@@ -547,7 +588,9 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    const SMALL: usize = 0x400;
    const DEPTH: usize = 3;
    let input = ix.isa.slot_arg(0).ok_or("ISA has no input register")?;
-   let first = ix.isa.arg(0).ok_or("ISA has no argument registers")?;
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("ISA has no argument registers".to_owned());
+   };
    let (Some(value), Some(len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
       return Err("ISA has no setter argument registers".to_owned());
    };
@@ -558,6 +601,13 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    let mut cloned = None;
    let mut loaded = Vec::new();
    let mut index = 0;
+   let call_within = |at: usize| {
+      head[at + 1..]
+         .iter()
+         .take(3)
+         .position(flow::calls)
+         .map(|call| at + 1 + call)
+   };
    flow::follow(ix.isa, head, input, |step, holds| {
       let at = index;
       index += 1;
@@ -566,12 +616,30 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
          Op::Offset { reg, base, offset }
             if reg == first && holds(base) && fields.contains(&offset) && message.is_none() =>
          {
-            cloned = head[at + 1..]
-               .iter()
-               .take(3)
-               .position(flow::calls)
-               .map(|call| at + 1 + call);
+            cloned = call_within(at);
             message = cloned.map(|_| offset);
+         },
+         // 2.0.101368 deep-clones the message itself: the `&Message` the
+         // field holds goes into the second argument, a stack slot into the
+         // first, and the clone is boxed after.
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if reg == second && holds(base) && fields.contains(&offset) && message.is_none() => {
+            let call = call_within(at);
+            let into_slot = call.is_some_and(|call| {
+               head[at + 1..call]
+                  .iter()
+                  .any(|step| matches!(step.op, Op::Offset { reg, .. } if reg == first))
+            });
+            if into_slot {
+               cloned = call;
+               message = Some(offset);
+            } else {
+               loaded.push(offset);
+            }
          },
          Op::Load {
             base,
@@ -600,7 +668,12 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       .ok_or("MessageContextMenu id loads not found")?;
 
    let cloned = cloned.ok_or("MessageContextMenu message clone not found")?;
-   let message_channel_offset = message_channel_offset(ix, &steps[cloned + 1..])
+   // The clone comes back in the return register, or, from 2.0.101368, is
+   // copied into a box allocated just before it, whose pointer then travels.
+   let earlier = call_steps(&steps[..cloned]);
+   let message_channel_offset = std::iter::once(cloned)
+      .chain(earlier.iter().rev().map(|&(at, _)| at))
+      .find_map(|call| message_channel_offset(ix, &steps[call + 1..]))
       .ok_or("MessageContextMenu channel_id offset not found")?;
 
    let regs = regs_of(ix, &steps);
@@ -846,6 +919,16 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
          .take_while(|step| step.writes & 1 << second == 0 || flow::calls(step))
          .any(flow::calls)
    };
+   // 2.0.101368 also takes it in place (`add rdi, off`) on one branch and
+   // moves it into the second argument right after.
+   let reaches_second = |at: usize, reg: Reg| {
+      (reg == second && passed_on(at))
+         || head[at + 1..]
+            .iter()
+            .take(3)
+            .position(|step| matches!(step.op, Op::Move { dst, src } if dst == second && src == reg))
+            .is_some_and(|moved| passed_on(at + 1 + moved))
+   };
    let mut found = None;
    let mut deeper = Vec::new();
    let mut index = 0;
@@ -855,11 +938,10 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
       match step.op {
          Op::Offset { reg, base, offset }
             if found.is_none()
-               && reg == second
                && base != ix.isa.sp()
                && holds(base)
                && (0x100..=0x300).contains(&offset)
-               && passed_on(at) =>
+               && reaches_second(at, reg) =>
          {
             found = Some(offset);
          },

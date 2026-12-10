@@ -3,6 +3,8 @@
 //! A derived `Serialize` passes each field's exact name and address. Types
 //! Discord never serializes have no such metadata, so lookups fail closed.
 
+pub mod debug;
+
 use crate::{
    Found,
    index::{
