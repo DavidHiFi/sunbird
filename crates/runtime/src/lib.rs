@@ -57,6 +57,7 @@ pub mod local;
 pub mod located;
 pub mod markup;
 pub mod native;
+pub mod overrides;
 pub mod permissions;
 mod platform;
 mod plugin_platform;

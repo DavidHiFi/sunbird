@@ -81,6 +81,7 @@ interface gateway-handler {
 interface rewrite {
    use gateway.{filter, gateway-error, payload, subscription};
    use entities.{message};
+   use types.{snowflake};
 
    /// Runs before Discord's handler, for `event` by dispatch name as in `gateway.subscribe`.
    intercept: func(tag: u32, event: string, filter: filter) -> result<subscription, gateway-error>;
@@ -91,6 +92,19 @@ interface rewrite {
    enqueue: func(event: string, json: string) -> result<_, gateway-error>;
    /// Feeds Discord's handler a MESSAGE_UPDATE carrying `message` as it is now, edits included.
    enqueue-update: func(message: borrow<message>) -> result<_, gateway-error>;
+
+   /// Keeps a change only this device sees while it lives. Dropping it shows what was there.
+   resource local-override;
+   /// Hides message `id` in `channel`, shown or still to come, until the handle drops.
+   hide-message: async func(channel: snowflake, id: snowflake) -> result<local-override, string>;
+   /// Hides every message `user` sends, and their typing, until the handle drops.
+   hide-user: async func(user: snowflake) -> result<local-override, string>;
+   /// Shows `user` as `name` on their messages and as their server nickname, in server `guild`
+   /// or everywhere. A server's name wins there, and the newest name wins over an older one.
+   rename-user: async func(user: snowflake, guild: option<snowflake>, name: string)
+      -> result<local-override, string>;
+   /// Shows channel or thread `channel` as `name`.
+   rename-channel: async func(channel: snowflake, name: string) -> result<local-override, string>;
 }
 
 interface rewrite-handler {

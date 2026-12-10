@@ -28,6 +28,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/gateway.payload": crate::wasm::imports::Payload,
       "sunbird:plugin/json.value": crate::wasm::entities::Entity,
       "sunbird:plugin/gateway.subscription": crate::wasm::imports::Subscription,
+      "sunbird:plugin/rewrite.local-override": crate::overrides::Holding,
       "sunbird:plugin/gateway-send.send-hook": crate::wasm::imports::GatewaySendHook,
       "sunbird:plugin/messages.pick-hook": crate::wasm::picks::PickHook,
       "sunbird:plugin/messages.send-hook": crate::wasm::imports::SendHook,

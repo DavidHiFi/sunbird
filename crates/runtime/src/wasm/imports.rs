@@ -1409,6 +1409,65 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
+impl rewrite::HostLocalOverride for Guest {
+   fn drop(&mut self, held: Resource<crate::overrides::Holding>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
+   }
+}
+
+/// Puts `wanted` up off the plugin's thread, since it reads Phoenix's cache.
+async fn local_override<T: Send>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   wanted: crate::overrides::Override,
+) -> Result<Resource<crate::overrides::Holding>, String> {
+   let plugin = owner(accessor);
+   let holding = off_thread(&plugin, move || crate::overrides::add(&wanted))
+      .await
+      .ok_or("no thread")??;
+   accessor
+      .with(|mut access| access.get().table.push(holding))
+      .map_err(|err| err.to_string())
+}
+
+impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
+   async fn hide_message(
+      accessor: &Accessor<T, Self>,
+      channel: u64,
+      id: u64,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::HideMessage {
+         channel,
+         message: id,
+      })
+      .await
+   }
+
+   async fn hide_user(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::HideUser { user }).await
+   }
+
+   async fn rename_user(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      guild: Option<u64>,
+      name: String,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::Name { user, guild, name }).await
+   }
+
+   async fn rename_channel(
+      accessor: &Accessor<T, Self>,
+      channel: u64,
+      name: String,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::ChannelName { channel, name }).await
+   }
+}
+
 /// A body as a document the hooks share.
 #[derive(Clone)]
 struct BodyDoc {
