@@ -569,6 +569,16 @@ pub fn fetch_manifests() -> ManifestCatalog {
       Err(err) => log::warn!("discord manifest discord.json: {err}"),
    }
 
+   if crate::config::load().hold_discord_at_pin
+      && let Some(pin) = entries.iter().find(|entry| entry.pinned).map(|entry| entry.version.clone())
+   {
+      for entry in &mut entries {
+         if !entry.pinned && past_pin(&entry.version, &pin) {
+            entry.label.push_str(" - held, newer than Sunbird supports");
+         }
+      }
+   }
+
    ManifestCatalog { entries }
 }
 
@@ -709,6 +719,16 @@ pub fn install_manifest(entry: ManifestEntry) {
          if !allowed_url(&entry.url) {
             return Err("Discord package URL is outside Discord's distro host".to_owned());
          }
+         if crate::config::load().hold_discord_at_pin
+            && let Some(pin) = discord_pins::fetch()?.pin
+            && past_pin(&entry.version, &pin.version)
+         {
+            return Err(format!(
+               "Discord {} is newer than the build Sunbird supports ({}). Turn off \"Keep \
+                Discord on Sunbird's build\" to install it anyway.",
+               entry.version, pin.version
+            ));
+         }
          let size = match entry.size {
             Some(size) => size,
             None => head_size(&entry.url, &entry.label)?,
@@ -768,6 +788,16 @@ fn head_size(url: &str, label: &str) -> Result<u64, String> {
       return Err(format!("Discord reported an invalid package size ({len} bytes)"));
    }
    Ok(len)
+}
+
+/// Whether `version` is newer than `pin`. An unreadable version counts as
+/// newer, so the hold can't be skipped by a version it can't parse.
+fn past_pin(version: &str, pin: &str) -> bool {
+   match (parts(version), parts(pin)) {
+      (Some(version), Some(pin)) => version > pin,
+      (None, Some(_)) => true,
+      (_, None) => false,
+   }
 }
 
 fn distro_url(channel: &str, version: &str) -> String {
@@ -1122,6 +1152,15 @@ mod tests {
    fn orders_versions() {
       assert!(parts("0.1.0.2383") < parts("0.1.0.2498"));
       assert_eq!(parts("0.1.0.2498.partial"), None);
+   }
+
+   #[test]
+   fn holds_builds_past_the_pin() {
+      assert!(past_pin("2.0.101368", "2.0.100825"));
+      assert!(!past_pin("2.0.100825", "2.0.100825"));
+      assert!(!past_pin("2.0.100809", "2.0.100825"));
+      assert!(past_pin("not-a-version", "2.0.100825"));
+      assert!(!past_pin("2.0.101368", "junk"));
    }
 
    #[test]

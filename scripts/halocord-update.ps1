@@ -15,7 +15,14 @@ folder is copied to -WorkDir. -Restart then quits Discord, re-applies the local 
 %LOCALAPPDATA%\HaloCord\post-update.txt while it is closed, and starts it again through the
 Sunbird launcher, which swaps the staged Discord in. Nothing opens a console window.
 
+.PARAMETER ToPin
+Discord newer than the pin (an update Sunbird's hooks aren't checked against yet) is left alone
+unless this is given. With it, the pinned build is staged in the launcher's manual slot, which
+the launcher swaps in over the newer one on the next start. The newer app folder is copied to
+-WorkDir first.
+
 .EXAMPLE
+.\scripts\halocord-update.ps1 -ToPin -Restart -WorkDir "D:\Agent Work\sunbird-rollback"
 .\scripts\halocord-update.ps1 -Restart   # the whole update: Discord, rebase, build, install, restart
 .\scripts\halocord-update.ps1            # same, but the change waits for the next Discord start
 .\scripts\halocord-update.ps1 -NoRebase  # build and install the branch as it is
@@ -29,6 +36,7 @@ param(
    [switch]$Restart,
    [switch]$DebugShell,
    [switch]$Rollback,
+   [switch]$ToPin,
    [string]$Upstream = "upstream",
    [string]$Base = "main",
    [string]$TargetDir = $(if ($env:HALOCORD_TARGET) { $env:HALOCORD_TARGET } else { "" }),
@@ -130,17 +138,23 @@ function Save-DiscordPin {
    $distro = $pins.distros.'windows-x86_64'
    $exe = Find-Client $app
    $have = if ($exe) { (Get-Item -LiteralPath $exe).VersionInfo.FileVersion } else { "" }
-   if ($have -and ([version]$have -ge [version]$distro.version)) {
+   $newer = $have -and ([version]$have -gt [version]$distro.version)
+   if ($have -and ([version]$have -eq [version]$distro.version)) {
       Write-Host "Discord $have already runs the pinned build $($distro.version)."
+      return $null
+   }
+   if ($newer -and -not $ToPin) {
+      Write-Warning "Discord $have is newer than the pinned build $($distro.version); pass -ToPin to go back to it."
       return $null
    }
    if ($distro.url -notmatch '^https://[a-z0-9.]+\.discordapp\.net/.*/win/x64/') { throw "discord.json has an unexpected URL" }
    $staging = Join-Path $env:LOCALAPPDATA "Sunbird\discord"
-   $ready = Join-Path $staging $distro.version
+   # The launcher never swaps an older build over a newer one, except from its manual slot.
+   $ready = Join-Path $staging $(if ($newer) { "manual" } else { $distro.version })
    if (Find-Client $ready) { return $ready }
    Assert-Room $WorkDir ($distro.size * 4)
    $package = Join-Path $WorkDir "discord-$($distro.version).distro"
-   $partial = "$ready.partial"
+   $partial = Join-Path $staging "$($distro.version).partial"
    if (-not ((Test-Path -LiteralPath $package) -and (Get-Item -LiteralPath $package).Length -eq $distro.size)) {
       Write-Host "Downloading Discord $($distro.version) ($([math]::Round($distro.size / 1MB)) MB)"
       curl.exe --fail --silent --show-error --location --retry 3 --output $package $distro.url
@@ -170,6 +184,9 @@ function Save-DiscordPin {
    if (-not (Find-Client $partial)) { throw "The package had no Discord program" }
    Remove-Item -LiteralPath $ready -Recurse -Force -ErrorAction SilentlyContinue
    Rename-Item -LiteralPath $partial (Split-Path -Leaf $ready)
+   if ($newer) {
+      [IO.File]::WriteAllText((Join-Path $staging "manual.label"), "Discord $($distro.version) (pinned)", [Text.UTF8Encoding]::new($false))
+   }
    Remove-Item -LiteralPath $package -Force
    Write-Host "Staged Discord $($distro.version); the next start installs it."
    return $ready

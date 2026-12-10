@@ -209,6 +209,19 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
       }
       if crate::config::load().developer_mode {
+         card = b.push_div(
+            b.push_div(card, b.divider()),
+            b.switch_row(
+               "sunbird-hold-discord-pin",
+               "Keep Discord on Sunbird's build",
+               Some(
+                  "Don't install a Discord build newer than the one Sunbird is checked against. \
+                   Newer builds can break Sunbird's patches until it supports them.",
+               ),
+               crate::config::load().hold_discord_at_pin,
+               Action::SetStartupSetting(|config, on| config.hold_discord_at_pin = on),
+            ),
+         );
          card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
       }
    }
