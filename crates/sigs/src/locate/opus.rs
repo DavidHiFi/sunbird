@@ -122,9 +122,12 @@ pub fn encoder(ix: &Index<'_>) -> Found<Encoder> {
    })
 }
 
-/// The one function every single-call wrapper the constructor calls goes to.
+/// The function most single-call wrappers the constructor calls go to. Some
+/// builds also call a few one-call helpers that aren't ctl wrappers, so the
+/// ctl target must be reached by more wrappers than any other, and by at least
+/// [`MIN_CTL_WRAPPERS`].
 fn shared_ctl(ix: &Index<'_>, new: &Func<'_>) -> Found<usize> {
-   let mut targets = new
+   let mut wrappers = new
       .calls()
       .into_iter()
       .filter_map(|callee| ix.func(callee).ok())
@@ -135,23 +138,37 @@ fn shared_ctl(ix: &Index<'_>, new: &Func<'_>) -> Found<usize> {
          }
       })
       .collect::<Vec<(usize, usize)>>();
-   targets.sort_unstable();
-   targets.dedup();
-   let Some(&(_, ctl)) = targets.first() else {
+   wrappers.sort_unstable();
+   wrappers.dedup();
+   if wrappers.is_empty() {
       return Err(format!("{new:?} calls no ctl wrapper"));
-   };
-   if targets.iter().any(|&(_, target)| target != ctl) {
-      return Err(format!(
-         "{new:?}'s one-call wrappers reach different functions"
-      ));
    }
-   if targets.len() < MIN_CTL_WRAPPERS {
-      return Err(format!(
-         "{new:?} calls {} ctl wrappers, expected {MIN_CTL_WRAPPERS} or more",
-         targets.len()
-      ));
+   most_shared(wrappers.iter().map(|&(_, target)| target))
+      .ok_or_else(|| format!("{new:?}'s one-call wrappers reach no single most common function"))
+      .and_then(|(ctl, count)| {
+         if count < MIN_CTL_WRAPPERS {
+            Err(format!(
+               "{new:?} calls {count} ctl wrappers, expected {MIN_CTL_WRAPPERS} or more"
+            ))
+         } else {
+            Ok(ctl)
+         }
+      })
+}
+
+/// The target reached most often and how often, or `None` on a tie for first.
+fn most_shared(targets: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
+   let mut counts = std::collections::BTreeMap::<usize, usize>::new();
+   for target in targets {
+      *counts.entry(target).or_default() += 1;
    }
-   Ok(ctl)
+   let mut ranked = counts.into_iter().collect::<Vec<(usize, usize)>>();
+   ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+   match ranked[..] {
+      [first, second, ..] if first.1 == second.1 => None,
+      [first, ..] => Some(first),
+      [] => None,
+   }
 }
 
 /// The function right before `ctl`, called from a wrapper beside
@@ -182,5 +199,14 @@ mod tests {
    fn rate_table_is_little_endian() {
       assert_eq!(&super::SAMPLE_RATES[..4], &8000_u32.to_le_bytes());
       assert_eq!(&super::SAMPLE_RATES[16..], &48000_u32.to_le_bytes());
+   }
+
+   #[test]
+   fn ctl_is_the_most_shared_target() {
+      let most = |targets: &[usize]| super::most_shared(targets.iter().copied());
+      assert_eq!(most(&[7, 7, 7, 9]), Some((7, 3)));
+      assert_eq!(most(&[9, 7, 7, 7]), Some((7, 3)));
+      assert_eq!(most(&[7, 7, 9, 9]), None);
+      assert_eq!(most(&[]), None);
    }
 }
