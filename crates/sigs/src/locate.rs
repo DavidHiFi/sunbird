@@ -61,6 +61,8 @@ pub mod message_fade;
 pub mod modal;
 pub mod menu;
 #[cfg(desktop_locators)]
+pub mod opus;
+#[cfg(desktop_locators)]
 pub mod pending;
 #[cfg(desktop_locators)]
 pub mod profile_roles;
@@ -1423,6 +1425,24 @@ pub const LOCATORS: &[Locator] = &[
          sounds::play(ix)
             .and_then(|play| hookable(ix, play))
             .map(|play| format!("play {play}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "opus encoder",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("not used off Win64".to_owned());
+         }
+         let found = opus::encoder(ix)?;
+         Ok(format!(
+            "new {}, create {:#x}, ctl {}, encode_float {}",
+            hookable(ix, found.new)?,
+            found.create,
+            hookable(ix, found.ctl)?,
+            hookable(ix, found.encode_float)?
+         ))
       },
    },
    #[cfg(desktop_locators)]
