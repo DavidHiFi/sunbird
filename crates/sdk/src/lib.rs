@@ -74,6 +74,8 @@ names! {
       RelationshipAdd = "RELATIONSHIP_ADD",
       RelationshipUpdate = "RELATIONSHIP_UPDATE",
       RelationshipRemove = "RELATIONSHIP_REMOVE",
+      /// `gateway.payload.presence` reads it typed.
+      PresenceUpdate = "PRESENCE_UPDATE",
       TypingStart = "TYPING_START",
       VoiceStateUpdate = "VOICE_STATE_UPDATE",
       VoiceStateUpdateBatch = "VOICE_STATE_UPDATE_BATCH",
