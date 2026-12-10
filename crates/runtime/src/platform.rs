@@ -922,6 +922,17 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Shows `channel` in `guild`, or in the DM list without one, at `message`
+   /// when given.
+   fn navigate(
+      &self,
+      _guild: Option<u64>,
+      _channel: u64,
+      _message: Option<u64>,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Holds `tweak` for plugin `plugin`.
    fn take(&self, _plugin: &str, _tweak: Tweak) -> Result<Holding, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)

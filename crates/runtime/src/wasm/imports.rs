@@ -2602,6 +2602,21 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn navigate(
+      &mut self,
+      guild: Option<u64>,
+      channel: u64,
+      message: Option<u64>,
+   ) -> Result<(), ui::UiError> {
+      if channel == 0 || guild == Some(0) || message == Some(0) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .navigate(guild, channel, message)
+         .map_err(refusal)
+   }
+
    fn toast(&mut self, text: String) {
       crate::toast(&text);
    }
