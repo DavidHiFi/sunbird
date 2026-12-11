@@ -303,9 +303,7 @@ fn pill(button: &Button) -> Option<RawDiv> {
       .and_then(|path| svg_any(path, gpui_px(ICON_PX), color));
    if icon.is_none() {
       parts.icon = false;
-      if parts.text.is_none() {
-         return None;
-      }
+      parts.text?;
    }
    let gap = if parts.icon && parts.text.is_some() { 4.0 } else { 0.0 };
    let mut pill = h_row(gap, false)?;
