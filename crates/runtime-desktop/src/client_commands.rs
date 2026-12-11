@@ -447,7 +447,7 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
 /// client shows up, for up to [`CLIENT_WAIT`].
 pub fn run(request: &str) -> Result<String, Error> {
    let arc = wait_for_client().ok_or_else(unavailable)?;
-   let reply = run_on(arc, request)?;
+   let reply = run_on(arc, request, false)?;
    if let Some(channel) = reply_invalidation(request, &reply) {
       invalidate_reply(arc, channel);
    }
@@ -495,7 +495,7 @@ fn deadline_within(wait: Duration) -> Instant {
 pub fn run_as(user: &str, request: &str) -> Result<String, Error> {
    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
    let arc = signed_in_login(&kept, user).ok_or(Error::NoAccount)?;
-   let reply = run_on(arc, request)?;
+   let reply = run_on(arc, request, true)?;
    if let Some(channel) = reply_invalidation(request, &reply) {
       invalidate_reply(arc, channel);
    }
@@ -564,9 +564,14 @@ thread_local! {
 /// Runs `request` on `arc`: polled once in place on Discord's own threads,
 /// which never wait on its runtime, and on the UI thread's Reply; else on
 /// the command thread inside Discord's runtime, or refused without one.
-fn run_on(arc: usize, request: &str) -> Result<String, Error> {
+/// With `signed_in_only`, the login must still be held by Discord when the
+/// command starts, which the command thread checks again after any wait.
+fn run_on(arc: usize, request: &str, signed_in_only: bool) -> Result<String, Error> {
    let runner = *RUNNER.get().ok_or(Error::Unavailable)?;
    if IN_PLACE.get() || crate::discord::on_runtime_thread() {
+      if signed_in_only && !held_by_discord(arc) {
+         return Err(Error::NoAccount);
+      }
       return run_here(runner, arc, request);
    }
    let startup = deadline_within(STARTUP_WAIT).saturating_duration_since(Instant::now());
@@ -574,11 +579,16 @@ fn run_on(arc: usize, request: &str) -> Result<String, Error> {
       .then(worker)
       .flatten()
       .ok_or_else(unavailable)?;
-   run_there(thread, arc, request)
+   run_there(thread, arc, request, signed_in_only)
 }
 
 /// Hands `request` to the command thread and waits for its answer.
-fn run_there(thread: &Sender<Message>, arc: usize, request: &str) -> Result<String, Error> {
+fn run_there(
+   thread: &Sender<Message>,
+   arc: usize,
+   request: &str,
+   signed_in_only: bool,
+) -> Result<String, Error> {
    // One deadline for both sides: the command thread never starts a command
    // past it and drops one still running there. A plugin hook Discord's own
    // thread waits on gives its commands far less.
@@ -598,6 +608,7 @@ fn run_there(thread: &Sender<Message>, arc: usize, request: &str) -> Result<Stri
       .send(Message::Job(Box::new(Job {
          client: arc,
          request: request.to_owned(),
+         signed_in_only,
          reply,
          deadline,
          _slot: slot,
@@ -676,6 +687,9 @@ unsafe fn take_reply(polled: &RawPoll) -> Result<String, Error> {
 struct Job {
    client:   usize,
    request:  String,
+   /// Started only while Discord still holds the client (a login not signed
+   /// out meanwhile).
+   signed_in_only: bool,
    reply:    SyncSender<Result<String, Error>>,
    /// Past it the command is never started, and is dropped if it runs.
    deadline: Instant,
@@ -819,6 +833,7 @@ fn start(job: Job) -> Option<Flight> {
    let Job {
       client,
       request,
+      signed_in_only,
       reply,
       deadline,
       _slot: slot,
@@ -826,6 +841,11 @@ fn start(job: Job) -> Option<Flight> {
    // Its caller has given up, or is about to: never start it.
    if Instant::now() >= deadline {
       let _ = reply.send(Err(Error::Timeout));
+      return None;
+   }
+   // The account signed out while it waited: never run it on that login.
+   if signed_in_only && !held_by_discord(client) {
+      let _ = reply.send(Err(Error::NoAccount));
       return None;
    }
    let Some(&runner) = RUNNER.get() else {
