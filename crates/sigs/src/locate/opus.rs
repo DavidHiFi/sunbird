@@ -82,11 +82,12 @@ const WRAPPER_REACH: usize = 0x2000;
 /// count as `opus_encoder_ctl`.
 const MIN_CTL_WRAPPERS: usize = 3;
 
-/// The encoder's entry points, Win64 builds only, since the hooks pass
-/// `opus_encoder_ctl`'s variadic arguments in Win64 registers.
+/// The encoder's entry points, x86-64 builds only, since the hooks pass
+/// `opus_encoder_ctl`'s variadic arguments in integer registers, as Win64
+/// and System V both do for the ones they keep.
 pub fn encoder(ix: &Index<'_>) -> Found<Encoder> {
-   if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
-      return Err("the Opus encoder hooks need a Win64 build".into());
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("the Opus encoder hooks need an x86-64 build".into());
    }
    let failed = ix
       .literal(b"Opus encoder creation failed")
@@ -168,6 +169,43 @@ fn most_shared(targets: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
       [first, second, ..] if first.1 == second.1 => None,
       [first, ..] => Some(first),
       [] => None,
+   }
+}
+
+/// The one pointer slot calls into `target` (`opus_encode_float`) go
+/// through.
+///
+/// Linux's media library makes every call into libopus through the GOT
+/// (`call [rip + slot]`). Hooking the slot leaves the function's own entry
+/// free for a plugin's native hook.
+pub fn call_slot(ix: &Index<'_>, target: usize) -> Found<usize> {
+   let mut slots = Vec::new();
+   for site in ix.call_sites(target) {
+      // A direct call (from inside libopus) isn't Discord's own and reaches
+      // the entry; only calls through a slot count.
+      let Some(&[0xFF, 0x15, a, b, c, d]) = ix.image.read(site, 6) else {
+         continue;
+      };
+      let disp = isize::try_from(i32::from_le_bytes([a, b, c, d]))
+         .map_err(|_| format!("the call at {site:#x} has no displacement"))?;
+      let slot = (site + 6)
+         .checked_add_signed(disp)
+         .filter(|&slot| ix.image.read_usize(slot) == Some(target))
+         .ok_or_else(|| {
+            format!("the slot the call at {site:#x} reads does not hold {target:#x}")
+         })?;
+      slots.push(slot);
+   }
+   slots.sort_unstable();
+   slots.dedup();
+   match slots[..] {
+      [slot] => Ok(slot),
+      _ => {
+         Err(format!(
+            "{target:#x} is called through {} slots, expected 1",
+            slots.len()
+         ))
+      },
    }
 }
 

@@ -89,7 +89,7 @@ mod sidebar;
 mod sound_volume;
 mod spotify;
 mod staff;
-#[cfg(all(windows, x86_desktop))]
+#[cfg(all(any(windows, target_os = "linux"), x86_desktop))]
 mod stereo;
 mod sticker;
 mod stream;
@@ -548,7 +548,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("sound_volume", || sound_volume::install(&image, &ix));
-   #[cfg(all(windows, x86_desktop))]
+   #[cfg(all(any(windows, target_os = "linux"), x86_desktop))]
    feature("stereo", || stereo::install(&image, &ix, home));
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));

@@ -1452,6 +1452,9 @@ pub const LOCATORS: &[Locator] = &[
       name:     "opus encoder",
       families: DESKTOP,
       run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Elf {
+            return Ok("in libdiscord_media_core.so on Linux: sigscan <it> media".to_owned());
+         }
          if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
             return Ok("not used off Win64".to_owned());
          }
