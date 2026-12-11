@@ -53,12 +53,10 @@ type EncodeFn = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32)
 static ORIG_NEW: OnceLock<NewFn> = OnceLock::new();
 static ORIG_CREATE: OnceLock<CreateFn> = OnceLock::new();
 static ORIG_CTL: OnceLock<CtlFn> = OnceLock::new();
-/// `opus_encoder_ctl`'s entry, which Discord's own calls reach through their
-/// slot detour while [`CTL_SLOT`] holds.
-static CTL_ENTRY: AtomicUsize = AtomicUsize::new(0);
-/// Whether Discord's own ctl calls come through [`ctl_slot_detour`], so the
-/// entry detour sees only other callers (a plugin's native library).
-static CTL_SLOT: AtomicBool = AtomicBool::new(false);
+/// The media library's code, `start..end`: a ctl call returning there is
+/// Discord's own, any other a plugin's native library.
+#[cfg(target_os = "linux")]
+static MEDIA_CODE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static ORIG_ENCODE: OnceLock<EncodeFn> = OnceLock::new();
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static HOME: OnceLock<PathBuf> = OnceLock::new();
@@ -574,21 +572,46 @@ unsafe extern "C" fn create_detour(
    st
 }
 
-/// Keeps `value` as Discord's own for kept ctl `at`.
-fn note_discord(slot: &Slot, at: usize, value: usize) {
-   #[expect(
-      clippy::cast_possible_truncation,
-      clippy::cast_possible_wrap,
-      reason = "an `opus_int32` in a 64-bit register"
-   )]
-   slot.discord[at].store(value as i32, Ordering::Relaxed);
+/// Every ctl call to the encoder. Discord's own values are kept, and the
+/// picked ones sent in their place.
+#[cfg(windows)]
+unsafe extern "C" fn ctl_detour(st: *mut c_void, request: i32, arg1: usize, arg2: usize) -> i32 {
+   // SAFETY: forwarded, every caller counted as Discord.
+   unsafe { ctl_from(st, request, arg1, arg2, true) }
 }
 
-/// Every caller's ctl. Without [`CTL_SLOT`] all of them are Discord's, whose
-/// values are kept. With it only other callers come here: their setters are
-/// held to the picked values while stereo is on and never kept as Discord's,
-/// so switching off puts back Discord's own.
-unsafe extern "C" fn ctl_detour(st: *mut c_void, request: i32, arg1: usize, arg2: usize) -> i32 {
+/// System V entry of the ctl detour: puts the caller's return address in the
+/// fifth argument register (ctl's own arguments stop at `rcx`) for
+/// [`ctl_linux`], so Discord's own calls, which return into the media library,
+/// are told from a plugin's.
+#[cfg(target_os = "linux")]
+#[unsafe(naked)]
+extern "C" fn ctl_detour() {
+   core::arch::naked_asm!(
+      "mov r8, qword ptr [rsp]",
+      "jmp {linux}",
+      linux = sym ctl_linux,
+   );
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn ctl_linux(
+   st: *mut c_void,
+   request: i32,
+   arg1: usize,
+   arg2: usize,
+   caller: usize,
+) -> i32 {
+   let code = MEDIA_CODE[0].load(Ordering::Relaxed)..MEDIA_CODE[1].load(Ordering::Relaxed);
+   // SAFETY: forwarded.
+   unsafe { ctl_from(st, request, arg1, arg2, code.contains(&caller)) }
+}
+
+/// A ctl call. Discord's own setters are kept as Discord's and sent as the
+/// picked values; another caller's (a plugin's) are held to the picked values
+/// while stereo is on and never kept, so switching off puts back Discord's own
+/// even after a plugin's per-frame override.
+unsafe fn ctl_from(st: *mut c_void, request: i32, arg1: usize, arg2: usize, discords: bool) -> i32 {
    let orig = *ORIG_CTL
       .get()
       .expect("the detour only runs once ORIG_CTL is set");
@@ -596,8 +619,13 @@ unsafe extern "C" fn ctl_detour(st: *mut c_void, request: i32, arg1: usize, arg2
    if let Some(slot) = slot_of(st)
       && let Some(at) = CTLS.iter().position(|&(kept, _)| kept == request)
    {
-      if !CTL_SLOT.load(Ordering::Acquire) {
-         note_discord(slot, at, arg1);
+      if discords {
+         #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "an `opus_int32` in a 64-bit register"
+         )]
+         slot.discord[at].store(arg1 as i32, Ordering::Relaxed);
          arg1 = reg(wanted(at, slot));
       } else if ENABLED.load(Ordering::Relaxed) {
          arg1 = reg(wanted(at, slot));
@@ -606,29 +634,6 @@ unsafe extern "C" fn ctl_detour(st: *mut c_void, request: i32, arg1: usize, arg2
    // SAFETY: forwards the ctl's own arguments, the value swapped for the
    // picked one of the same type.
    unsafe { orig(st, request, arg1, arg2) }
-}
-
-/// Discord's own ctl calls, through the slot its wrappers call through: keeps
-/// Discord's value, then goes on through the entry.
-unsafe extern "C" fn ctl_slot_detour(
-   st: *mut c_void,
-   request: i32,
-   arg1: usize,
-   arg2: usize,
-) -> i32 {
-   let mut arg1 = arg1;
-   if let Some(slot) = slot_of(st)
-      && let Some(at) = CTLS.iter().position(|&(kept, _)| kept == request)
-   {
-      note_discord(slot, at, arg1);
-      arg1 = reg(wanted(at, slot));
-   }
-   // SAFETY: `CTL_ENTRY` is `opus_encoder_ctl`, set before the slot pointed
-   // here; its own detour forwards the call.
-   let entry = unsafe { std::mem::transmute::<usize, CtlFn>(CTL_ENTRY.load(Ordering::Acquire)) };
-   // SAFETY: forwards the ctl's own arguments, the value swapped for the
-   // picked one of the same type.
-   unsafe { entry(st, request, arg1, arg2) }
 }
 
 unsafe extern "C" fn encode_detour(
@@ -803,26 +808,17 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
    }
 }
 
-/// The pointer slots Discord's own calls into libopus go through, on builds
-/// that call it through the GOT (Linux).
-#[derive(Clone, Copy)]
-struct Slots {
-   encode: usize,
-   ctl:    usize,
-}
-
 /// Hooks the four entry points. The ctl, create and encode hooks go in first
 /// and the constructor's last, only when the other three are in, so Discord
 /// never gets a stereo encoder without them. Each original is kept before
-/// anything can reach its detour. With `slots`, Discord's encode calls are
-/// taken at their slot instead of the function's entry, which stays free for a
-/// plugin's own hook, and Discord's ctl calls at theirs, so only Discord's own
-/// values are kept as Discord's.
+/// anything can reach its detour. With `encode_slot`, Discord's encode calls
+/// are taken at the pointer slot they go through instead of the function's
+/// entry, which stays free for a plugin's own hook.
 fn hook_encoder(
    image: &Image<'static>,
    enc: &phoenix_sigs::locate::opus::Encoder,
    on: bool,
-   slots: Option<Slots>,
+   encode_slot: Option<usize>,
 ) {
    // SAFETY: runs before Discord's threads call into the encoder, and each
    // detour has its target's ABI.
@@ -837,17 +833,6 @@ fn hook_encoder(
    if let Some(ctl) = ctl {
       let _ = ORIG_CTL.set(ctl);
    }
-   CTL_ENTRY.store(enc.ctl, Ordering::Release);
-   let ctl_slot = slots.is_none_or(|slots| {
-      let swapped = swap_slot(
-         image,
-         slots.ctl,
-         enc.ctl,
-         ctl_slot_detour as *const () as usize,
-      );
-      CTL_SLOT.store(swapped, Ordering::Release);
-      swapped
-   });
    // SAFETY: as above.
    let create = unsafe {
       crate::hook::<CreateFn>(
@@ -860,7 +845,7 @@ fn hook_encoder(
    if let Some(create) = create {
       let _ = ORIG_CREATE.set(create);
    }
-   let encode = slots.map_or_else(
+   let encode = encode_slot.map_or_else(
       || {
          // SAFETY: as above.
          let encode = unsafe {
@@ -876,7 +861,7 @@ fn hook_encoder(
          }
          encode.is_some()
       },
-      |slots| {
+      |slot| {
          // SAFETY: `encode_float` is `opus_encode_float`, which the slot
          // holds; the detour can run as soon as the slot changes, so it needs
          // this first.
@@ -884,13 +869,13 @@ fn hook_encoder(
          let _ = ORIG_ENCODE.set(orig);
          swap_slot(
             image,
-            slots.encode,
+            slot,
             enc.encode_float,
             encode_detour as *const () as usize,
          )
       },
    );
-   if ctl.is_none() || !ctl_slot || create.is_none() || !encode {
+   if ctl.is_none() || create.is_none() || !encode {
       log::warn!("stereo: not every encoder hook went in, voice stays as Discord sends it");
       return;
    }
@@ -918,12 +903,7 @@ fn hook_encoder(
       enc.create,
       enc.ctl,
       enc.encode_float,
-      slots.map_or_else(String::new, |slots| {
-         format!(
-            " through slot {:#x}, ctl slot {:#x}",
-            slots.encode, slots.ctl
-         )
-      }),
+      encode_slot.map_or_else(String::new, |slot| format!(" through slot {slot:#x}")),
       if on { "on" } else { "off" }
    );
 }
@@ -1106,14 +1086,13 @@ fn media_library(_home: &Path, main_err: &str, on: bool) {
    let started = std::time::Instant::now();
    let ix = phoenix_sigs::index::Index::new(image, phoenix_sigs::index::Isa::HOST);
    let found = phoenix_sigs::locate::opus::encoder(&ix).and_then(|enc| {
-      let slots = Slots {
-         encode: phoenix_sigs::locate::opus::call_slot(&ix, enc.encode_float)?,
-         ctl:    phoenix_sigs::locate::opus::call_slot(&ix, enc.ctl)?,
-      };
-      Ok((enc, slots))
+      Ok((
+         enc,
+         phoenix_sigs::locate::opus::call_slot(&ix, enc.encode_float)?,
+      ))
    });
    drop(ix);
-   let (enc, slots) = match found {
+   let (enc, slot) = match found {
       Ok(found) => found,
       Err(err) => {
          log::warn!("stereo: {err} in {MEDIA_LIBRARY}, voice stays as Discord sends it");
@@ -1124,7 +1103,16 @@ fn media_library(_home: &Path, main_err: &str, on: bool) {
       "stereo: found the encoder in {MEDIA_LIBRARY} in {:?}",
       started.elapsed()
    );
-   hook_encoder(image, &enc, on, Some(slots));
+   let code = image
+      .segments
+      .iter()
+      .filter(|segment| segment.executable)
+      .map(|segment| segment.addr..segment.addr + segment.bytes.len())
+      .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+      .unwrap_or(0..0);
+   MEDIA_CODE[0].store(code.start, Ordering::Relaxed);
+   MEDIA_CODE[1].store(code.end, Ordering::Relaxed);
+   hook_encoder(image, &enc, on, Some(slot));
    capture::install(image, handle);
 }
 

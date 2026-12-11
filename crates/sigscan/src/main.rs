@@ -181,13 +181,8 @@ fn media(ix: &Index<'_>) -> misstep::Result<()> {
       "opus encoder", found.new, found.create, found.ctl, found.encode_float
    );
    if ix.image.format == Format::Elf {
-      for (name, target) in [
-         ("opus encode slot", found.encode_float),
-         ("opus ctl slot", found.ctl),
-      ] {
-         let slot = locate::opus::call_slot(ix, target).map_err(misstep::Report::msg)?;
-         println!("ok    {name:<20} {slot:#x}");
-      }
+      let slot = locate::opus::call_slot(ix, found.encode_float).map_err(misstep::Report::msg)?;
+      println!("ok    {:<20} {slot:#x}", "opus encode slot");
    }
    Ok(())
 }

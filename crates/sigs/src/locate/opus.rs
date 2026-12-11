@@ -172,12 +172,12 @@ fn most_shared(targets: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
    }
 }
 
-/// The one pointer slot calls into `target` (`opus_encode_float`,
-/// `opus_encoder_ctl`) go through.
+/// The one pointer slot calls into `target` (`opus_encode_float`) go
+/// through.
 ///
 /// Linux's media library makes every call into libopus through the GOT
 /// (`call [rip + slot]`). Hooking the slot leaves the function's own entry
-/// free for a plugin's native hook, and tells Discord's own calls from others.
+/// free for a plugin's native hook.
 pub fn call_slot(ix: &Index<'_>, target: usize) -> Found<usize> {
    let mut slots = Vec::new();
    for site in ix.call_sites(target) {
