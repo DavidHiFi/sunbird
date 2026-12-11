@@ -2,7 +2,7 @@ package sunbird:plugin@0.1.0;
 
 /// Handlers name the node, list or decorator that fired by the `tag` it was created with.
 interface ui {
-   use types.{icon, rgb, snowflake, place};
+   use types.{icon, rgb, snowflake, place, composer-text};
 
    enum space { none, xs, sm, md, lg, xl }
    enum align { start, center, end, stretch }
@@ -399,6 +399,10 @@ interface ui {
    /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
    /// on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;
+   /// The open channel's message box as it last drew, or none before one drew. Selecting a range
+   /// and then calling `insert-composer` replaces that range, which wraps or rewrites the
+   /// selection. Desktop only.
+   composer: func() -> option<composer-text>;
    /// Shows `channel` in `guild`, or among the DMs without one, scrolled to `message` when given,
    /// as a clicked message link does. Desktop only.
    navigate: func(guild: option<snowflake>, channel: snowflake, message: option<snowflake>) -> result<_, ui-error>;
