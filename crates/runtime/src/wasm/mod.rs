@@ -27,6 +27,7 @@ pub mod picks;
 pub mod regex;
 pub mod session;
 pub mod tabs;
+pub mod voice;
 
 use std::{
    collections::{
@@ -157,7 +158,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 23] = [
+const GRANTED: [(&str, Option<Permission>); 24] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -179,6 +180,7 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("gateway-send", Some(Permission::GatewaySend)),
+   ("voice", Some(Permission::Voice)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -235,6 +237,7 @@ pub struct Exports {
    gif:           Option<handlers::gif_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
+   voice:         Option<handlers::voice_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -271,6 +274,7 @@ impl Exports {
          gif:           optional!(gif_handler),
          account:       optional!(account_handler),
          gateway_send:  optional!(gateway_send_handler),
+         voice:         optional!(voice_handler),
       })
    }
 }

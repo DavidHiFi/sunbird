@@ -53,6 +53,7 @@ enum Grant {
    Messages,
    Native,
    GatewaySend,
+   Voice,
 }
 
 impl Grant {
@@ -66,11 +67,12 @@ impl Grant {
          "messages" => Ok(Self::Messages),
          "native" => Ok(Self::Native),
          "gateway_send" => Ok(Self::GatewaySend),
+         "voice" => Ok(Self::Voice),
          _ => {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, gateway_send",
+                native, gateway_send, voice",
             ))
          },
       }
@@ -86,6 +88,7 @@ impl Grant {
          Self::Messages => "with-messages",
          Self::Native => "with-native",
          Self::GatewaySend => "with-gateway-send",
+         Self::Voice => "with-voice",
       }
    }
 }
@@ -244,6 +247,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let write = has(|grant| matches!(grant, Grant::DiscordWrite));
    let messages = has(|grant| matches!(grant, Grant::Messages));
    let gateway_send = has(|grant| matches!(grant, Grant::GatewaySend));
+   let voice = has(|grant| matches!(grant, Grant::Voice));
 
    let handlers = quote!(exports::sunbird::plugin);
    let imports = quote!(sunbird::plugin);
@@ -734,6 +738,26 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "voice-handler",
+         grant:   Some(("voice", voice)),
+         methods: &["voice_levels"],
+         items:   quote! {
+            /// Everyone's levels in the account's call, from a
+            /// `voice::watch_levels` with `tag`. Empty when the account left.
+            async fn voice_levels(_tag: Tag, _levels: Vec<#imports::voice::Level>) {}
+         },
+         forward: quote! {
+            impl #handlers::voice_handler::Guest for SunbirdExports {
+               async fn on_levels(tag: u32, levels: Vec<#imports::voice::Level>) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::voice_levels(tag, levels).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "discord-handler",
          grant:   Some(("discord_read", discord)),
          methods: &["discord_response"],
@@ -944,6 +968,9 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    }
    if gateway_send {
       errors.push(quote!(#imports::gateway_send::SendError));
+   }
+   if voice {
+      errors.push(quote!(#imports::voice::VoiceError));
    }
    let require_http = has(|grant| matches!(grant, Grant::Http)).then(|| {
       quote!(#imports::http::require_grant();)

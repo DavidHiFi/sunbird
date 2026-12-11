@@ -1,0 +1,104 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `voice` grant. Reads and drives the account's own voice connection through the
+/// client's voice engine, on this device. Desktop only: other builds answer
+/// `not-on-this-platform`.
+interface voice {
+   use types.{snowflake};
+
+   enum voice-error {
+      /// This build has no voice engine plugins can reach.
+      not-on-this-platform,
+      /// The account is in no voice channel or call.
+      not-connected,
+      /// An argument is out of range, like a volume above 200.
+      bad-argument,
+      /// The voice engine refused or failed.
+      failed,
+   }
+
+   /// The account's own voice connection.
+   record voice-state {
+      guild: option<snowflake>,
+      channel: option<snowflake>,
+      connected: bool,
+      self-mute: bool,
+      self-deaf: bool,
+      /// Muted by the server, or by the input device's own switch.
+      muted: bool,
+      self-video: bool,
+      streaming: bool,
+      ping-ms: option<u32>,
+   }
+
+   /// Someone in a voice channel, as the voice engine sees them now.
+   record participant {
+      user: snowflake,
+      speaking: bool,
+      muted: bool,
+      deafened: bool,
+      video: bool,
+      streaming: bool,
+   }
+
+   /// One loudness reading.
+   record level {
+      user: snowflake,
+      /// dBFS, -100 for silence. For the left channel when `right-db` is set.
+      db: f32,
+      /// The right channel, when the source is stereo. Every source the voice engine exposes is
+      /// mono today, so it is always none.
+      right-db: option<f32>,
+      /// From the speaking flag, which is fresh every frame even where `db` is not.
+      speaking: bool,
+      /// From the user's stream audio rather than their voice.
+      from-stream: bool,
+      /// The signed-in account's own microphone or stream.
+      mine: bool,
+      /// How old `db` is in milliseconds. The own microphone is fresh every frame; the voice
+      /// engine refreshes other people's and stream levels about once a second.
+      age-ms: u32,
+   }
+
+   /// Keeps `voice-handler.on-levels` coming while it lives.
+   resource level-watch;
+
+   state: async func() -> result<voice-state, voice-error>;
+   /// Who is in `channel`, or in the account's own channel when none.
+   participants: async func(channel: option<snowflake>) -> result<list<participant>, voice-error>;
+
+   /// `user`'s volume on this device, in percent from 0 to 200.
+   local-volume: async func(user: snowflake) -> result<u32, voice-error>;
+   set-local-volume: async func(user: snowflake, percent: u32) -> result<_, voice-error>;
+   /// Whether `user` is muted on this device only.
+   local-mute: async func(user: snowflake) -> result<bool, voice-error>;
+   set-local-mute: async func(user: snowflake, muted: bool) -> result<_, voice-error>;
+   /// Whether `user`'s camera is hidden on this device only.
+   local-video-off: async func(user: snowflake) -> result<bool, voice-error>;
+   set-local-video-off: async func(user: snowflake, off: bool) -> result<_, voice-error>;
+   /// With `user`, mutes everyone else in the account's channel on this device, and with none
+   /// unmutes those this plugin's solo muted. Nobody already muted by hand is touched. Returns
+   /// who it changed.
+   solo: async func(user: option<snowflake>) -> result<list<snowflake>, voice-error>;
+
+   /// Joins voice channel `channel` in `guild`, or moves there from the current one. This is the
+   /// account's real voice state, which everyone in the channel sees.
+   join: async func(guild: option<snowflake>, channel: snowflake) -> result<_, voice-error>;
+   leave: async func() -> result<_, voice-error>;
+   set-self-mute: async func(muted: bool) -> result<_, voice-error>;
+   set-self-deaf: async func(deafened: bool) -> result<_, voice-error>;
+   camera-off: async func() -> result<_, voice-error>;
+
+   /// Calls `voice-handler.on-levels` with `tag` up to `fps` times a second (1 to 30) with
+   /// everyone's levels in the account's channel, and stream audio levels when `streams` is set.
+   /// An empty list means the account left voice. Reading the own microphone's level switches
+   /// the voice engine's level monitor on while any watch lives, and back off after if it was
+   /// off before.
+   watch-levels: func(tag: u32, fps: u32, streams: bool) -> result<level-watch, voice-error>;
+}
+
+interface voice-handler {
+   use voice.{level};
+
+   on-levels: async func(tag: u32, levels: list<level>);
+}
