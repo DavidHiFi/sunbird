@@ -16,6 +16,14 @@
 //!
 //! x86-64 only: the getter and flag are read from the exact instructions
 //! around their calls.
+//!
+//! The runtime writes a byte through what `auto(cx)` returns, so the flag
+//! counts only where its argument is proven to be the setter's own `cx`: in
+//! the setter, `rdi` at `call auto` is copied from a callee-saved register the
+//! entry block copied `rdx` (the setter's third argument) into, and nothing
+//! else in the function writes that register; in Auto Streamer Mode, `rdi` at
+//! `call auto` and `rdx` at `call set` are copied from one such single-valued
+//! register. Anything else is refused, and the tweak stays off.
 
 use iced_x86::{
    Decoder,
@@ -31,6 +39,7 @@ use crate::{
    Found,
    index::{
       Index,
+      flow::jumps_away,
       op::{
          Op,
          Step,
@@ -121,20 +130,195 @@ fn negated_into_setter(ix: &Index<'_>, steps: &[Step], at: usize, setter: usize)
    false
 }
 
-/// The callees in `steps` that are followed at once by
-/// `mov byte ptr [rax], value`.
-fn calls_storing(ix: &Index<'_>, steps: &[Step], value: u64) -> Vec<usize> {
+/// The calls in `steps` that are followed at once by
+/// `mov byte ptr [rax], value`, as (step index, callee).
+fn calls_storing(ix: &Index<'_>, steps: &[Step], value: u64) -> Vec<(usize, usize)> {
    steps
       .windows(2)
-      .filter_map(|pair| {
+      .enumerate()
+      .filter_map(|(at, pair)| {
          let Op::Call(callee) = pair[0].op else {
             return None;
          };
          decode(ix, &pair[1])
             .is_some_and(|insn| stores_byte_through_rax(&insn, value))
-            .then_some(callee)
+            .then_some((at, callee))
       })
       .collect()
+}
+
+/// The registers System V calls keep.
+const CALLEE_SAVED: [Register; 6] = [
+   Register::RBX,
+   Register::RBP,
+   Register::R12,
+   Register::R13,
+   Register::R14,
+   Register::R15,
+];
+
+/// `reg` as a bit of [`Step::writes`].
+fn bit(reg: Register) -> u32 {
+   1 << reg.number()
+}
+
+/// `mov dst, src` between two 64-bit registers.
+fn copy64(ix: &Index<'_>, step: &Step) -> Option<(Register, Register)> {
+   let insn = decode(ix, step)?;
+   (insn.mnemonic() == Mnemonic::Mov
+      && insn.op0_kind() == OpKind::Register
+      && insn.op1_kind() == OpKind::Register
+      && insn.op0_register().is_gpr64()
+      && insn.op1_register().is_gpr64())
+   .then(|| (insn.op0_register(), insn.op1_register()))
+}
+
+const fn transfers(step: &Step) -> bool {
+   matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret)
+}
+
+/// Where the branches and jumps in `steps` land.
+fn landings(steps: &[Step]) -> Vec<usize> {
+   steps
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Jump(target) | Op::Branch(target) => Some(target),
+            _ => None,
+         }
+      })
+      .collect()
+}
+
+/// Whether `steps` from `at` are only `pop`s up to a `ret` or jump: an
+/// epilogue, after which this function reads none of the registers it pops.
+fn epilogue(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
+   for step in &steps[at..] {
+      if matches!(step.op, Op::Ret | Op::Jump(_)) {
+         return true;
+      }
+      if !decode(ix, step).is_some_and(|insn| insn.mnemonic() == Mnemonic::Pop) {
+         return false;
+      }
+   }
+   false
+}
+
+/// Which of the function's `steps` its entry reaches without unwinding:
+/// falling through (calls return), and through its own branches and jumps.
+/// `None` when an indirect jump hides where the flow goes, or when code it
+/// doesn't reach (a landing pad) jumps back into code it does.
+fn reached(steps: &[Step]) -> Option<Vec<bool>> {
+   let index_of = |target: usize| steps.binary_search_by_key(&target, |step| step.at).ok();
+   let mut seen = vec![false; steps.len()];
+   let mut todo = vec![0];
+   while let Some(at) = todo.pop() {
+      if at >= steps.len() || seen[at] {
+         continue;
+      }
+      seen[at] = true;
+      let step = &steps[at];
+      match step.op {
+         Op::Ret => {},
+         // Out of the function, a tail call.
+         Op::Jump(target) => todo.extend(index_of(target)),
+         Op::Branch(target) => todo.extend(index_of(target).into_iter().chain([at + 1])),
+         _ if jumps_away(step) => return None,
+         _ => todo.push(at + 1),
+      }
+   }
+   let rejoins = steps.iter().zip(&seen).any(|(step, &reached)| {
+      !reached
+         && match step.op {
+            Op::Jump(target) | Op::Branch(target) => index_of(target).is_some_and(|to| seen[to]),
+            _ => false,
+         }
+   });
+   (!rejoins).then_some(seen)
+}
+
+/// The one write that gives callee-saved `reg` its value everywhere the
+/// function `steps` runs without unwinding: it sits in the entry block (before
+/// any call, branch or return, and where no branch lands at or before it),
+/// and the code the entry reaches writes `reg` nowhere else but in epilogue
+/// pops. Its step index.
+fn single_value(ix: &Index<'_>, steps: &[Step], reg: Register) -> Option<usize> {
+   if !CALLEE_SAVED.contains(&reg) {
+      return None;
+   }
+   let reached = reached(steps)?;
+   let entry_end = steps.iter().position(transfers).unwrap_or(steps.len());
+   let mut def = None;
+   for (at, step) in steps.iter().enumerate() {
+      if step.writes & bit(reg) == 0 || !reached[at] {
+         continue;
+      }
+      if at < entry_end && def.is_none() {
+         def = Some(at);
+      } else if !epilogue(ix, steps, at) {
+         return None;
+      }
+   }
+   let def = def?;
+   let first = steps.first()?.at;
+   let def_at = steps[def].at;
+   if landings(steps)
+      .iter()
+      .any(|&target| (first..=def_at).contains(&target))
+   {
+      return None;
+   }
+   Some(def)
+}
+
+/// The single-valued register ([`single_value`]) `arg` is copied from right
+/// before the call `steps[call]`, with no other write to `arg`, transfer or
+/// branch landing between the copy and the call, and its write's index.
+fn arg_from(ix: &Index<'_>, steps: &[Step], call: usize, arg: Register) -> Option<(Register, usize)> {
+   // A call only unwinding reaches proves nothing about the normal flow.
+   if !reached(steps)?.get(call).copied().unwrap_or(false) {
+      return None;
+   }
+   let landings = landings(steps);
+   for back in (0..call).rev() {
+      let step = &steps[back];
+      if transfers(step) || landings.contains(&steps[back + 1].at) {
+         return None;
+      }
+      if step.writes & bit(arg) != 0 {
+         let (dst, src) = copy64(ix, step)?;
+         if dst != arg {
+            return None;
+         }
+         return single_value(ix, steps, src).map(|def| (src, def));
+      }
+   }
+   None
+}
+
+/// Whether `rdi` at the setter's own `call auto` (`steps[call]`) is the
+/// setter's `cx`: a register its entry block copied `rdx` into, before any
+/// write to `rdx`.
+fn takes_setters_cx(ix: &Index<'_>, steps: &[Step], call: usize) -> bool {
+   let Some((_, def)) = arg_from(ix, steps, call, Register::RDI) else {
+      return false;
+   };
+   copy64(ix, &steps[def]).is_some_and(|(_, src)| src == Register::RDX)
+      && steps[..def]
+         .iter()
+         .all(|step| step.writes & bit(Register::RDX) == 0)
+}
+
+/// Whether `rdi` at `call auto` (`steps[call]`) is the `cx` some call to
+/// `setter` in the same function passes in `rdx`.
+fn takes_callers_cx(ix: &Index<'_>, steps: &[Step], call: usize, setter: usize) -> bool {
+   let Some((holder, _)) = arg_from(ix, steps, call, Register::RDI) else {
+      return false;
+   };
+   steps.iter().enumerate().any(|(at, step)| {
+      step.op == Op::Call(setter)
+         && arg_from(ix, steps, at, Register::RDX).is_some_and(|(reg, _)| reg == holder)
+   })
 }
 
 /// Finds the setter through the analytics event it reports, the getter through
@@ -197,20 +381,29 @@ pub fn streamer_mode(ix: &Index<'_>) -> Found<StreamerMode> {
    if getter.end - getter.start > 0x200 {
       return Err(format!("{get:#x} is too large to be Streamer Mode's getter"));
    }
-   // The flag: the setter clears it through the pointer a call returns, and
-   // another caller of the setter (Auto Streamer Mode) sets it the same way.
-   let cleared = calls_storing(ix, &setter_steps, 0);
+   // The flag: the setter clears it through the pointer a call on its own
+   // `cx` returns, and another caller of the setter (Auto Streamer Mode) sets
+   // it the same way, on the `cx` it passes the setter.
+   let cleared = calls_storing(ix, &setter_steps, 0)
+      .into_iter()
+      .filter(|&(at, _)| takes_setters_cx(ix, &setter_steps, at))
+      .map(|(_, callee)| callee)
+      .collect::<Vec<_>>();
    let mut autos = Vec::new();
    for caller in callers.iter() {
-      for candidate in calls_storing(ix, &caller.steps(), 1) {
-         if cleared.contains(&candidate) && !autos.contains(&candidate) {
+      let steps = caller.steps();
+      for (at, candidate) in calls_storing(ix, &steps, 1) {
+         if cleared.contains(&candidate)
+            && !autos.contains(&candidate)
+            && takes_callers_cx(ix, &steps, at, setter.start)
+         {
             autos.push(candidate);
          }
       }
    }
    let [auto] = autos[..] else {
       return Err(format!(
-         "{:#x}: {} candidate Auto Streamer Mode flags",
+         "{:#x}: {} candidate Auto Streamer Mode flags taking the setter's cx",
          setter.start,
          autos.len()
       ));
