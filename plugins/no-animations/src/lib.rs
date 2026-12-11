@@ -9,6 +9,14 @@ struct Options {
       tweak = NoAnimationMessageFade
    )]
    message_fade: bool,
+   #[setting(
+      key = "typingDots",
+      title = "Typing dots",
+      description = "Keep the typing indicator's dots still instead of bouncing them (Windows)",
+      default = true,
+      tweak = NoAnimationTypingDots
+   )]
+   typing_dots: bool,
 }
 
 struct NoAnimations;

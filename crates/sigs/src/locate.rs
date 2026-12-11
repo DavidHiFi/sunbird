@@ -107,6 +107,8 @@ pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
 #[cfg(desktop_locators)]
+pub mod typing_dots;
+#[cfg(desktop_locators)]
 pub mod wheel;
 
 #[cfg(desktop_locators)]
@@ -1040,6 +1042,18 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             message_fade::message_fade(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "typing dots",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == (crate::index::Isa::X86_64 { win64: true }) {
+            typing_dots::typing_dots(ix).map(|found| format!("{found:#x}"))
+         } else {
+            Ok("Windows x86-64 only".to_owned())
          }
       },
    },
