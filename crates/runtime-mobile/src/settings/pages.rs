@@ -58,7 +58,7 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
          .map(|(index, plugin)| {
             if !plugin.state.supported() {
                return button_row(
-                  &format!("{} (Unsupported)", plugin.name),
+                  &format!("{} (Unsupported)", plugin.display_name()),
                   ICON_PLUGIN,
                   Some(Press::OpenPlugin(index)),
                   true,
@@ -71,7 +71,7 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
                .or_else(|| plugin.header.description.clone());
             switch_row(
                Some(ICON_PLUGIN),
-               &plugin.name,
+               &plugin.display_name(),
                subtitle.as_deref(),
                plugin.state.is_on(),
                Press::OpenPlugin(index),

@@ -1,7 +1,8 @@
 //! A plugin's modal page: what it is and reaches, its actions, and its
-//! settings while it is on.
+//! settings, on or off.
 
 use std::{
+   collections::BTreeSet,
    ffi::c_void,
    ptr,
    sync::{
@@ -46,6 +47,26 @@ struct OpenSelect {
    select: Option<(String, String)>,
 }
 
+/// Plugins whose settings page is being read while they are off.
+static READING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Starts reading the settings page of `name` while it is off, and shows the
+/// page again once it is in.
+fn read_settings(name: &str) {
+   let owned = name.to_owned();
+   let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+   let started = phoenix_runtime::describe(name, move || {
+      READING
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(&owned);
+      refresh(&owned);
+   });
+   if started {
+      reading.insert(name.to_owned());
+   }
+}
+
 /// Opens `name`'s settings page, or its details when it has no settings.
 pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
    // Without text elements every label and option on the page would be blank.
@@ -59,6 +80,7 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
       open.opened += 1;
       open.select = None;
    }
+   read_settings(name);
    if let Some(spec) = page(name) {
       crate::modal::prime_page(&spec, app, window);
       *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -86,16 +108,16 @@ fn list() -> PageModalSpec {
    let mut pages = Vec::new();
    let mut switches = Vec::new();
    for plugin in &plugins {
-      if plugin.state.is_on() && !plugin.settings.is_empty() {
+      if !plugin.settings.is_empty() || plugin.header.has_settings {
          let owned = plugin.name.clone();
-         pages.push(page_button(&plugin.name, false, move || {
+         pages.push(page_button(&plugin.display_name(), false, move || {
             open(&owned, ptr::null_mut(), ptr::null_mut());
          }));
       }
       let owned = plugin.name.clone();
       switches.push(ModalSection::Switch {
          id:          format!("sunbird-plugin-list:{}", plugin.name),
-         label:       plugin.name.clone(),
+         label:       plugin.display_name(),
          description: plugin.header.description.clone(),
          checked:     plugin.state.is_on(),
          on_toggle:   Arc::new(move |on| {
@@ -195,24 +217,43 @@ fn page(name: &str) -> Option<PageModalSpec> {
       text:  about(&plugin),
    });
    sections.push(ModalSection::Footer(page_actions(&plugin)));
+   let on = plugin.state.is_on();
    if plugin.settings.is_empty() {
+      if !on && plugin.header.has_settings {
+         let reading = READING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name);
+         sections.push(ModalSection::Text {
+            title: Some("Settings".to_owned()),
+            text:  if reading {
+               "Loading settings…"
+            } else {
+               "These settings show once the plugin has been on."
+            }
+            .to_owned(),
+         });
+      }
       return Some(PageModalSpec {
-         title: plugin.name,
+         title: plugin.display_name(),
          sections,
       });
    }
-   if plugin.state.is_on() {
-      for setting in &plugin.settings {
-         sections.push(setting_section(&plugin.name, setting));
-      }
-   } else {
+   if !on {
       sections.push(ModalSection::Text {
-         title: Some("Settings".to_owned()),
-         text:  "Turn the plugin on to change them.".to_owned(),
+         title: None,
+         text:  "This plugin is off. Changes save now and apply when you turn it on.".to_owned(),
       });
    }
+   for setting in &plugin.settings {
+      // A button runs something in the plugin, which needs it on.
+      if !on && matches!(setting.control, Control::Button) {
+         continue;
+      }
+      sections.push(setting_section(&plugin.name, setting));
+   }
    Some(PageModalSpec {
-      title: plugin.name,
+      title: plugin.display_name(),
       sections,
    })
 }

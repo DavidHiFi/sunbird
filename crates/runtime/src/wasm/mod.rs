@@ -146,9 +146,14 @@ struct Manifest {
    description: Option<String>,
    version:     Option<String>,
    author:      Option<String>,
+   /// The name to show instead of the plugin id.
+   name:        Option<String>,
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   /// The plugin defines a settings page when it starts.
+   #[serde(default)]
+   settings:    bool,
 }
 
 impl Manifest {
@@ -205,6 +210,8 @@ pub struct Guest {
    allowed:  Duration,
    /// Why `init` refused, which the executor turns into the failed state.
    refused:  Option<String>,
+   /// Run only to read the settings page: `settings.define` stops it there.
+   describing:  bool,
 }
 
 /// A plugin's state that outlives its store across restarts.
@@ -309,10 +316,12 @@ fn token() -> u64 {
 }
 
 pub(crate) struct Plugin {
-   shared: Arc<Shared>,
-   bytes:  Arc<[u8]>,
-   header: Header,
-   state:  Mutex<Lifecycle>,
+   shared:    Arc<Shared>,
+   bytes:     Arc<[u8]>,
+   header:    Header,
+   state:     Mutex<Lifecycle>,
+   /// A read of its settings page while off was started, so it runs once.
+   described: AtomicBool,
 }
 
 pub(super) struct Checked {
@@ -672,12 +681,14 @@ impl Host {
       let Choices { enabled, chosen } = choices;
       let requested = manifest.starts(enabled);
       let header = Header {
-         platform:    manifest.platform,
-         description: manifest.description,
-         version:     manifest.version,
-         author:      manifest.author,
-         default_off: manifest.enabled == Some(false),
-         min_sunbird: manifest.min_sunbird,
+         platform:     manifest.platform,
+         description:  manifest.description,
+         version:      manifest.version,
+         author:       manifest.author,
+         display_name: manifest.name,
+         has_settings: manifest.settings,
+         default_off:  manifest.enabled == Some(false),
+         min_sunbird:  manifest.min_sunbird,
       };
       let token = token();
       let plugin = Arc::new(Plugin {
@@ -692,6 +703,7 @@ impl Host {
          }),
          bytes: bytes.into(),
          header,
+         described: AtomicBool::new(false),
          state: Mutex::new(if matches!(code, Code::Foreign) {
             Lifecycle::Unsupported { requested }
          } else if requested {
@@ -728,6 +740,7 @@ impl Host {
          cpu_at:   Duration::ZERO,
          allowed:  Duration::ZERO,
          refused:  None,
+         describing:  false,
       };
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);
@@ -768,10 +781,74 @@ impl Host {
       }));
    }
 
-   /// Compiles plugin `plugin` and boots it under `token`.
-   fn restart(&'static self, plugin: &Arc<Plugin>, token: u64) {
+   /// Reads the settings page of plugin `name` while it is off, on a pool
+   /// thread: runs its `init` until it defines its settings, then drops the
+   /// run and calls `done`. The page then shows, and changes made on it apply
+   /// once it is on. False when there is nothing to read.
+   pub fn describe(&'static self, name: &str, done: Box<dyn FnOnce() + Send>) -> bool {
+      let Some(plugin) = self.plugin(name) else {
+         return false;
+      };
+      if !plugin.header.has_settings
+         || !lock(&plugin.shared.specs).is_empty()
+         || !matches!(*lock(&plugin.state), Lifecycle::Off)
+         || plugin.described.swap(true, Ordering::AcqRel)
+      {
+         return false;
+      }
+      session::detach(move || {
+         match self.relink(&plugin) {
+            Ok(pre) => self.read_settings(&plugin, &pre),
+            Err(err) => log::warn!("[{}] settings page: {err}", plugin.shared.name),
+         }
+         done();
+      });
+      true
+   }
+
+   fn read_settings(&self, plugin: &Arc<Plugin>, pre: &InstancePre<Guest>) {
+      // No plugin behind the session, so the stop at `define` counts as no
+      // trap.
+      let session = Arc::new(Session::new(Arc::clone(&plugin.shared), Weak::new()));
+      let guest = Guest {
+         plugin:      Arc::clone(&plugin.shared),
+         session:     Arc::downgrade(&session),
+         table:       ResourceTable::new(),
+         holds:       BTreeMap::new(),
+         gif_handler: false,
+         blocking:    false,
+         burst:       Duration::ZERO,
+         cpu_at:      Duration::ZERO,
+         allowed:     Duration::ZERO,
+         refused:     None,
+         describing:  true,
+      };
+      let mut store = session::store(&self.engine, guest);
+      session::arm(&mut store, INSTANTIATE_BUDGET);
+      self.clock.enter();
+      let instance = futures::executor::block_on(pre.instantiate_async(&mut store))
+         .and_then(|instance| Exports::load(&mut store, pre, &instance));
+      self.clock.leave();
+      match instance {
+         Ok(instance) => {
+            session.start(Live {
+               store,
+               instance: Arc::new(instance),
+            });
+            session.blocking(async |accessor, instance| {
+               instance.lifecycle.call_init(accessor).await.map(drop)
+            });
+            session.close();
+         },
+         Err(err) => log::warn!("[{}] settings page: {err:#}", plugin.shared.name),
+      }
+   }
+
+   /// Links plugin `plugin`'s code, refusing code that asks for other grants
+   /// than it was loaded with.
+   fn relink(&self, plugin: &Plugin) -> Result<InstancePre<Guest>, WasmError> {
       let name = &plugin.shared.name;
-      let linked = self.link(name, &plugin.bytes).and_then(|(pre, grants)| {
+      self.link(name, &plugin.bytes).and_then(|(pre, grants)| {
          // A plugin loaded while off took its grants from its import names,
          // and its code must not link against more.
          match &*plugin.shared.permissions {
@@ -783,7 +860,12 @@ impl Host {
                })
             },
          }
-      });
+      })
+   }
+
+   /// Compiles plugin `plugin` and boots it under `token`.
+   fn restart(&'static self, plugin: &Arc<Plugin>, token: u64) {
+      let linked = self.relink(plugin);
       match linked {
          Ok(pre) => self.boot(plugin, &pre, token),
          Err(err) => plugin.fail_start(token, err.to_string()),
@@ -1155,6 +1237,7 @@ impl Plugin {
          name: self.shared.name.clone(),
          state,
          installed: true,
+         bundled: host().is_some_and(|host| host.bundled(&self.shared.name).is_some()),
          header: self.header.clone(),
          settings: specs
             .iter()
@@ -1360,6 +1443,57 @@ mod platform_tests {
       assert!(!plugin.info().state.supported());
       assert!(plugin.session().is_none());
       assert!(host.toggled().0.iter().any(|enabled| enabled == name));
+      host.unload(name);
+   }
+
+   #[test]
+   fn the_manifest_names_the_plugin_and_says_it_has_settings() {
+      let manifest: Manifest =
+         serde_json::from_str(r#"{"name":"Show Hidden Channels","settings":true,"later":1}"#)
+            .unwrap();
+      assert_eq!(manifest.name.as_deref(), Some("Show Hidden Channels"));
+      assert!(manifest.settings);
+      let old: Manifest = serde_json::from_str(r#"{"author":"Halo"}"#).unwrap();
+      assert!(old.name.is_none());
+      assert!(!old.settings);
+   }
+
+   /// Needs a built plugin with settings: `SUNBIRD_TEST_PLUGIN=<file.wasm>
+   /// cargo test -p phoenix-runtime -- --ignored settings_page`.
+   #[test]
+   #[ignore = "needs a built plugin component"]
+   fn the_settings_page_of_an_off_plugin_reads_without_starting_it() {
+      let path = std::env::var("SUNBIRD_TEST_PLUGIN").expect("SUNBIRD_TEST_PLUGIN");
+      let bytes = std::fs::read(path).unwrap();
+      let dir = std::env::temp_dir().join("sunbird-describe-test");
+      let host = start(&dir).unwrap();
+      let name = "describe-fixture";
+      let manifest = vet(name, &bytes).unwrap();
+      assert!(
+         manifest.settings,
+         "the plugin was built without the settings flag"
+      );
+      let checked = Checked {
+         manifest,
+         code: Code::Deferred,
+         permissions: grants_of(name, &bytes).unwrap(),
+      };
+      let choices = Choices {
+         enabled: Some(false),
+         ..Choices::default()
+      };
+      assert!(!host.load_checked(name, bytes, choices, checked, dir.join("storage.json")));
+      let plugin = host.plugin(name).unwrap();
+      assert!(plugin.info().settings.is_empty());
+      let pre = host.relink(&plugin).unwrap();
+      host.read_settings(&plugin, &pre);
+      let info = plugin.info();
+      assert!(!info.settings.is_empty(), "no settings were read");
+      assert!(!info.state.is_on());
+      assert!(plugin.session().is_none());
+      let key = info.settings[0].key.clone();
+      host.set_setting(name, &key, crate::Chosen::Switch(true));
+      assert!(lock(&plugin.shared.chosen).contains_key(&key));
       host.unload(name);
    }
 }

@@ -82,7 +82,7 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
       actions.push(uninstall);
    }
    sections.push(section("", actions));
-   let mut info = vec![value_row("Name", &plugin.name)];
+   let mut info = vec![value_row("Name", &plugin.display_name())];
    for (label, value) in [
       ("Version", &plugin.header.version),
       ("Author", &plugin.header.author),

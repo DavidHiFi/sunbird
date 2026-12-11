@@ -276,7 +276,7 @@ async fn rebrand(message: &Message) {
 
 struct Dearrow;
 
-#[sunbird_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", version: "0.2.1", author: "amaanq")]
+#[sunbird_sdk::plugin(name: "DeArrow", settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", version: "0.2.1", author: "amaanq")]
 impl Plugin for Dearrow {
    async fn init() -> Result<(), String> {
       let all = || {

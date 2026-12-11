@@ -510,10 +510,16 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
 }
 
 impl settings::Host for Guest {
-   fn define(&mut self, specs: Vec<settings::Spec>) {
+   fn define(&mut self, specs: Vec<settings::Spec>) -> wasmtime::Result<()> {
       *lock(&self.plugin.specs) = specs;
+      if self.describing {
+         // The page is all a describe run wants: stop the plugin before its own
+         // init.
+         return Err(wasmtime::format_err!("settings page read"));
+      }
       self.sync_holds();
       crate::refresh_settings();
+      Ok(())
    }
 
    fn get(&mut self, key: String) -> settings::Value {

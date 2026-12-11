@@ -44,14 +44,15 @@ pub(super) fn render_tab(
       Some(CatalogGroup::Other),
    ];
    let dropdown = super::page::Dropdown {
-      label:   CatalogGroup::label(ui.catalog_filter),
+      id:      "sunbird-catalog-filter",
+      label:   CatalogGroup::label(ui.catalog_filter).to_owned(),
       open:    ui.catalog_filter_open,
       toggle:  Action::ToggleCatalogFilterMenu,
       options: GROUPS
          .into_iter()
          .map(|group| {
             (
-               CatalogGroup::label(group),
+               CatalogGroup::label(group).to_owned(),
                group == ui.catalog_filter,
                Action::SetCatalogFilter(group),
             )
@@ -75,7 +76,7 @@ pub(super) fn render_tab(
       BtnSize::Small,
       Action::RefreshCatalog,
    );
-   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
+   let (mut root, query) = super::page::toolbar(b, root, search, &[dropdown], actions);
 
    repos::fetch_all(false);
    let added = repos::list();

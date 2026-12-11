@@ -64,6 +64,7 @@ thread_local! {
 struct Taptap;
 
 #[sunbird_sdk::plugin(
+   name: "TapTap",
    settings: Options,
    grants: [],
    description: "Double-tap a message to reply, or your own to edit",
