@@ -33,6 +33,7 @@ use phoenix_hook::image::Image;
 
 use crate::{
    accessories,
+   composer::buttons,
    gpui::{
       RawDiv,
       RcFnVtbl,
@@ -308,10 +309,16 @@ pub fn remove(ids: &[u64]) {
 /// [`wrap_detour`] appends once Discord's children are in.
 pub fn join(stack: *mut RawDiv) {
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-      let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
       let mut top = 0.0;
       let mut room = Vec::new();
       let mut cards = Vec::new();
+      // The account buttons' own rows, when a plugin laid them out so, go
+      // first or last.
+      let rows_first = buttons::rows_first();
+      if rows_first {
+         add_rows(&mut top, &mut room, &mut cards);
+      }
+      let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
       for panel in panels.iter() {
          let px = height(panel);
          if let Some(card) = card(panel, top, px) {
@@ -321,6 +328,9 @@ pub fn join(stack: *mut RawDiv) {
          }
       }
       drop(panels);
+      if !rows_first {
+         add_rows(&mut top, &mut room, &mut cards);
+      }
       if cards.is_empty() {
          return;
       }
@@ -336,6 +346,15 @@ pub fn join(stack: *mut RawDiv) {
       unsafe { ptr::write(stack, div) };
       CARDS.with_borrow_mut(|held| held.extend(cards));
    }));
+}
+
+/// Adds the account buttons' rows at `top`, when they stand as rows.
+fn add_rows(top: &mut f32, room: &mut Vec<f32>, cards: &mut Vec<RawDiv>) {
+   if let Some((card, px)) = buttons::rows_card(*top) {
+      room.push(px);
+      cards.push(card);
+      *top += px;
+   }
 }
 
 /// The room one panel takes in the stack.

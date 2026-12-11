@@ -339,6 +339,34 @@ interface ui {
       buttons: list<panel-button>,
    }
 
+   /// How the buttons plugins mount in `account-actions` are laid out. Labels match ignoring case
+   /// and spaces at either end: the same text first, else the longest entry a label starts with,
+   /// so a label that changes with its state still matches. Sizes are in pixels.
+   record account-layout {
+      /// Labels, or the start of them, in drawing order. Buttons no entry names follow in the
+      /// order they were mounted.
+      order: list<string>,
+      /// Labels, or the start of them, not to draw.
+      hidden: list<string>,
+      /// Buttons per row, drawn as rows of their own above the account card; 0 keeps them in one
+      /// row ahead of Mute.
+      per-row: u8,
+      /// The rows go above other plugins' user panels rather than below them.
+      rows-first: bool,
+      /// Each button's box, from 16 to 64.
+      size: u8,
+      /// The icon in it, from 8 to `size`.
+      icon: u8,
+      /// Between buttons and between rows, up to 32.
+      gap: u8,
+      /// Around the rows, up to 32.
+      padding: u8,
+      /// Each box's corner radius, up to half of `size`.
+      radius: u8,
+      /// The ARGB fill behind each button, or none.
+      fill: option<u32>,
+   }
+
    /// A panel above the account row at the foot of the channel list. Dropping it takes it down.
    resource user-panel {
       /// Draws it anew, or hides it until the next `update` with `none`.
@@ -432,6 +460,10 @@ interface ui {
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
+   /// Lays out the account row's plugin buttons as `layout` says until the result is dropped. The
+   /// latest layout still held, from any plugin, shows. `invalid` for a value out of range.
+   /// Desktop only.
+   arrange-account-buttons: func(layout: account-layout) -> result<mounted, ui-error>;
    /// Draws the `http` or `https` picture at `url` in place of a server folder's grid of server
    /// icons while the folder is collapsed, until the result is dropped. `folder` is the folder's
    /// id from the user's `guild_folders` settings. The latest picture set for a folder shows, and

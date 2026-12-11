@@ -178,9 +178,12 @@ pub mod buttons {
       js,
       modal,
    };
-   use phoenix_runtime::wasm::{
-      OWNED,
-      imports,
+   use phoenix_runtime::{
+      account_layout::AccountLayout,
+      wasm::{
+         OWNED,
+         imports,
+      },
    };
 
    /// A plugin button as the render draws it: its icon, else its label, in
@@ -211,6 +214,8 @@ pub mod buttons {
 
    static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
    static ACCOUNT: Mutex<Vec<Button>> = Mutex::new(Vec::new());
+   /// The account button layouts plugins hold, latest last, which shows.
+   static LAYOUTS: Mutex<Vec<(u64, AccountLayout)>> = Mutex::new(Vec::new());
 
    fn list(place: Place) -> &'static Mutex<Vec<Button>> {
       match place {
@@ -247,6 +252,145 @@ pub mod buttons {
    /// `Div::id`.
    pub fn account_hooked() -> bool {
       ORIG_ID.get().is_some() && crate::user_panel::hooked()
+   }
+
+   /// Lays the account buttons out as `layout` says while `id` holds it, and
+   /// redraws.
+   pub fn hold_layout(id: u64, layout: AccountLayout) {
+      let mut layouts = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+      layouts.retain(|(held, _)| *held != id);
+      layouts.push((id, layout));
+      drop(layouts);
+      accessories::invalidate_discord_windows();
+   }
+
+   /// Drops the layout `id` held and redraws.
+   pub fn release_layout(id: u64) {
+      let mut layouts = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+      let before = layouts.len();
+      layouts.retain(|(held, _)| *held != id);
+      let changed = layouts.len() != before;
+      drop(layouts);
+      if changed {
+         accessories::invalidate_discord_windows();
+      }
+   }
+
+   /// The layout that shows: the latest one held.
+   fn layout() -> Option<AccountLayout> {
+      LAYOUTS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .last()
+         .map(|(_, layout)| layout.clone())
+   }
+
+   /// The account buttons' indexes in drawing order, without hidden ones.
+   fn arranged(buttons: &[Button], layout: Option<&AccountLayout>) -> Vec<usize> {
+      match layout {
+         Some(layout) => {
+            let labels: Vec<&str> = buttons.iter().map(|button| button.label.as_str()).collect();
+            layout.arrange(&labels)
+         },
+         None => (0..buttons.len()).collect(),
+      }
+   }
+
+   /// Whether the account buttons' rows go above the plugin panels.
+   pub fn rows_first() -> bool {
+      layout().is_some_and(|layout| layout.rows() && layout.rows_first)
+   }
+
+   /// The account buttons as rows of their own, laid `top` pixels down the
+   /// user panel stack, and how tall they stand; `None` unless a layout asks
+   /// for rows and some button shows.
+   pub fn rows_card(top: f32) -> Option<(RawDiv, f32)> {
+      const ALIGN_CENTER: u8 = 4;
+      const JUSTIFY_CENTER: u8 = 4;
+      const POSITION_ABSOLUTE: u8 = 1;
+      const OVERFLOW_HIDDEN: u8 = 2;
+      let layout = layout().filter(AccountLayout::rows)?;
+      let buttons = ACCOUNT.lock().unwrap_or_else(PoisonError::into_inner);
+      let order = arranged(&buttons, Some(&layout));
+      if order.is_empty() {
+         return None;
+      }
+      let px = layout.height(order.len());
+      let line = crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().border, None);
+      let gap = f32::from(layout.gap);
+      let mut card = gpui::v_stack(gap)?;
+      style_div(&mut card, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[0], gpui_px(top));
+         s.length(s.at.inset[1], gpui_px(0.0));
+         s.length(s.at.inset[3], gpui_px(0.0));
+         s.length(s.at.size[1], gpui_px(px));
+         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+         s.lengths(&s.at.padding, gpui_px(f32::from(layout.padding)));
+         s.length(s.at.border_widths[2], gpui_px(1.0));
+         s.hsla(s.at.border_color, line);
+      });
+      for chunk in order.chunks(usize::from(layout.per_row)) {
+         let mut row = h_row(gap, false)?;
+         style_div(&mut row, |s| {
+            s.length(s.at.size[0], W_FULL);
+            s.set(s.at.align_items, ALIGN_CENTER);
+            s.set(s.at.justify_content, JUSTIFY_CENTER);
+         });
+         for &at in chunk {
+            let button = &buttons[at];
+            if let Some(cell) = grid_cell(button, &layout) {
+               row = push_cell(row, cell, button, "sunbird-account");
+            }
+         }
+         card = push_div(card, row);
+      }
+      drop(buttons);
+      Some((card, px))
+   }
+
+   /// `button` in a `layout.size` box, its icon `layout.icon` across, on the
+   /// layout's fill unless the button brings its own.
+   fn grid_cell(button: &Button, layout: &AccountLayout) -> Option<RawDiv> {
+      const ALIGN_CENTER: u8 = 4;
+      const JUSTIFY_CENTER: u8 = 4;
+      let color = button.tint.map_or_else(
+         || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
+         gpui::argb_to_hsla,
+      );
+      let size = gpui_px(f32::from(layout.size));
+      let mut cell = h_row(0.0, false)?;
+      style_div(&mut cell, |s| {
+         s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+         s.length(s.at.size[0], size);
+         s.length(s.at.size[1], size);
+         s.float(s.at.flex_shrink, 0.0);
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+         s.lengths(&s.at.corner_radii, gpui_px(f32::from(layout.radius)));
+         if let Some(fill) = button.background.or(layout.fill) {
+            s.solid_background(gpui::argb_to_hsla(fill));
+         }
+      });
+      if let Some(mut icon) = button
+         .icon
+         .and_then(|path| svg_any(path, gpui_px(f32::from(layout.icon)), color))
+      {
+         push_any(&mut cell, &mut icon);
+      } else {
+         let mut label = raw_div()?;
+         style_div(&mut label, |s| {
+            s.length(s.at.font_size, gpui_px(13.0));
+            s.length(s.at.line_height, gpui_px(18.0));
+            s.hsla(s.at.text_color, color);
+         });
+         let mut text = str_to_any(&button.label)?;
+         push_any(&mut label, &mut text);
+         cell = push_div(cell, label);
+      }
+      // The id is never 0, so the data pointer is never null.
+      modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
+      Some(cell)
    }
 
    /// Stops drawing the buttons `ids`, wherever they are.
@@ -495,8 +639,16 @@ pub mod buttons {
       let builtin = crate::stereo::buttons::account();
       #[cfg(not(all(windows, x86_desktop)))]
       let builtin: Vec<Button> = Vec::new();
+      let layout = layout();
       let buttons = ACCOUNT.lock().unwrap_or_else(PoisonError::into_inner);
-      if buttons.is_empty() && builtin.is_empty() {
+      // Laid out as rows, the plugin buttons stand above the account card
+      // instead; Sunbird's own voice buttons stay by Mute.
+      let order = if layout.as_ref().is_some_and(AccountLayout::rows) {
+         Vec::new()
+      } else {
+         arranged(&buttons, layout.as_ref())
+      };
+      if order.is_empty() && builtin.is_empty() {
          return;
       }
       let Some(mut ours) = h_row(0.0, false) else {
@@ -507,7 +659,7 @@ pub mod buttons {
          s.lengths(&s.at.gap, gpui_rems(ACCOUNT_GAP_REMS));
          s.length(s.at.padding[1], gpui_rems(ACCOUNT_GAP_REMS));
       });
-      for button in builtin.iter().chain(buttons.iter()) {
+      for button in builtin.iter().chain(order.iter().map(|&at| &buttons[at])) {
          if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS) {
             ours = push_cell(ours, cell, button, "sunbird-account");
          }

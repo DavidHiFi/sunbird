@@ -981,6 +981,19 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Lays out the account row's plugin buttons as `layout` says while `id`
+   /// holds it. Callers have checked the layout is valid.
+   fn arrange_account_buttons(
+      &self,
+      _id: u64,
+      _layout: crate::account_layout::AccountLayout,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Drops the account button layout `id` held.
+   fn release_account_layout(&self, _id: u64) {}
+
    /// Plays `wav` through the default output device in place of the last
    /// sound, or stops that sound without one. Returns once playback starts.
    /// Callers have checked it is a WAV of at most [`crate::wav::MOST`] bytes.

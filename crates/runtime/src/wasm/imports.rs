@@ -2213,6 +2213,7 @@ pub enum Mounted {
    DoubleTap(u64),
    Page(u64),
    FolderIcon(u64),
+   AccountLayout(u64),
 }
 
 impl Mounted {
@@ -2247,6 +2248,11 @@ impl Drop for Mounted {
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
                platform.unmount(id);
+            }
+         },
+         Self::AccountLayout(id) => {
+            if let Some(platform) = crate::platform() {
+               platform.release_account_layout(id);
             }
          },
       }
@@ -3135,6 +3141,36 @@ impl ui::Host for Guest {
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .open_sunbird_settings(plugin.as_deref())
          .map_err(refusal)
+   }
+
+   fn arrange_account_buttons(
+      &mut self,
+      layout: ui::AccountLayout,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let layout = crate::account_layout::AccountLayout {
+         order:      layout.order,
+         hidden:     layout.hidden,
+         per_row:    layout.per_row,
+         rows_first: layout.rows_first,
+         size:       layout.size,
+         icon:       layout.icon,
+         gap:        layout.gap,
+         padding:    layout.padding,
+         radius:     layout.radius,
+         fill:       layout.fill,
+      };
+      if !layout.valid() {
+         return Err(ui::UiError::Invalid);
+      }
+      let id = next_id();
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .arrange_account_buttons(id, layout)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Mounted::AccountLayout(id))
+         .map_err(|_| ui::UiError::Failed)
    }
 
    fn play_sound(&mut self, wav: Option<Vec<u8>>, volume: u8) -> Result<(), ui::UiError> {
