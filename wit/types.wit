@@ -48,6 +48,16 @@ interface account-handler {
    switched: async func(user: snowflake);
 }
 
+/// Told when the chat on screen moves to another channel, apart from `ui-handler` so a plugin
+/// built before it existed still loads. Desktop only.
+interface place-handler {
+   use types.{place};
+
+   /// The message box on screen now belongs to `place`'s channel, told once it has stayed there
+   /// for a moment and at most once a second. `place.guild` is not filled in yet.
+   changed: async func(place: place);
+}
+
 interface log {
    enum level { debug, info, warn, error }
 

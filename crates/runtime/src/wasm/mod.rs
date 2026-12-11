@@ -238,6 +238,7 @@ pub struct Exports {
    account:       Option<handlers::account_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
    voice:         Option<handlers::voice_handler::Guest>,
+   place:         Option<handlers::place_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -275,6 +276,7 @@ impl Exports {
          account:       optional!(account_handler),
          gateway_send:  optional!(gateway_send_handler),
          voice:         optional!(voice_handler),
+         place:         optional!(place_handler),
       })
    }
 }
@@ -1007,6 +1009,28 @@ impl Host {
             Box::pin(async move {
                match instance.account.as_ref() {
                   Some(handler) => handler.call_switched(accessor, user).await,
+                  None => Ok(()),
+               }
+            })
+         }));
+      }
+   }
+
+   /// Tells every running plugin that exports `place-handler` that the chat
+   /// on screen is now `channel`'s.
+   pub fn place_changed(&self, channel: u64) {
+      let plugins = lock(&self.plugins).values().cloned().collect::<Vec<_>>();
+      for session in plugins.iter().filter_map(|plugin| plugin.session()) {
+         session.run(Box::new(move |accessor, instance| {
+            Box::pin(async move {
+               match instance.place.as_ref() {
+                  Some(handler) => {
+                     let place = bindings::sunbird::plugin::types::Place {
+                        channel: Some(channel),
+                        guild:   None,
+                     };
+                     handler.call_changed(accessor, place).await
+                  },
                   None => Ok(()),
                }
             })

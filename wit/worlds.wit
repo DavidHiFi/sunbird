@@ -93,4 +93,5 @@ world plugin {
    export account-handler;
    export gateway-send-handler;
    export voice-handler;
+   export place-handler;
 }
