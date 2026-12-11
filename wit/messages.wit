@@ -18,8 +18,9 @@ interface messages {
    /// Sticker sends from the picker ask `on-sticker-pick` first, and stickers that need Nitro
    /// reach it in place of the Nitro ad.
    hook-sticker-picks: func(tag: u32) -> pick-hook;
-   /// Text pasted into the message box with Ctrl+V asks `on-paste` first. Pasted files and
-   /// images stay Discord's. Desktop on Windows only.
+   /// Text pasted into the message box with Ctrl+V asks `on-paste` first. An answer has 150 ms;
+   /// after that, or with none, Discord pastes as usual. Pasted files and images stay Discord's.
+   /// Desktop on Windows only.
    hook-pastes: func(tag: u32) -> composer-hook;
    /// Calls `on-composer-change` each time the message box draws with other text or another
    /// selection, and once with the current one. Desktop only.

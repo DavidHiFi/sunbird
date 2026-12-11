@@ -82,9 +82,16 @@ pub(super) fn install(ix: &located::LazyIndex<'_>) {
    phoenix_ui_desktop::set_paste_handler(paste);
 }
 
+/// How long Ctrl+V waits for the paste hooks before Discord pastes as usual.
+#[cfg(windows)]
+const PASTE_WAIT: Duration = Duration::from_millis(150);
+
 /// Asks the paste hooks about text about to be pasted into the message box,
 /// and whether to keep Discord from pasting it. The plugins are asked off the
-/// UI thread, which then inserts what they answered, or the text itself.
+/// UI thread, which waits up to [`PASTE_WAIT`] for them. A replacement is
+/// inserted in place of Discord's paste; no answer in time, or none at all,
+/// leaves the paste to Discord, so its own handling of links and long text
+/// stays.
 #[cfg(windows)]
 fn paste() -> bool {
    if !crate::ctrl_enter::message_box_focused() || !phoenix_runtime::wasm_hooks_pastes() {
@@ -96,15 +103,24 @@ fn paste() -> bool {
    let Some(text) = phoenix_ui_desktop::clipboard_text() else {
       return false;
    };
-   let _ = thread::Builder::new()
+   let (answer, answered) = mpsc::channel();
+   let spawned = thread::Builder::new()
       .name("sunbird-paste".to_owned())
       .spawn(move || {
-         let pasted = phoenix_runtime::wasm_paste(&text, Some(channel)).unwrap_or(text);
+         let _ = answer.send(phoenix_runtime::wasm_paste(&text, Some(channel)));
+      });
+   if spawned.is_err() {
+      return false;
+   }
+   match answered.recv_timeout(PASTE_WAIT) {
+      Ok(Some(pasted)) => {
          if !pasted.is_empty() {
             queue(channel, &pasted);
          }
-      });
-   true
+         true
+      },
+      _ => false,
+   }
 }
 
 /// The selected channel's message box text and selection, as it last drew.
