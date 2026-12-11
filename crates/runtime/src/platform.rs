@@ -657,6 +657,8 @@ pub enum Face {
 pub enum Holding {
    Tweak(u64),
    Hidden(u64),
+   /// Views hidden by their type name.
+   View(u64),
 }
 
 /// What the user has open.
@@ -879,6 +881,14 @@ pub trait Platform: Sync {
    }
 
    fn remove_shortcut(&self, _id: u64) {}
+
+   /// Takes `shortcut` wherever focus is as wasm shortcut `id`. A press
+   /// reaches [`crate::wasm_button_pressed`].
+   fn add_global_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn remove_global_shortcut(&self, _id: u64) {}
 
    /// Whether this platform can draw wasm user panels now.
    fn user_panels(&self) -> Result<(), UiRefusal> {

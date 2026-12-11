@@ -962,6 +962,14 @@ impl Platform for Desktop {
       shortcuts::release_wasm(id);
    }
 
+   fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      Os::hold_global_key(id, &shortcut)
+   }
+
+   fn remove_global_shortcut(&self, id: u64) {
+      Os::release_global_key(id);
+   }
+
    fn user_panels(&self) -> Result<(), UiRefusal> {
       if user_panel::hooked() {
          Ok(())
@@ -1091,6 +1099,17 @@ impl Platform for Desktop {
    }
 
    fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+      if let Some(name) = id.strip_prefix("view:") {
+         let spec = views::Spec {
+            before: Vec::new(),
+            after:  Vec::new(),
+            hidden: true,
+         };
+         return views::add(plugin, name, spec).map(Holding::View).map_err(|err| {
+            log::warn!("[{plugin}] hides no view {name}: {err}");
+            UiRefusal::NotFoundInThisBuild
+         });
+      }
       let hold = match id {
          "composer.gift" => Hold::HiddenGift,
          "dm.call" => Hold::HiddenCalls,
@@ -1107,6 +1126,7 @@ impl Platform for Desktop {
    fn let_go(&self, holding: Holding) {
       match holding {
          Holding::Tweak(id) | Holding::Hidden(id) => holds::release(id),
+         Holding::View(id) => views::remove(Some(id), ""),
       }
    }
 
