@@ -53,6 +53,12 @@ type EncodeFn = unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut u8, i32)
 static ORIG_NEW: OnceLock<NewFn> = OnceLock::new();
 static ORIG_CREATE: OnceLock<CreateFn> = OnceLock::new();
 static ORIG_CTL: OnceLock<CtlFn> = OnceLock::new();
+/// `opus_encoder_ctl`'s entry, which Discord's own calls reach through their
+/// slot detour while [`CTL_SLOT`] holds.
+static CTL_ENTRY: AtomicUsize = AtomicUsize::new(0);
+/// Whether Discord's own ctl calls come through [`ctl_slot_detour`], so the
+/// entry detour sees only other callers (a plugin's native library).
+static CTL_SLOT: AtomicBool = AtomicBool::new(false);
 static ORIG_ENCODE: OnceLock<EncodeFn> = OnceLock::new();
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static HOME: OnceLock<PathBuf> = OnceLock::new();
@@ -63,6 +69,12 @@ const SIGNAL_MUSIC: i32 = 3002;
 const MODE_CELT_ONLY: i32 = 1002;
 const GET_BITRATE: i32 = 4003;
 const VOICE_RATE: i32 = 48000;
+/// Discord's microphone encoder. Its constructor picks `AUDIO` (2049) for a
+/// stereo encoder, Go Live's sound.
+#[cfg(target_os = "linux")]
+const APPLICATION_VOIP: i32 = 2048;
+#[cfg(target_os = "linux")]
+const APPLICATION_AUDIO: i32 = 2049;
 
 /// The bitrate steps the − and + buttons walk, in kbps.
 pub const BITRATE_STEPS: [u16; 20] = [
@@ -498,22 +510,24 @@ fn bitrate_of(st: *mut c_void) -> i32 {
 thread_local! {
    /// Whether this thread is inside the voice encoder's constructor.
    static IN_NEW: Cell<bool> = const { Cell::new(false) };
+   /// Whether that constructor was asked for mono and made stereo here.
+   static MADE_STEREO: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "C" fn new_detour(out: usize, rate: usize, stereo: usize, config: usize) -> usize {
    let orig = *ORIG_NEW
       .get()
       .expect("the detour only runs once ORIG_NEW is set");
-   let stereo = if ENABLED.load(Ordering::Relaxed) && STEREO.load(Ordering::Relaxed) {
-      (stereo & !0xFF) | 1
-   } else {
-      stereo
-   };
+   let on = ENABLED.load(Ordering::Relaxed) && STEREO.load(Ordering::Relaxed);
+   let made_stereo = on && stereo.to_le_bytes()[0] == 0;
+   let stereo = if on { (stereo & !0xFF) | 1 } else { stereo };
    IN_NEW.set(true);
+   MADE_STEREO.set(made_stereo);
    // SAFETY: forwards the constructor's own arguments, its stereo byte 1 or 0
    // as Discord passes it.
    let made = unsafe { orig(out, rate, stereo, config) };
    IN_NEW.set(false);
+   MADE_STEREO.set(false);
    made
 }
 
@@ -526,7 +540,17 @@ unsafe extern "C" fn create_detour(
    let orig = *ORIG_CREATE
       .get()
       .expect("the detour only runs once ORIG_CREATE is set");
-   // SAFETY: forwards `opus_encoder_create`'s own arguments.
+   // A microphone made stereo here stays a voice encoder, as Discord asked:
+   // the constructor would make it Go Live's kind, and HaloCord Engine knows
+   // the microphone's encoder (its silence switch, equalizer) by this.
+   #[cfg(target_os = "linux")]
+   let application = if MADE_STEREO.get() && application == APPLICATION_AUDIO {
+      APPLICATION_VOIP
+   } else {
+      application
+   };
+   // SAFETY: forwards `opus_encoder_create`'s own arguments, the application
+   // one of libopus's own.
    let st = unsafe { orig(fs, channels, application, error) };
    if st.is_null() {
       return st;
@@ -550,6 +574,20 @@ unsafe extern "C" fn create_detour(
    st
 }
 
+/// Keeps `value` as Discord's own for kept ctl `at`.
+fn note_discord(slot: &Slot, at: usize, value: usize) {
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_possible_wrap,
+      reason = "an `opus_int32` in a 64-bit register"
+   )]
+   slot.discord[at].store(value as i32, Ordering::Relaxed);
+}
+
+/// Every caller's ctl. Without [`CTL_SLOT`] all of them are Discord's, whose
+/// values are kept. With it only other callers come here: their setters are
+/// held to the picked values while stereo is on and never kept as Discord's,
+/// so switching off puts back Discord's own.
 unsafe extern "C" fn ctl_detour(st: *mut c_void, request: i32, arg1: usize, arg2: usize) -> i32 {
    let orig = *ORIG_CTL
       .get()
@@ -558,17 +596,39 @@ unsafe extern "C" fn ctl_detour(st: *mut c_void, request: i32, arg1: usize, arg2
    if let Some(slot) = slot_of(st)
       && let Some(at) = CTLS.iter().position(|&(kept, _)| kept == request)
    {
-      #[expect(
-         clippy::cast_possible_truncation,
-         clippy::cast_possible_wrap,
-         reason = "an `opus_int32` in a 64-bit register"
-      )]
-      slot.discord[at].store(arg1 as i32, Ordering::Relaxed);
-      arg1 = reg(wanted(at, slot));
+      if !CTL_SLOT.load(Ordering::Acquire) {
+         note_discord(slot, at, arg1);
+         arg1 = reg(wanted(at, slot));
+      } else if ENABLED.load(Ordering::Relaxed) {
+         arg1 = reg(wanted(at, slot));
+      }
    }
    // SAFETY: forwards the ctl's own arguments, the value swapped for the
    // picked one of the same type.
    unsafe { orig(st, request, arg1, arg2) }
+}
+
+/// Discord's own ctl calls, through the slot its wrappers call through: keeps
+/// Discord's value, then goes on through the entry.
+unsafe extern "C" fn ctl_slot_detour(
+   st: *mut c_void,
+   request: i32,
+   arg1: usize,
+   arg2: usize,
+) -> i32 {
+   let mut arg1 = arg1;
+   if let Some(slot) = slot_of(st)
+      && let Some(at) = CTLS.iter().position(|&(kept, _)| kept == request)
+   {
+      note_discord(slot, at, arg1);
+      arg1 = reg(wanted(at, slot));
+   }
+   // SAFETY: `CTL_ENTRY` is `opus_encoder_ctl`, set before the slot pointed
+   // here; its own detour forwards the call.
+   let entry = unsafe { std::mem::transmute::<usize, CtlFn>(CTL_ENTRY.load(Ordering::Acquire)) };
+   // SAFETY: forwards the ctl's own arguments, the value swapped for the
+   // picked one of the same type.
+   unsafe { entry(st, request, arg1, arg2) }
 }
 
 unsafe extern "C" fn encode_detour(
@@ -712,6 +772,7 @@ const MODE_VAR: &str = "LIBDISCORD_MEDIA_MODE";
 
 /// Where the encoder's offsets in [`MEDIA_LIBRARY`] are saved, so a start
 /// after the first skips indexing the library.
+#[cfg(windows)]
 const MEDIA_CACHE: &str = "stereo-media.txt";
 
 /// Hooks the encoder from [`crate::prepare`], before Discord's threads run.
@@ -742,17 +803,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
    }
 }
 
+/// The pointer slots Discord's own calls into libopus go through, on builds
+/// that call it through the GOT (Linux).
+#[derive(Clone, Copy)]
+struct Slots {
+   encode: usize,
+   ctl:    usize,
+}
+
 /// Hooks the four entry points. The ctl, create and encode hooks go in first
 /// and the constructor's last, only when the other three are in, so Discord
-/// never gets a stereo encoder without them. Each original is kept as soon as
-/// its hook is in, before anything can reach its detour. With `encode_slot`
-/// the encoder is reached through that pointer slot instead of its entry,
-/// which leaves the entry to a plugin's own hook.
+/// never gets a stereo encoder without them. Each original is kept before
+/// anything can reach its detour. With `slots`, Discord's encode calls are
+/// taken at their slot instead of the function's entry, which stays free for a
+/// plugin's own hook, and Discord's ctl calls at theirs, so only Discord's own
+/// values are kept as Discord's.
 fn hook_encoder(
    image: &Image<'static>,
    enc: &phoenix_sigs::locate::opus::Encoder,
    on: bool,
-   encode_slot: Option<usize>,
+   slots: Option<Slots>,
 ) {
    // SAFETY: runs before Discord's threads call into the encoder, and each
    // detour has its target's ABI.
@@ -767,6 +837,17 @@ fn hook_encoder(
    if let Some(ctl) = ctl {
       let _ = ORIG_CTL.set(ctl);
    }
+   CTL_ENTRY.store(enc.ctl, Ordering::Release);
+   let ctl_slot = slots.is_none_or(|slots| {
+      let swapped = swap_slot(
+         image,
+         slots.ctl,
+         enc.ctl,
+         ctl_slot_detour as *const () as usize,
+      );
+      CTL_SLOT.store(swapped, Ordering::Release);
+      swapped
+   });
    // SAFETY: as above.
    let create = unsafe {
       crate::hook::<CreateFn>(
@@ -779,22 +860,37 @@ fn hook_encoder(
    if let Some(create) = create {
       let _ = ORIG_CREATE.set(create);
    }
-   let encode = encode_slot.map_or_else(
-      // SAFETY: as above.
-      || unsafe {
-         crate::hook::<EncodeFn>(
+   let encode = slots.map_or_else(
+      || {
+         // SAFETY: as above.
+         let encode = unsafe {
+            crate::hook::<EncodeFn>(
+               image,
+               enc.encode_float,
+               encode_detour as *const () as usize,
+               "stereo: encode",
+            )
+         };
+         if let Some(encode) = encode {
+            let _ = ORIG_ENCODE.set(encode);
+         }
+         encode.is_some()
+      },
+      |slots| {
+         // SAFETY: `encode_float` is `opus_encode_float`, which the slot
+         // holds; the detour can run as soon as the slot changes, so it needs
+         // this first.
+         let orig = unsafe { std::mem::transmute::<usize, EncodeFn>(enc.encode_float) };
+         let _ = ORIG_ENCODE.set(orig);
+         swap_slot(
             image,
+            slots.encode,
             enc.encode_float,
             encode_detour as *const () as usize,
-            "stereo: encode",
          )
       },
-      |slot| swap_encode_slot(image, slot, enc.encode_float),
    );
-   if let Some(encode) = encode {
-      let _ = ORIG_ENCODE.set(encode);
-   }
-   if ctl.is_none() || create.is_none() || encode.is_none() {
+   if ctl.is_none() || !ctl_slot || create.is_none() || !encode {
       log::warn!("stereo: not every encoder hook went in, voice stays as Discord sends it");
       return;
    }
@@ -822,52 +918,44 @@ fn hook_encoder(
       enc.create,
       enc.ctl,
       enc.encode_float,
-      encode_slot.map_or_else(String::new, |slot| format!(" through slot {slot:#x}")),
+      slots.map_or_else(String::new, |slots| {
+         format!(
+            " through slot {:#x}, ctl slot {:#x}",
+            slots.encode, slots.ctl
+         )
+      }),
       if on { "on" } else { "off" }
    );
 }
 
-/// Points Discord's own pointer slot for `opus_encode_float` at the detour,
-/// and returns the function it held.
+/// Points the pointer slot `slot`, which must hold `holds`, at `detour`.
 #[cfg(target_os = "linux")]
-fn swap_encode_slot(image: &Image<'static>, slot: usize, encode_float: usize) -> Option<EncodeFn> {
+fn swap_slot(image: &Image<'static>, slot: usize, holds: usize, detour: usize) -> bool {
    if !slot.is_multiple_of(size_of::<usize>()) {
-      log::warn!("stereo: encode slot {slot:#x} is not a pointer slot");
-      return None;
+      log::warn!("stereo: {slot:#x} is not a pointer slot");
+      return false;
    }
-   // SAFETY: `encode_float` is `opus_encode_float`, which the slot holds.
-   let orig = unsafe { std::mem::transmute::<usize, EncodeFn>(encode_float) };
-   // The detour can run as soon as the slot changes, so it needs this first.
-   let _ = ORIG_ENCODE.set(orig);
-   let detour = encode_detour as *const () as usize;
-   // SAFETY: `slot` is a pointer slot of this library (checked by the
-   // locator, or by `cached` for saved offsets), and only Discord's voice
-   // thread reads it, which hasn't started.
+   // SAFETY: `slot` is a pointer slot of this library, found by the locator
+   // as the one Discord's calls into `holds` read, and only Discord's voice
+   // threads read it, which haven't started.
    match unsafe { image.swap_words(&[(slot, detour)]) } {
-      Ok(held) if held == [encode_float] => Some(orig),
+      Ok(held) if held == [holds] => true,
       Ok(held) => {
          // SAFETY: as above, putting back what it held.
          let _ = unsafe { image.swap_words(&[(slot, held[0])]) };
-         log::warn!(
-            "stereo: encode slot {slot:#x} held {:#x}, not the encoder",
-            held[0]
-         );
-         None
+         log::warn!("stereo: slot {slot:#x} held {:#x}, not {holds:#x}", held[0]);
+         false
       },
       Err(err) => {
-         log::warn!("stereo: could not point the encode slot at the detour: {err}");
-         None
+         log::warn!("stereo: could not point slot {slot:#x} at its detour: {err}");
+         false
       },
    }
 }
 
 #[cfg(windows)]
-fn swap_encode_slot(
-   _image: &Image<'static>,
-   _slot: usize,
-   _encode_float: usize,
-) -> Option<EncodeFn> {
-   None
+fn swap_slot(_image: &Image<'static>, _slot: usize, _holds: usize, _detour: usize) -> bool {
+   false
 }
 
 /// Discord 2.0: loads the media engine library now, so its encoder is hooked
@@ -931,13 +1019,13 @@ fn media_library(home: &Path, main_err: &str, on: bool) {
    let image: &'static Image<'static> = Box::leak(Box::new(image));
    let base = module as usize;
    let started = std::time::Instant::now();
-   let enc = if let Some((enc, _)) = media_offsets(home, &path, base) {
+   let enc = if let Some(enc) = media_offsets(home, &path, base) {
       enc
    } else {
       let ix = phoenix_sigs::index::Index::new(image, phoenix_sigs::index::Isa::HOST);
       match phoenix_sigs::locate::opus::encoder(&ix) {
          Ok(enc) => {
-            save_media_offsets(home, &path, base, &enc, None);
+            save_media_offsets(home, &path, base, &enc);
             enc
          },
          Err(err) => {
@@ -959,7 +1047,7 @@ fn media_library(home: &Path, main_err: &str, on: bool) {
 /// on. Misses are warnings, so a Discord update that moves the encoder shows
 /// in patch health.
 #[cfg(target_os = "linux")]
-fn media_library(home: &Path, main_err: &str, on: bool) {
+fn media_library(_home: &Path, main_err: &str, on: bool) {
    use std::os::unix::ffi::OsStrExt as _;
 
    if std::env::var_os(MODE_VAR).is_some_and(|mode| mode == "oop") {
@@ -1003,57 +1091,46 @@ fn media_library(home: &Path, main_err: &str, on: bool) {
       log::warn!("stereo: could not load {MEDIA_LIBRARY}, voice stays as Discord sends it");
       return;
    }
-   let mut map = std::ptr::null_mut::<c_void>();
-   // SAFETY: `RTLD_DI_LINKMAP` writes the library's `struct link_map *`, whose
-   // first field, `l_addr`, is its load bias.
-   let base = (unsafe { libc::dlinfo(handle, libc::RTLD_DI_LINKMAP, (&raw mut map).cast()) } == 0
-      && !map.is_null())
-   .then(|| unsafe { map.cast::<usize>().read() });
    // SAFETY: the library was just loaded and is never freed, and nothing runs
    // its code before the hooks below go in.
-   let listed = unsafe { Image::loaded() }
+   let Some(image) = unsafe { Image::loaded() }
       .into_iter()
-      .find(|image| image.file_name() == MEDIA_LIBRARY);
-   let (Some(base), Some(image)) = (base, listed) else {
+      .find(|image| image.file_name() == MEDIA_LIBRARY)
+   else {
       log::warn!("stereo: {MEDIA_LIBRARY} loaded but not listed, voice stays as Discord sends it");
       return;
    };
    let image: &'static Image<'static> = Box::leak(Box::new(image));
+   // Found afresh at every start (no offsets file), so a detour only ever goes
+   // on a function the locator just checked.
    let started = std::time::Instant::now();
-   let cached = media_offsets(home, &path, base)
-      .and_then(|(enc, slot)| Some((enc, slot?)))
-      .filter(|&(enc, slot)| image.read_usize(slot) == Some(enc.encode_float));
-   let (enc, slot) = if let Some(found) = cached {
-      found
-   } else {
-      let ix = phoenix_sigs::index::Index::new(image, phoenix_sigs::index::Isa::HOST);
-      let found = phoenix_sigs::locate::opus::encoder(&ix).and_then(|enc| {
-         Ok((
-            enc,
-            phoenix_sigs::locate::opus::encode_slot(&ix, enc.encode_float)?,
-         ))
-      });
-      match found {
-         Ok((enc, slot)) => {
-            save_media_offsets(home, &path, base, &enc, Some(slot));
-            (enc, slot)
-         },
-         Err(err) => {
-            log::warn!("stereo: {err} in {MEDIA_LIBRARY}, voice stays as Discord sends it");
-            return;
-         },
-      }
+   let ix = phoenix_sigs::index::Index::new(image, phoenix_sigs::index::Isa::HOST);
+   let found = phoenix_sigs::locate::opus::encoder(&ix).and_then(|enc| {
+      let slots = Slots {
+         encode: phoenix_sigs::locate::opus::call_slot(&ix, enc.encode_float)?,
+         ctl:    phoenix_sigs::locate::opus::call_slot(&ix, enc.ctl)?,
+      };
+      Ok((enc, slots))
+   });
+   drop(ix);
+   let (enc, slots) = match found {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("stereo: {err} in {MEDIA_LIBRARY}, voice stays as Discord sends it");
+         return;
+      },
    };
    log::info!(
       "stereo: found the encoder in {MEDIA_LIBRARY} in {:?}",
       started.elapsed()
    );
-   hook_encoder(image, &enc, on, Some(slot));
+   hook_encoder(image, &enc, on, Some(slots));
    capture::install(image, handle);
 }
 
 /// The library file's size and write time, which change with every Discord
 /// update.
+#[cfg(windows)]
 fn media_stamp(path: &Path) -> Option<(u64, u64)> {
    let meta = std::fs::metadata(path).ok()?;
    let written = meta
@@ -1065,13 +1142,13 @@ fn media_stamp(path: &Path) -> Option<(u64, u64)> {
    Some((meta.len(), written))
 }
 
-/// The saved offsets moved to `base`, when they were saved for this file, and
-/// the encode slot when one was saved.
+/// The saved offsets moved to `base`, when they were saved for this file.
+#[cfg(windows)]
 fn media_offsets(
    home: &Path,
    path: &Path,
    base: usize,
-) -> Option<(phoenix_sigs::locate::opus::Encoder, Option<usize>)> {
+) -> Option<phoenix_sigs::locate::opus::Encoder> {
    let (size, written) = media_stamp(path)?;
    let text = std::fs::read_to_string(home.join(MEDIA_CACHE)).ok()?;
    let mut words = text.split_whitespace();
@@ -1082,30 +1159,26 @@ fn media_offsets(
       let offset = usize::from_str_radix(words.next()?.trim_start_matches("0x"), 16).ok()?;
       base.checked_add(offset)
    };
-   let enc = phoenix_sigs::locate::opus::Encoder {
+   Some(phoenix_sigs::locate::opus::Encoder {
       new:          next()?,
       create:       next()?,
       ctl:          next()?,
       encode_float: next()?,
-   };
-   Some((enc, next()))
+   })
 }
 
+#[cfg(windows)]
 fn save_media_offsets(
    home: &Path,
    path: &Path,
    base: usize,
    enc: &phoenix_sigs::locate::opus::Encoder,
-   slot: Option<usize>,
 ) {
    let Some((size, written)) = media_stamp(path) else {
       return;
    };
-   let slot = slot.map_or_else(String::new, |slot| {
-      format!(" {:#x}", slot.wrapping_sub(base))
-   });
    let text = format!(
-      "{size} {written} {:#x} {:#x} {:#x} {:#x}{slot}\n",
+      "{size} {written} {:#x} {:#x} {:#x} {:#x}\n",
       enc.new.wrapping_sub(base),
       enc.create.wrapping_sub(base),
       enc.ctl.wrapping_sub(base),
@@ -1942,28 +2015,6 @@ mod tests {
       assert!((side_gap(&[0.5, 0.5, -0.25, 0.25]) - 0.5).abs() < f32::EPSILON);
       assert!(side_gap(&[0.1, 0.1, 0.2, 0.2]).abs() < f32::EPSILON);
       assert!(side_gap(&[]).abs() < f32::EPSILON);
-   }
-
-   #[test]
-   fn offsets_keep_the_encode_slot() {
-      let home = std::env::temp_dir().join(format!("stereo-offsets-{}", std::process::id()));
-      std::fs::create_dir_all(&home).unwrap_or_default();
-      let library = home.join("media.so");
-      std::fs::write(&library, b"not a library").unwrap_or_default();
-      let base = 0x7000_0000;
-      let enc = phoenix_sigs::locate::opus::Encoder {
-         new:          base + 0x10,
-         create:       base + 0x20,
-         ctl:          base + 0x30,
-         encode_float: base + 0x40,
-      };
-      save_media_offsets(&home, &library, base, &enc, Some(base + 0x50));
-      let (read, slot) = media_offsets(&home, &library, base + 0x1000).unwrap_or((enc, None));
-      assert_eq!((read.new, read.encode_float), (base + 0x1010, base + 0x1040));
-      assert_eq!(slot, Some(base + 0x1050));
-      save_media_offsets(&home, &library, base, &enc, None);
-      assert_eq!(media_offsets(&home, &library, base).map(|(_, slot)| slot), Some(None));
-      let _ = std::fs::remove_dir_all(&home);
    }
 
    #[test]

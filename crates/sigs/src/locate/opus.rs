@@ -172,26 +172,27 @@ fn most_shared(targets: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
    }
 }
 
-/// The one pointer slot calls into `opus_encode_float` go through.
+/// The one pointer slot calls into `target` (`opus_encode_float`,
+/// `opus_encoder_ctl`) go through.
 ///
 /// Linux's media library makes every call into libopus through the GOT
 /// (`call [rip + slot]`). Hooking the slot leaves the function's own entry
-/// free for a plugin's native hook.
-pub fn encode_slot(ix: &Index<'_>, encode_float: usize) -> Found<usize> {
+/// free for a plugin's native hook, and tells Discord's own calls from others.
+pub fn call_slot(ix: &Index<'_>, target: usize) -> Found<usize> {
    let mut slots = Vec::new();
-   for site in ix.call_sites(encode_float) {
+   for site in ix.call_sites(target) {
+      // A direct call (from inside libopus) isn't Discord's own and reaches
+      // the entry; only calls through a slot count.
       let Some(&[0xFF, 0x15, a, b, c, d]) = ix.image.read(site, 6) else {
-         return Err(format!(
-            "the call at {site:#x} into {encode_float:#x} is not through a slot"
-         ));
+         continue;
       };
       let disp = isize::try_from(i32::from_le_bytes([a, b, c, d]))
          .map_err(|_| format!("the call at {site:#x} has no displacement"))?;
       let slot = (site + 6)
          .checked_add_signed(disp)
-         .filter(|&slot| ix.image.read_usize(slot) == Some(encode_float))
+         .filter(|&slot| ix.image.read_usize(slot) == Some(target))
          .ok_or_else(|| {
-            format!("the slot the call at {site:#x} reads does not hold {encode_float:#x}")
+            format!("the slot the call at {site:#x} reads does not hold {target:#x}")
          })?;
       slots.push(slot);
    }
@@ -201,7 +202,7 @@ pub fn encode_slot(ix: &Index<'_>, encode_float: usize) -> Found<usize> {
       [slot] => Ok(slot),
       _ => {
          Err(format!(
-            "opus_encode_float {encode_float:#x} is called through {} slots, expected 1",
+            "{target:#x} is called through {} slots, expected 1",
             slots.len()
          ))
       },
