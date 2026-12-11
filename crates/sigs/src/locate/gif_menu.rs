@@ -195,17 +195,12 @@ pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
       .ok_or("GIF picker menu: no item named Copy Link's id")?;
    let (new_at, item_new) = calls[named];
    let item = slot(val(&regs[new_at], out)).ok_or("GIF picker menu: the item is not a local")?;
-   let rest = &calls[named + 1..];
-   let pushed = rest
-      .iter()
-      .position(|&(at, _)| arg_offset(val(&regs[at], out)) == Some(0))
-      .ok_or("GIF picker menu: no push into the return slot")?;
-   let &[(icon_at, with_icon), (click_at, wrapper)] = &rest[..pushed] else {
-      return Err(format!(
-         "GIF picker menu: {pushed} calls between the item and the push"
-      ));
+   // 2.0.101321 pushes into a local menu and extends it into the return slot
+   // after.
+   let &[(icon_at, with_icon), (click_at, wrapper), (push_at, push), ..] = &calls[named + 1..]
+   else {
+      return Err("GIF picker menu: fewer than 3 calls after the item".to_owned());
    };
-   let (push_at, push) = rest[pushed];
    if slot(val(&regs[icon_at], first)) != Some(item)
       || val(&regs[click_at], first) != val(&regs[icon_at], out)
       || val(&regs[push_at], second) != val(&regs[click_at], out)

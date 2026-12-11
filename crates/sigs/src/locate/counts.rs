@@ -29,16 +29,20 @@ pub const FRIENDS_BADGE: &[u8] = b"dm-friends-badge";
 pub const MESSAGE_REQUESTS_BADGE: &[u8] = b"dm-message-requests-badge";
 /// The Friends page's Pending tab label.
 const PENDING_TAB: &[u8] = b"FRIENDS_SECTION_PENDING";
+/// The DM list's Friends row link, which 2.0.101321 has in place of
+/// [`FRIENDS_BADGE`].
+const FRIENDS_LINK: &[u8] = b"dm-friends-link";
+const MESSAGE_REQUESTS_LINK: &[u8] = b"dm-message-requests-link";
+/// The rows' labels, which each row's own builder loads since 2.0.101321.
+const FRIENDS_LABEL: &[u8] = b"Friends";
+const MESSAGE_REQUESTS_LABEL: &[u8] = b"Message Requests";
 /// How far past the load of its id the call drawing a badge is.
 const BADGE_REACH: usize = 0x40;
 
 /// What draws the DM list's pending counts.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PendingCounts {
-   /// The DM list's row badge, `fn(out, id: &str, count: u32, _, _) -> out`,
-   /// which draws [`FRIENDS_BADGE`] and [`MESSAGE_REQUESTS_BADGE`] only. Linux
-   /// builds give each id its own copy of it.
-   pub badges:           Vec<usize>,
+   pub badges:           Badges,
    /// `u32 f(&RelationshipStore)`, the incoming friend and game friend
    /// requests the DM list's Friends row and the inbox's Friends tab show.
    pub friend_requests:  usize,
@@ -47,23 +51,68 @@ pub struct PendingCounts {
    pub message_requests: usize,
 }
 
+/// What draws the DM list's row badges.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Badges {
+   /// `fn(out, id: &str, count: u32, _, _) -> out`, which draws
+   /// [`FRIENDS_BADGE`] and [`MESSAGE_REQUESTS_BADGE`] only. Linux builds give
+   /// each id its own copy of it.
+   ById(Vec<usize>),
+   /// Each row's own `fn(out, count: u32, _) -> out`, since 2.0.101321.
+   PerRow {
+      friends:          usize,
+      message_requests: usize,
+   },
+}
+
+impl Badges {
+   #[must_use]
+   pub fn funcs(&self) -> Vec<usize> {
+      match self {
+         Self::ById(funcs) => funcs.clone(),
+         Self::PerRow {
+            friends,
+            message_requests,
+         } => vec![*friends, *message_requests],
+      }
+   }
+}
+
 /// The DM list draws both badges through one builder, each call just after the
-/// load of its id. The friends count comes from the call whose result the count
-/// argument was copied from.
+/// load of its id.
+///
+/// The friends count comes from the call whose result the count argument was
+/// copied from. Where the ids are gone, each row has a builder of its own that
+/// loads the row's label.
 pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
-   let (list, friends_call, badge) = badge_call(ix, FRIENDS_BADGE)?;
-   let (requests_list, requests_call, requests_badge) = badge_call(ix, MESSAGE_REQUESTS_BADGE)?;
-   let badges = if badge == requests_badge {
-      vec![badge]
-   } else if same_shape(ix, badge, requests_badge) || same_arity(ix, badge, requests_badge) {
-      vec![badge, requests_badge]
+   let (badges, friend_requests, message_requests) = if ix.text(FRIENDS_BADGE).is_empty() {
+      let (friends, friend_requests) = row_badge(ix, FRIENDS_LINK, FRIENDS_LABEL)?;
+      let (requests, message_requests) =
+         row_badge(ix, MESSAGE_REQUESTS_LINK, MESSAGE_REQUESTS_LABEL)?;
+      let badges = Badges::PerRow {
+         friends,
+         message_requests: requests,
+      };
+      (badges, friend_requests, message_requests)
    } else {
-      return Err(format!(
-         "the DM badges are drawn by {badge:#x} and {requests_badge:#x}"
-      ));
+      let (list, friends_call, badge) = badge_call(ix, FRIENDS_BADGE)?;
+      let (requests_list, requests_call, requests_badge) =
+         badge_call(ix, MESSAGE_REQUESTS_BADGE)?;
+      let badges = if badge == requests_badge {
+         vec![badge]
+      } else if same_shape(ix, badge, requests_badge) || same_arity(ix, badge, requests_badge) {
+         vec![badge, requests_badge]
+      } else {
+         return Err(format!(
+            "the DM badges are drawn by {badge:#x} and {requests_badge:#x}"
+         ));
+      };
+      (
+         Badges::ById(badges),
+         count_source(ix, &list, friends_call, 2)?,
+         count_source(ix, &requests_list, requests_call, 2)?,
+      )
    };
-   let friend_requests = count_source(ix, &list, friends_call)?;
-   let message_requests = count_source(ix, &requests_list, requests_call)?;
    let counter = ix.func(friend_requests)?;
    if !counts_incoming(&counter) && called_tallies(ix, &counter).is_empty() {
       return Err(format!(
@@ -410,10 +459,43 @@ fn badge_call<'ix>(ix: &'ix Index<'ix>, id: &[u8]) -> Found<(Func<'ix>, usize, u
    Ok((list, site, badge))
 }
 
+/// The builder of the row whose link `link` is, the one call in the row's
+/// function to something that loads `label`, and the count it is passed.
+fn row_badge(ix: &Index<'_>, link: &[u8], label: &[u8]) -> Found<(usize, usize)> {
+   let name = String::from_utf8_lossy(link);
+   let loads_of = |text: &[u8]| {
+      ix.text(text)
+         .into_iter()
+         .flat_map(|at| ix.loads_of(at..at + 1))
+         .map(|(site, _)| site)
+         .collect::<Vec<_>>()
+   };
+   let load = one(&format!("{name} load"), &loads_of(link))?;
+   let list = ix
+      .function(load)
+      .ok_or_else(|| format!("the {name} load at {load:#x} is in no function"))?;
+   let labelled = loads_of(label)
+      .into_iter()
+      .filter_map(|site| ix.function(site).map(|func| func.start))
+      .collect::<Vec<_>>();
+   let calls = list
+      .calls_at()
+      .into_iter()
+      .filter(|&(_, target)| labelled.contains(&target))
+      .collect::<Vec<_>>();
+   let [(site, badge)] = calls[..] else {
+      return Err(format!(
+         "{name}'s row calls {} builders that load its label",
+         calls.len()
+      ));
+   };
+   Ok((badge, count_source(ix, &list, site, 0)?))
+}
+
 /// Follows the count argument of the call at `site` in `list` back through
 /// register copies and stack spills to the call that returned it.
-fn count_source(ix: &Index<'_>, list: &Func<'_>, site: usize) -> Found<usize> {
-   let mut reg = ix.isa.slot_arg(2).ok_or("no count argument register")?;
+fn count_source(ix: &Index<'_>, list: &Func<'_>, site: usize, count: usize) -> Found<usize> {
+   let mut reg = ix.isa.slot_arg(count).ok_or("no count argument register")?;
    let steps = list.steps();
    let regs = regs_of(ix, &steps);
    let frame = |index: usize, base: Reg, offset: isize| {

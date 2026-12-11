@@ -242,13 +242,10 @@ static SEND_HOOKS: LazyLock<Mutex<Vec<SendHook>>> = LazyLock::new(Mutex::default
 static SEND_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_SEND_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn register_send_hook(
-   plugin: &str,
-   op: u32,
-   handler: SendHandler,
-) -> Result<u64, BlockedOp> {
+/// `None` for an opcode in [`BLOCKED_SEND_OPS`].
+pub(crate) fn register_send_hook(plugin: &str, op: u32, handler: SendHandler) -> Option<u64> {
    if BLOCKED_SEND_OPS.contains(&op) {
-      return Err(BlockedOp);
+      return None;
    }
    let id = NEXT_SEND_HOOK_ID.fetch_add(1, Ordering::Relaxed);
    let mut list = SEND_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -260,7 +257,7 @@ pub(crate) fn register_send_hook(
    });
    SEND_HOOK_COUNT.store(list.len(), Ordering::Release);
    drop(list);
-   Ok(id)
+   Some(id)
 }
 
 pub fn unregister_send_hook(id: u64) {
@@ -953,8 +950,8 @@ mod tests {
          }
       };
       for op in BLOCKED_SEND_OPS {
-         assert!(register_send_hook("creds", op, SendHandler::Js).is_err());
-         assert!(register_send_hook("creds", op, wasm(0)).is_err());
+         assert!(register_send_hook("creds", op, SendHandler::Js).is_none());
+         assert!(register_send_hook("creds", op, wasm(0)).is_none());
       }
       let first = register_send_hook("same", OP, SendHandler::Js).unwrap();
       let wasm_first = register_send_hook("same", OP, wasm(1)).unwrap();

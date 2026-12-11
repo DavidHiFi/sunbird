@@ -978,6 +978,8 @@ pub struct ViewNotify {
    pub notify:           usize,
    pub entity_stack_ptr: usize,
    pub entity_stack_len: usize,
+   /// The composer render's Window argument, its Context the next.
+   pub composer_window:  usize,
 }
 
 /// The entity stack and notification closure used by `request_animation_frame`.
@@ -985,7 +987,7 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
    let frame = ix.func(super::modal::animation_frame(ix)?)?;
    let calls = frame.calls();
    let (current_view, entity_stack_ptr, entity_stack_len) = current_view_in(ix, &calls)?;
-   verify_composer_args(ix, current_view)?;
+   let composer_window = composer_window(ix, current_view)?;
    let scheduler = unique(
       calls
          .into_iter()
@@ -1008,6 +1010,7 @@ pub fn view_notify(ix: &Index<'_>) -> Found<ViewNotify> {
       notify,
       entity_stack_ptr,
       entity_stack_len,
+      composer_window,
    })
 }
 
@@ -1158,28 +1161,59 @@ fn view_stack(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
    Some((usize::try_from(ptr).ok()?, usize::try_from(len).ok()?))
 }
 
-fn verify_composer_args(ix: &Index<'_>, current_view: usize) -> Found<()> {
-   let render = ix.func(super::composer::composer_buttons(ix)?)?;
-   let window = ix.isa.arg(0).ok_or("composer window ABI")?;
-   let (window_in, context_in) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
-      (Expr::Stack(0x28).field(0, 8), Expr::Stack(0x30).field(0, 8))
-   } else {
-      (
-         Expr::Arg(ix.isa.slot_arg(3).ok_or("composer Window slot")?),
-         Expr::Arg(ix.isa.slot_arg(4).ok_or("composer Context slot")?),
-      )
-   };
-   let mut calls_view = false;
-   let mut reads_context = false;
+/// The integer argument index of the composer render's Window, with its
+/// Context right after. Build 101321 dropped an argument ahead of the two, and
+/// its render reaches the current view only through a callee taking the
+/// Window and the App, so either proves the slot.
+pub(super) fn composer_window(ix: &Index<'_>, current_view: usize) -> Found<usize> {
+   render_window(ix, super::composer::composer_buttons(ix)?, current_view)
+}
+
+/// [`composer_window`] for any render taking the composer's arguments.
+pub(super) fn render_window(ix: &Index<'_>, render: usize, current_view: usize) -> Found<usize> {
+   let render = ix.func(render)?;
+   let receiver = ix.isa.arg(0).ok_or("composer window ABI")?;
+   let second = ix.isa.arg(1).ok_or("composer window ABI")?;
    let steps = render.flat_steps();
-   trace(ix, &steps[..steps.len().min(160)], |step, regs| {
-      calls_view |= step.op == Op::Call(current_view) && regs.get(window) == window_in;
-      reads_context |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. }
-         if regs.get(base) == context_in);
+   let steps = &steps[..steps.len().min(160)];
+   let slots = [3, 2].into_iter().filter(|&slot| {
+      let (Some(window_in), Some(context_in)) = (slot_expr(ix.isa, slot), slot_expr(ix.isa, slot + 1))
+      else {
+         return false;
+      };
+      let app = context_in.clone().field(0, 8);
+      let mut reaches_window = false;
+      let mut reads_context = false;
+      trace(ix, steps, |step, regs| {
+         if let Op::Call(callee) = step.op
+            && regs.get(receiver) == window_in
+         {
+            reaches_window |= callee == current_view || regs.get(second) == app;
+         }
+         reads_context |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. }
+            if regs.get(base) == context_in);
+      });
+      reaches_window && reads_context
    });
-   (calls_view && reads_context)
-      .then_some(())
-      .ok_or_else(|| "composer Window/Context arguments changed".to_owned())
+   unique(slots, "composer Window/Context arguments")
+}
+
+/// What an incoming integer argument reads as at entry, counting the x86
+/// return slot as `entry_arg` does.
+fn slot_expr(isa: Isa, slot: usize) -> Option<Expr> {
+   if let Some(reg) = isa.slot_arg(slot) {
+      return Some(Expr::Arg(reg));
+   }
+   let index = if isa == Isa::Aarch64 { slot } else { slot + 1 };
+   let first: usize = match isa {
+      Isa::X86_64 { win64: true } => 0x28,
+      Isa::X86_64 { win64: false } => 8,
+      Isa::Aarch64 => 0,
+      Isa::Thumb2 => return None,
+   };
+   let spilled = index.checked_sub((0..).map_while(|arg| isa.arg(arg)).count())?;
+   let offset = isize::try_from(first + 8 * spilled).ok()?;
+   Some(Expr::Stack(offset).field(0, 8))
 }
 
 fn closure_notify(ix: &Index<'_>, callback: usize) -> Option<usize> {

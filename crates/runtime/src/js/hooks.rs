@@ -394,7 +394,7 @@ pub fn add_gateway_send_api<'js>(
             ));
          }
          let id =
-            gateway::register_send_hook(&name, op, gateway::SendHandler::Js).map_err(|_| {
+            gateway::register_send_hook(&name, op, gateway::SendHandler::Js).ok_or_else(|| {
                Exception::throw_type(
                   &ctx,
                   "Identify (2) and Resume (6) carry credentials and cannot be hooked",

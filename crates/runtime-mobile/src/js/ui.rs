@@ -621,7 +621,9 @@ fn add_contribution<'js>(
       _ => options.get::<_, Option<String>>("label")?,
    };
    let needs = match target {
-      Target::Header | Target::Composer | Target::Action => (label.is_some(), "label and onPress"),
+      Target::Header | Target::Composer | Target::Action | Target::GifPicker => {
+         (label.is_some(), "label and onPress")
+      },
       Target::Content | Target::Timestamp | Target::Member | Target::Author => {
          (evaluate.is_some(), "render")
       },
@@ -629,8 +631,10 @@ fn add_contribution<'js>(
          (label.is_some() && evaluate.is_some(), "title and render")
       },
    };
-   let missing_press =
-      matches!(target, Target::Header | Target::Composer | Target::Action) && press.is_none();
+   let missing_press = matches!(
+      target,
+      Target::Header | Target::Composer | Target::Action | Target::GifPicker
+   ) && press.is_none();
    if !needs.0 || missing_press {
       return Err(Exception::throw_type(
          ctx,

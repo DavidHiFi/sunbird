@@ -11,6 +11,10 @@ pub const SUGGESTIONS: &str = "suggestions";
 pub const AVATAR: &str = "Avatar";
 /// The emoji picker under the message box. Reactions open a sheet of their own.
 pub const EMOJI_SHEET: &str = "xp-sheet";
+/// The expression sheet's search field, one node every tab shares.
+pub const EXPRESSION_SEARCH: &str = "expression.search";
+/// The expression sheet's GIFs tab, the second of Emoji, GIFs and Stickers.
+pub const GIF_TAB: &str = "xp-tabs-control:segment:1";
 pub const MESSAGE_ROW_PREFIX: &str = "message.actions.";
 
 /// The part of a message a `message.<part>:<id>` id names.

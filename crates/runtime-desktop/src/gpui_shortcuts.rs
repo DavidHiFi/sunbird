@@ -2,7 +2,14 @@
 
 use std::{
    ffi::c_void,
-   sync::OnceLock,
+   ptr,
+   sync::{
+      OnceLock,
+      atomic::{
+         AtomicPtr,
+         Ordering,
+      },
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -16,6 +23,7 @@ type DropEvent = unsafe fn(*mut u8);
 static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
 static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
 static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
+static AFTER: AtomicPtr<[u8; 1]> = AtomicPtr::new(ptr::null_mut());
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = match phoenix_sigs::locate::gpui::keystroke_dispatch(ix) {
@@ -91,6 +99,13 @@ fn alt_gr() -> bool {
    false
 }
 
+/// Presses `key` as [`press`] does once the input GPUI is dispatching now
+/// returns. A key-down inside a mouse listener redraws a dirty window while
+/// GPUI holds that frame's mouse listeners, and the redraw panics.
+pub fn press_after_input(key: &'static [u8; 1]) {
+   AFTER.store(ptr::from_ref(key).cast_mut(), Ordering::Relaxed);
+}
+
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
@@ -159,5 +174,14 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       }
    }
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
-   unsafe { original(window, event, app) }
+   let result = unsafe { original(window, event, app) };
+   let after = AFTER.swap(ptr::null_mut(), Ordering::Relaxed);
+   // SAFETY: `after` came from a `&'static` key, and this dispatcher's
+   // window and app stay live until it returns.
+   unsafe {
+      if let Some(key) = after.as_ref() {
+         press(window, app, key);
+      }
+   }
+   result
 }

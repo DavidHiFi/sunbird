@@ -80,11 +80,27 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
       .flat_map(|func| list_locks(&func.steps()))
       .collect::<Vec<isize>>();
    if locks.is_empty() {
-      locks = fan_outs
+      // 101321 macOS x64's callers read other lists too, so a caller that calls the fan-out
+      // gives only the locks it reads before that call.
+      let starts = fan_outs.iter().map(|func| func.start).collect::<Vec<usize>>();
+      let callers = fan_outs
          .iter()
          .flat_map(|func| func.callers().into_iter().collect::<Vec<_>>())
-         .flat_map(|caller| list_locks(&caller.steps()))
+         .map(|caller| caller.steps())
+         .collect::<Vec<_>>();
+      locks = callers
+         .iter()
+         .filter_map(|steps| {
+            let call = steps
+               .iter()
+               .rposition(|step| matches!(step.op, Op::Call(to) if starts.contains(&to)))?;
+            Some(list_locks(&steps[..call]))
+         })
+         .flatten()
          .collect();
+      if locks.is_empty() {
+         locks = callers.iter().flat_map(|steps| list_locks(steps)).collect();
+      }
    }
    locks.sort_unstable();
    locks.dedup();

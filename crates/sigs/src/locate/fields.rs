@@ -814,7 +814,8 @@ pub(crate) fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
                   return None;
                };
                let size = usize::try_from(value).ok()?;
-               let copies = steps[at + 1..].iter().take(2).any(calls);
+               // arm64 2.0.101321 sets up two more registers before the copy.
+               let copies = steps[at + 1..].iter().take(3).any(calls);
                (reg == len && copies && (0x40..0x2000).contains(&size)).then_some(size)
             })
             .collect::<Vec<_>>();
