@@ -177,6 +177,9 @@ names! {
       /// A GIF chosen in the picker goes into the message box as its link instead of being
       /// sent. Desktop.
       GifPaste = "gif-paste",
+      /// Streamer Mode stays on while held, and goes back to what it was after. Desktop on
+      /// Linux x86-64.
+      StreamerMode = "streamer-mode",
    }
 }
 

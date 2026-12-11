@@ -91,6 +91,8 @@ mod spotify;
 mod staff;
 #[cfg(all(windows, x86_desktop))]
 mod stereo;
+#[cfg(all(target_os = "linux", x86_desktop))]
+mod streamer_mode;
 mod sticker;
 mod stream;
 mod super_reactions;
@@ -550,6 +552,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sound_volume", || sound_volume::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
    feature("stereo", || stereo::install(&image, &ix, home));
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   feature("streamer_mode", || streamer_mode::install(&ix, home));
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
@@ -1102,6 +1106,7 @@ impl Platform for Desktop {
          Tweak::NoAnimationTypingDots if cfg!(all(windows, x86_desktop)) => Hold::NoTypingDots,
          Tweak::CtrlEnterSend if cfg!(any(x86_desktop, target_os = "macos")) => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
+         Tweak::StreamerMode if cfg!(all(target_os = "linux", x86_desktop)) => Hold::StreamerMode,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },
@@ -1112,7 +1117,8 @@ impl Platform for Desktop {
          | Tweak::NativeTitlebar
          | Tweak::NoAnimationMessageFade
          | Tweak::NoAnimationTypingDots
-         | Tweak::CtrlEnterSend => {
+         | Tweak::CtrlEnterSend
+         | Tweak::StreamerMode => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,

@@ -62,6 +62,7 @@ pub enum Hold {
    NoTypingDots,
    CtrlEnterSend,
    GifPaste,
+   StreamerMode,
 }
 
 struct Held {
@@ -97,6 +98,7 @@ impl Hold {
          Self::NoTypingDots => "typing dots",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
+         Self::StreamerMode => "Streamer Mode",
       }
    }
 }
@@ -163,6 +165,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifPaste => crate::gif_paste::ready(),
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       Hold::GifPaste => false,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      Hold::StreamerMode => crate::streamer_mode::ready(),
+      #[cfg(not(all(target_os = "linux", x86_desktop)))]
+      Hold::StreamerMode => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -240,6 +246,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
+         | Hold::StreamerMode
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls
@@ -288,6 +295,8 @@ fn apply(held: &[Held]) {
    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
    #[cfg(any(x86_desktop, arm64_desktop))]
    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   crate::streamer_mode::hold(held.iter().any(|entry| entry.hold == Hold::StreamerMode));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
