@@ -955,6 +955,12 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Opens the direct message with `user`, making the channel when it does
+   /// not exist yet.
+   fn open_dm(&self, _user: u64) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Shows `png` as the icon of the client's windows, or the client's own
    /// without one. Callers have checked it is a PNG.
    fn set_app_icon(&self, _png: Option<&[u8]>) -> Result<(), UiRefusal> {

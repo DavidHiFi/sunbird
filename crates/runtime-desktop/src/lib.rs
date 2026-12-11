@@ -1310,6 +1310,10 @@ impl Platform for Desktop {
       if navigate::open(link) { Ok(()) } else { Err(UiRefusal::Failed) }
    }
 
+   fn open_dm(&self, user: u64) -> Result<(), UiRefusal> {
+      if navigate::open_dm(user) { Ok(()) } else { Err(UiRefusal::Failed) }
+   }
+
    fn set_app_icon(&self, png: Option<&[u8]>) -> Result<(), UiRefusal> {
       Os::set_app_icon(png)
    }

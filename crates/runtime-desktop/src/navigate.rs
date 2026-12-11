@@ -1,7 +1,10 @@
 //! Shows a channel or a message in the running window, through Discord's own
 //! `discord://` links: a second launch of Discord's executable with
 //! `--url -- discord://...` hands the link to the running app and exits, and
-//! the app opens it like a clicked message link.
+//! the app opens it like a clicked message link. A direct message opens by
+//! user id: Discord's own API through the runtime's session names its
+//! channel, made when the account has none yet, and the channel is shown
+//! like any other.
 
 use std::{
    process::{
@@ -63,6 +66,59 @@ pub fn open(link: String) -> bool {
    }
 }
 
+/// Opens the direct message with `user`, making the channel through
+/// Discord's API when the account has none yet, then shows it. False when the
+/// request failed or no link could be queued.
+pub fn open_dm(user: u64) -> bool {
+   let Some(channel) = dm_channel(user) else {
+      return false;
+   };
+   link(None, channel, None).is_some_and(open)
+}
+
+/// The DM channel with `user`, from `POST /users/@me/channels`, which answers
+/// the existing one instead of making a second. Blocks on Discord's transport.
+fn dm_channel(user: u64) -> Option<u64> {
+   if user == 0 {
+      return None;
+   }
+   let answer = crate::discord::send(
+      "POST",
+      "/users/@me/channels",
+      vec![("content-type".to_owned(), "application/json".to_owned())],
+      dm_body(user).into_bytes(),
+   )
+   .map_err(|err| log::warn!("navigate: opening a DM: {err}"))
+   .ok()?;
+   if !(200..300).contains(&answer.status) {
+      log::warn!("navigate: opening a DM: Discord answered {}", answer.status);
+      return None;
+   }
+   dm_id(&answer.body)
+}
+
+/// `POST /users/@me/channels`' body opening the DM with `user`.
+fn dm_body(user: u64) -> String {
+   format!(r#"{{"recipients":["{user}"]}}"#)
+}
+
+/// The channel id in that request's answer.
+fn dm_id(body: &[u8]) -> Option<u64> {
+   #[derive(serde::Deserialize)]
+   struct Opened {
+      id: String,
+   }
+
+   serde_json::from_slice::<Opened>(body)
+      .map_err(|err| log::warn!("navigate: opening a DM: {err}"))
+      .ok()?
+      .id
+      .parse()
+      .map_err(|err| log::warn!("navigate: opening a DM: channel id {err}"))
+      .ok()
+      .filter(|&channel| channel != 0)
+}
+
 /// Runs Discord's executable with `link` and waits for it to hand off.
 fn hand_off(link: &str) {
    let exe = match std::env::current_exe() {
@@ -93,7 +149,11 @@ fn hand_off(link: &str) {
 
 #[cfg(test)]
 mod tests {
-   use super::link;
+   use super::{
+      dm_body,
+      dm_id,
+      link,
+   };
 
    #[test]
    fn links_name_the_guild_or_dms_and_the_message() {
@@ -103,5 +163,14 @@ mod tests {
       assert_eq!(link(None, 0, None), None);
       assert_eq!(link(Some(0), 2, None), None);
       assert_eq!(link(None, 2, Some(0)), None);
+   }
+
+   #[test]
+   fn a_dm_request_names_the_user_and_its_answer_the_channel() {
+      assert_eq!(dm_body(1), r#"{"recipients":["1"]}"#);
+      assert_eq!(dm_id(br#"{"id":"42","type":1}"#), Some(42));
+      assert_eq!(dm_id(br#"{"id":"0"}"#), None);
+      assert_eq!(dm_id(br#"{"id":42}"#), None);
+      assert_eq!(dm_id(b"not json"), None);
    }
 }
