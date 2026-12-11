@@ -2779,6 +2779,9 @@ unsafe extern "C" fn overlay_render_detour(
       let app = unsafe { *(cx.cast::<*mut c_void>()) };
       // SAFETY: `app` is null or a live `&mut gpui::App` on the UI thread.
       unsafe { crate::mana_theme::flush_pending(app) };
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      // SAFETY: as above, the live App on the UI thread during this render.
+      unsafe { crate::streamer_mode::flush_pending(app) };
       #[cfg(any(x86_desktop, target_os = "macos"))]
       // SAFETY: the context holds the live App for this UI-thread render.
       unsafe { crate::redraw::observe_app(app) };

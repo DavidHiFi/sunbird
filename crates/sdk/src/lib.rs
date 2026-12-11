@@ -180,6 +180,9 @@ names! {
       /// Changes nothing; taking it succeeds only where Discord's commands run inside its
       /// runtime, so a plugin can tell a network command is safe to run.
       CommandsInRuntime = "commands-in-runtime",
+      /// Streamer Mode stays on while held, and goes back to what it was after. Desktop on
+      /// Linux x86-64.
+      StreamerMode = "streamer-mode",
    }
 }
 
