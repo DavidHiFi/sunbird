@@ -49,6 +49,7 @@ use phoenix_sigs::{
 
 mod catalog;
 mod chrome;
+mod filters;
 mod general;
 pub mod hosted;
 mod markup;
@@ -445,11 +446,93 @@ pub fn select_tab(tab: Tab) {
    UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab = tab;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PluginFilter {
    All,
    Enabled,
    Disabled,
+}
+
+/// Where a plugin comes from, for the source filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginSource {
+   All,
+   HaloCord,
+   Sunbird,
+   Other,
+}
+
+impl PluginSource {
+   const ALL: [Self; 4] = [Self::All, Self::HaloCord, Self::Sunbird, Self::Other];
+
+   const fn label(self) -> &'static str {
+      match self {
+         Self::All => "Any source",
+         Self::HaloCord => "HaloCord",
+         Self::Sunbird => "Built into Sunbird",
+         Self::Other => "Other",
+      }
+   }
+
+   /// The key `plugin-filters.conf` keeps it under.
+   const fn key(self) -> &'static str {
+      match self {
+         Self::All => "all",
+         Self::HaloCord => "halocord",
+         Self::Sunbird => "sunbird",
+         Self::Other => "other",
+      }
+   }
+
+   /// HaloCord's plugins carry its `hc-` prefix; the rest ship with Sunbird
+   /// or were added by hand.
+   fn of(id: &str, bundled: bool) -> Self {
+      if id.starts_with("hc-") {
+         Self::HaloCord
+      } else if bundled {
+         Self::Sunbird
+      } else {
+         Self::Other
+      }
+   }
+
+   fn keeps(self, plugin: &phoenix_runtime::PluginInfo) -> bool {
+      self == Self::All || self == Self::of(&plugin.name, plugin.bundled)
+   }
+}
+
+/// The author a plugin is filed under, Sunbird for one that names none.
+fn author_of(plugin: &phoenix_runtime::PluginInfo) -> String {
+   plugin
+      .header
+      .author
+      .clone()
+      .unwrap_or_else(|| "Sunbird".to_owned())
+}
+
+/// Whether `plugin` names `author`, which a manifest may list beside others
+/// as `a, b`.
+fn has_author(plugin: &phoenix_runtime::PluginInfo, author: &str) -> bool {
+   author_of(plugin)
+      .split(',')
+      .any(|name| name.trim() == author)
+}
+
+/// Every author the loaded plugins name, one entry per person, in order.
+fn authors_of(plugins: &[phoenix_runtime::PluginInfo]) -> Vec<String> {
+   let mut authors: Vec<String> = plugins
+      .iter()
+      .flat_map(|plugin| {
+         author_of(plugin)
+            .split(',')
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+      })
+      .collect();
+   authors.sort();
+   authors.dedup();
+   authors
 }
 
 #[derive(Clone)]
@@ -457,6 +540,12 @@ struct UiState {
    tab:                 Tab,
    filter:              PluginFilter,
    filter_open:         bool,
+   source:              PluginSource,
+   source_open:         bool,
+   author:              Option<String>,
+   author_open:         bool,
+   /// Whether the filters came in from `plugin-filters.conf` yet.
+   filters_loaded:      bool,
    catalog_filter:      Option<CatalogGroup>,
    catalog_filter_open: bool,
    #[cfg(any(windows, target_os = "linux"))]
@@ -481,6 +570,11 @@ impl Default for UiState {
          tab:                 Tab::General,
          filter:              PluginFilter::All,
          filter_open:         false,
+         source:                                                  PluginSource::All,
+         source_open:                                             false,
+         author:                                                  None,
+         author_open:                                             false,
+         filters_loaded:                                          false,
          catalog_filter:      None,
          catalog_filter_open: false,
          #[cfg(any(windows, target_os = "linux"))]
@@ -515,6 +609,10 @@ enum Action {
    SetTab(Tab),
    SetFilter(PluginFilter),
    ToggleFilterMenu,
+   SetSourceFilter(PluginSource),
+   ToggleSourceMenu,
+   SetAuthorFilter(Option<String>),
+   ToggleAuthorMenu,
    SetCatalogFilter(Option<CatalogGroup>),
    ToggleCatalogFilterMenu,
    OpenPlugin(String),
@@ -718,10 +816,37 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter = filter;
             ui.filter_open = false;
+            filters::save(&ui);
          },
          Action::ToggleFilterMenu => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter_open = !ui.filter_open;
+            ui.source_open = false;
+            ui.author_open = false;
+         },
+         Action::SetSourceFilter(source) => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.source = source;
+            ui.source_open = false;
+            filters::save(&ui);
+         },
+         Action::ToggleSourceMenu => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.source_open = !ui.source_open;
+            ui.filter_open = false;
+            ui.author_open = false;
+         },
+         Action::SetAuthorFilter(author) => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.author = author;
+            ui.author_open = false;
+            filters::save(&ui);
+         },
+         Action::ToggleAuthorMenu => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.author_open = !ui.author_open;
+            ui.filter_open = false;
+            ui.source_open = false;
          },
          Action::SetCatalogFilter(group) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2696,10 +2821,11 @@ pub fn render_sunbird_page(
       .unwrap_or_else(PoisonError::into_inner)
       .clear();
 
-   let mut ui = UI_STATE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
+   let mut ui = {
+      let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      filters::load_once(&mut ui);
+      ui.clone()
+   };
    ui.tab = ui.tab.or_general();
    let plugins = phoenix_runtime::plugins();
    page::render(&b, &ui, &plugins, sret, window, app);
@@ -2707,11 +2833,22 @@ pub fn render_sunbird_page(
 }
 
 impl PluginFilter {
+   const ALL: [Self; 3] = [Self::All, Self::Enabled, Self::Disabled];
+
    const fn label(self) -> &'static str {
       match self {
-         Self::All => "Show All",
-         Self::Enabled => "Show Enabled",
-         Self::Disabled => "Show Disabled",
+         Self::All => "On and off",
+         Self::Enabled => "Only on",
+         Self::Disabled => "Only off",
+      }
+   }
+
+   /// The key `plugin-filters.conf` keeps it under.
+   const fn key(self) -> &'static str {
+      match self {
+         Self::All => "all",
+         Self::Enabled => "on",
+         Self::Disabled => "off",
       }
    }
 
@@ -2727,7 +2864,7 @@ impl PluginFilter {
 impl CatalogGroup {
    const fn label(group: Option<Self>) -> &'static str {
       match group {
-         None => "Show All",
+         None => "Every plugin",
          Some(Self::Desktop) => "Desktop Ready",
          Some(Self::Partial) => "Partial Desktop Support",
          Some(Self::Other) => "Unsupported",

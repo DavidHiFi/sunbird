@@ -15,6 +15,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/discord-write.intercept-requests": trappable,
       "sunbird:plugin/discord-write.intercept-responses": trappable,
       "sunbird:plugin/voice.watch-levels": trappable,
+      "sunbird:plugin/settings.define": trappable,
    },
    with: {
       "sunbird:plugin/appearance.look": crate::wasm::appearance::Look,

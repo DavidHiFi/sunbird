@@ -187,22 +187,23 @@ fn tabs(b: &Builder, ui: &UiState) -> RawDiv {
    bar
 }
 
-/// A dropdown above the grid: its label, whether its menu shows, and each
-/// option with whether it is the chosen one.
+/// A dropdown above the grid: its element id, the label it shows, whether its
+/// menu shows, and each option with whether it is the chosen one.
 pub(super) struct Dropdown {
-   pub(super) label:   &'static str,
+   pub(super) id:      &'static str,
+   pub(super) label:   String,
    pub(super) open:    bool,
    pub(super) toggle:  Action,
-   pub(super) options: Vec<(&'static str, bool, Action)>,
+   pub(super) options: Vec<(String, bool, Action)>,
 }
 
-/// The toolbar: search, then the filter picker with `actions` beside it.
-/// Returns what the search box holds.
+/// The toolbar: search, the filter pickers, then `actions`. Returns what the
+/// search box holds.
 pub(super) fn toolbar(
    b: &Builder,
    root: RawDiv,
    search: Option<PageField>,
-   dropdown: &Dropdown,
+   dropdowns: &[Dropdown],
    actions: RawDiv,
 ) -> (RawDiv, String) {
    let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
@@ -216,58 +217,75 @@ pub(super) fn toolbar(
       }
    }
 
-   let mut row = b.h_row(10.0, true);
-   // Discord's own select, where this build has one.
-   let mut native = false;
-   let names: Vec<&str> = dropdown.options.iter().map(|&(label, ..)| label).collect();
-   let chosen = dropdown.options.iter().position(|&(_, chosen, _)| chosen);
-   let choose = register_action(Action::Choose(
-      dropdown
+   let mut row = b.h_row(10.0, false);
+   let mut menus = Vec::new();
+   for dropdown in dropdowns {
+      // Discord's own select, where this build has one.
+      let mut native = false;
+      let names: Vec<&str> = dropdown
          .options
          .iter()
-         .map(|(.., action)| action.clone())
-         .collect(),
-   ));
-   let id = match dropdown.toggle {
-      Action::ToggleCatalogFilterMenu => "sunbird-catalog-filter",
-      _ => "sunbird-plugin-filter",
-   };
-   if b.sym.div_push_any.is_some()
-      && let Some(mut select) = native_select(id, &names, chosen, &raw const SELECT_FN_VTBL, choose)
-   {
-      let mut wrap = b.raw_div();
-      b.style_div(&mut wrap, |s| s.length(s.at.size[0], gpui_px(190.0)));
-      if b.push_any(&mut wrap, &mut select) {
-         row = b.push_div(row, wrap);
-         native = true;
-      }
-   }
-   let menu = if native {
-      None
-   } else {
-      let labels: Vec<(&str, bool)> = dropdown
-         .options
-         .iter()
-         .map(|&(label, chosen, _)| (label, chosen))
+         .map(|(label, ..)| label.as_str())
          .collect();
-      let (mut picker, picker_menu) =
-         b.dropdown(dropdown.label, dropdown.open, &labels, false, |div, at| {
-            let action = at.map_or_else(
-               || dropdown.toggle.clone(),
-               |at| dropdown.options[at].2.clone(),
-            );
-            b.clickable(div, action)
+      let chosen = dropdown.options.iter().position(|(_, chosen, _)| *chosen);
+      let choose = register_action(Action::Choose(
+         dropdown
+            .options
+            .iter()
+            .map(|(.., action)| action.clone())
+            .collect(),
+      ));
+      if b.sym.div_push_any.is_some()
+         && let Some(mut select) = native_select(
+            dropdown.id,
+            &names,
+            chosen,
+            &raw const SELECT_FN_VTBL,
+            choose,
+         )
+      {
+         let mut wrap = b.raw_div();
+         b.style_div(&mut wrap, |s| s.length(s.at.size[0], gpui_px(FILTER_WIDTH)));
+         if b.push_any(&mut wrap, &mut select) {
+            row = b.push_div(row, wrap);
+            native = true;
+         }
+      }
+      let menu = if native {
+         None
+      } else {
+         let labels: Vec<(&str, bool)> = dropdown
+            .options
+            .iter()
+            .map(|(label, chosen, _)| (label.as_str(), *chosen))
+            .collect();
+         let (mut picker, picker_menu) =
+            b.dropdown(&dropdown.label, dropdown.open, &labels, false, |div, at| {
+               let action = at.map_or_else(
+                  || dropdown.toggle.clone(),
+                  |at| dropdown.options[at].2.clone(),
+               );
+               b.clickable(div, action)
+            });
+         b.style_div(&mut picker, |s| {
+            s.length(s.at.size[0], gpui_px(FILTER_WIDTH))
          });
-      b.style_div(&mut picker, |s| s.length(s.at.size[0], gpui_px(190.0)));
-      row = b.push_div(row, picker);
-      picker_menu
-   };
-   row = b.push_div(row, actions);
+         row = b.push_div(row, picker);
+         picker_menu
+      };
+      menus.push(menu);
+   }
+   // The filters share one row; the actions get the next, so three filters
+   // and five buttons never squeeze each other off the page.
    bar = b.push_div(bar, row);
+   bar = b.push_div(bar, actions);
 
-   if let Some(mut menu) = menu {
-      b.style_div(&mut menu, |s| s.length(s.at.size[0], gpui_px(190.0)));
+   for mut menu in menus.into_iter().flatten() {
+      b.style_div(&mut menu, |s| s.length(s.at.size[0], gpui_px(FILTER_WIDTH)));
       bar = b.push_div(bar, menu);
    }
    (b.push_div(root, bar), query)
 }
+
+/// A filter picker's width, shared by its menu so they line up.
+const FILTER_WIDTH: f32 = 180.0;

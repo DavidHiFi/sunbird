@@ -316,6 +316,9 @@ pub struct PluginInfo {
    pub name:        String,
    pub state:       PluginState,
    pub installed:   bool,
+   /// Ships with Sunbird, whether that copy runs or an installed one replaced
+   /// it.
+   pub bundled:     bool,
    pub header:      Header,
    pub settings:    Vec<Setting>,
    /// Empty when the plugin declares nothing or its lines do not parse, which
@@ -323,19 +326,67 @@ pub struct PluginInfo {
    pub permissions: Vec<permissions::Permission>,
 }
 
+impl PluginInfo {
+   /// The name to show the user: the plugin's own display name when its
+   /// manifest has one, otherwise its id made readable.
+   #[must_use]
+   pub fn display_name(&self) -> String {
+      self
+         .header
+         .display_name
+         .as_deref()
+         .map(str::trim)
+         .filter(|name| !name.is_empty())
+         .map_or_else(|| readable_name(&self.name), ToOwned::to_owned)
+   }
+}
+
+/// An id as a name: `hc-anti-move` is `Anti Move`. A leading `hc-` is the
+/// `HaloCord` prefix, dashes and underscores separate words, each word is
+/// capitalised, and common acronyms stay uppercase.
+#[must_use]
+pub fn readable_name(id: &str) -> String {
+   const ACRONYMS: [&str; 23] = [
+      "2fa", "ai", "api", "cdn", "dm", "gif", "gpt", "hd", "http", "https", "id", "ip", "json",
+      "nsfw", "os", "rpc", "tts", "ui", "url", "usrbg", "vc", "vr", "pfp",
+   ];
+   let acronym = |word: &str| ACRONYMS.contains(&word.to_ascii_lowercase().as_str());
+   let id = id.strip_prefix("hc-").unwrap_or(id);
+   id.split(['-', '_'])
+      .filter(|word| !word.is_empty())
+      .map(|word| {
+         if acronym(word) {
+            word.to_ascii_uppercase()
+         } else if let Some(one) = word.strip_suffix('s').filter(|one| acronym(one)) {
+            one.to_ascii_uppercase() + "s"
+         } else {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+               first.to_uppercase().collect::<String>() + chars.as_str()
+            })
+         }
+      })
+      .collect::<Vec<_>>()
+      .join(" ")
+}
+
 /// The `// @key value` lines a bundle starts with.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
-   pub platform:    PluginPlatform,
-   pub description: Option<String>,
-   pub version:     Option<String>,
-   pub author:      Option<String>,
+   pub platform:     PluginPlatform,
+   pub description:  Option<String>,
+   pub version:      Option<String>,
+   pub author:       Option<String>,
+   /// `// @name`, the name to show instead of the id.
+   pub display_name: Option<String>,
+   /// The plugin has a settings page, which shows before it first runs.
+   pub has_settings: bool,
    /// `// @enabled false`, for plugins that stay off until the user turns
    /// them on.
-   pub default_off: bool,
+   pub default_off:  bool,
    /// `// @min-sunbird <version>`, the oldest loader the plugin runs on,
    /// compared to [`update::VERSION`] as a string.
-   pub min_sunbird: Option<String>,
+   pub min_sunbird:  Option<String>,
 }
 
 impl Header {
@@ -358,6 +409,7 @@ impl From<&str> for Header {
             "description" => header.description = Some(value.to_owned()),
             "version" => header.version = Some(value.to_owned()),
             "author" => header.author = Some(value.to_owned()),
+            "name" => header.display_name = Some(value.to_owned()),
             "platform" => {
                let targets = value.split(',').map(|target| target.trim().to_owned()).collect();
                header.platform = PluginPlatform::AnyOf(targets);
@@ -854,6 +906,16 @@ fn plugins_changed() {
    }
 }
 
+/// Reads an off plugin's settings page in the background.
+///
+/// Calls `done` once the page for plugin `name` is in.
+///
+/// False, without calling `done`, when there is nothing to read: the page is
+/// known, the plugin has none, it is on, or a read already ran.
+pub fn describe(name: &str, done: impl FnOnce() + Send + 'static) -> bool {
+   wasm_owner(name).is_some_and(|host| host.describe(name, Box::new(done)))
+}
+
 /// Sets one of a plugin's settings and remembers it across restarts.
 pub fn set_setting(plugin: &str, key: &str, value: Chosen) {
    if let Some(host) = wasm_owner(plugin) {
@@ -1248,5 +1310,36 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
          path: path.to_owned(),
          source,
       }
+   }
+}
+
+#[cfg(test)]
+mod display_name_tests {
+   use super::{
+      Header,
+      readable_name,
+   };
+
+   #[test]
+   fn ids_read_as_names() {
+      assert_eq!(readable_name("hc-abbreviation"), "Abbreviation");
+      assert_eq!(readable_name("hc-anti-move"), "Anti Move");
+      assert_eq!(readable_name("detect-block"), "Detect Block");
+      assert_eq!(readable_name("hc-antilog-premium"), "Antilog Premium");
+      assert_eq!(readable_name("hc-dm-opener"), "DM Opener");
+      assert_eq!(readable_name("hc-chat-gpt"), "Chat GPT");
+      assert_eq!(readable_name("better_sessions"), "Better Sessions");
+      assert_eq!(readable_name("clear-urls"), "Clear URLs");
+      assert_eq!(readable_name("copy-ids"), "Copy IDs");
+      assert_eq!(readable_name("blur-nsfw"), "Blur NSFW");
+      assert_eq!(readable_name("https-links"), "HTTPS Links");
+      assert_eq!(readable_name("no-os-sounds"), "No OS Sounds");
+   }
+
+   #[test]
+   fn a_manifest_name_wins_over_the_id() {
+      let header = Header::from("// @name Abbreviation\n// @author DavidHiFi");
+      assert_eq!(header.display_name.as_deref(), Some("Abbreviation"));
+      assert_eq!(header.author.as_deref(), Some("DavidHiFi"));
    }
 }

@@ -97,6 +97,9 @@ impl Grant {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct Manifest {
+   /// The name people see, like "Show Hidden Channels".
+   #[serde(skip_serializing_if = "Option::is_none")]
+   name:        Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
    description: Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,6 +118,10 @@ struct Manifest {
    unlisted:    bool,
    #[serde(skip_serializing_if = "Option::is_none")]
    min_sunbird: Option<String>,
+   /// Has a settings page, so the host can show it before the plugin first
+   /// runs.
+   #[serde(skip_serializing_if = "std::ops::Not::not")]
+   settings:    bool,
 }
 
 struct Plugin {
@@ -143,6 +150,7 @@ impl Parse for Plugin {
                   grants.push(Grant::parse(&ident)?);
                }
             },
+            "name" => manifest.name = Some(input.parse::<LitStr>()?.value()),
             "description" => manifest.description = Some(input.parse::<LitStr>()?.value()),
             "version" => manifest.version = Some(input.parse::<LitStr>()?.value()),
             "author" => manifest.author = Some(input.parse::<LitStr>()?.value()),
@@ -163,11 +171,14 @@ impl Parse for Plugin {
             "enabled" => manifest.enabled = Some(input.parse::<LitBool>()?.value),
             "unlisted" => manifest.unlisted = input.parse::<LitBool>()?.value,
             "tags" => tags = Some(input.parse::<syn::Path>()?),
-            "settings" => settings = Some(input.parse::<Ident>()?),
+            "settings" => {
+               settings = Some(input.parse::<Ident>()?);
+               manifest.settings = true;
+            },
             _ => {
                return Err(syn::Error::new(
                   key.span(),
-                  "expected tags, settings, grants, description, version, author, enabled, \
+                  "expected tags, settings, grants, name, description, version, author, enabled, \
                    platform, warning, unlisted or min_sunbird",
                ));
             },
