@@ -327,6 +327,8 @@ impl Platform for Mobile {
          Holding::Tweak(id) if patches::mentions::release(id) => {},
          Holding::Tweak(id) => bridge::enable_haptics(id),
          Holding::Hidden(id) => patches::hidden::unhide(id),
+         // Phones hide no views by type name, so never hand this one out.
+         Holding::View(_) => {},
       }
    }
 

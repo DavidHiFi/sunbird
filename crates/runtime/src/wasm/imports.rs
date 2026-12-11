@@ -824,6 +824,17 @@ pub(crate) fn save_name(name: &str) -> Option<String> {
    (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// Whether `shortcut` may be taken from every program: it needs Ctrl or Alt,
+/// or one of the function keys F13 to F24 that keyboards rarely type with.
+fn global_shortcut_ok(shortcut: &ui::Shortcut) -> bool {
+   let key = shortcut.key.to_ascii_lowercase();
+   let spare = key
+      .strip_prefix('f')
+      .and_then(|n| n.parse::<u8>().ok())
+      .is_some_and(|n| (13..=24).contains(&n));
+   !key.is_empty() && (shortcut.ctrl || shortcut.alt || spare)
+}
+
 /// The largest app icon a plugin may hand over, in bytes.
 const APP_ICON_MOST: usize = 1 << 20;
 
@@ -2131,6 +2142,7 @@ pub struct Node(pub(crate) Arc<Mutex<NodeData>>);
 pub enum Mounted {
    Button(u64),
    Shortcut(u64),
+   GlobalShortcut(u64),
    DoubleTap(u64),
    Page(u64),
    FolderIcon(u64),
@@ -2155,6 +2167,12 @@ impl Drop for Mounted {
             lock(&MOUNTS).remove(&id);
             if let Some(platform) = crate::platform() {
                platform.remove_shortcut(id);
+            }
+         },
+         Self::GlobalShortcut(id) => {
+            lock(&MOUNTS).remove(&id);
+            if let Some(platform) = crate::platform() {
+               platform.remove_global_shortcut(id);
             }
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
@@ -2852,6 +2870,34 @@ impl ui::Host for Guest {
          .map_err(|_| ui::UiError::Failed)
    }
 
+   fn add_global_shortcut(
+      &mut self,
+      tag: u32,
+      shortcut: ui::Shortcut,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if !global_shortcut_ok(&shortcut) {
+         return Err(ui::UiError::Invalid);
+      }
+      let id = next_id();
+      platform
+         .add_global_shortcut(id, ShortcutSpec {
+            key: shortcut.key.into(),
+            ctrl: shortcut.ctrl,
+            shift: shortcut.shift,
+            alt: shortcut.alt,
+         })
+         .map_err(refusal)?;
+      lock(&MOUNTS).insert(id, Mount {
+         session: self.session.clone(),
+         tag,
+      });
+      self
+         .table
+         .push(Mounted::GlobalShortcut(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
       self.add_double_tap_with_modifier(tag, None)
    }
@@ -3210,6 +3256,30 @@ mod tests {
       assert_eq!(save_name("folder/"), None);
       assert_eq!(save_name("..."), None);
       assert_eq!(save_name(&"a".repeat(500)).map(|name| name.len()), Some(200));
+   }
+
+   #[test]
+   fn global_shortcuts_need_a_modifier_or_a_spare_key() {
+      use super::{
+         global_shortcut_ok,
+         ui::Shortcut,
+      };
+      let key = |key: &str, ctrl: bool, alt: bool| {
+         global_shortcut_ok(&Shortcut {
+            key: key.to_owned(),
+            ctrl,
+            shift: false,
+            alt,
+         })
+      };
+      assert!(key("m", true, false));
+      assert!(key("f5", false, true));
+      assert!(key("F13", false, false));
+      assert!(key("f24", false, false));
+      assert!(!key("m", false, false));
+      assert!(!key("f12", false, false));
+      assert!(!key("f25", false, false));
+      assert!(!key("", true, true));
    }
 
    #[test]

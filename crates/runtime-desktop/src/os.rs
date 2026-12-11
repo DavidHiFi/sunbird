@@ -79,6 +79,18 @@ pub trait DesktopOs {
    fn save_path(_name: &str) -> Result<Option<std::path::PathBuf>, phoenix_runtime::UiRefusal> {
       Err(phoenix_runtime::UiRefusal::NotOnThisPlatform)
    }
+
+   /// Takes `shortcut` from every program for wasm shortcut `id`, whose
+   /// presses reach [`phoenix_runtime::wasm_button_pressed`].
+   fn hold_global_key(
+      _id: u64,
+      _shortcut: &phoenix_runtime::ShortcutSpec,
+   ) -> Result<(), phoenix_runtime::UiRefusal> {
+      Err(phoenix_runtime::UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Gives global shortcut `id` back.
+   fn release_global_key(_id: u64) {}
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -387,6 +399,17 @@ mod windows {
          if played != 0 { Ok(()) } else { Err(phoenix_runtime::UiRefusal::Failed) }
       }
 
+      fn hold_global_key(
+         id: u64,
+         shortcut: &phoenix_runtime::ShortcutSpec,
+      ) -> Result<(), phoenix_runtime::UiRefusal> {
+         hotkeys::hold(id, shortcut)
+      }
+
+      fn release_global_key(id: u64) {
+         hotkeys::release(id);
+      }
+
       fn save_path(name: &str) -> Result<Option<std::path::PathBuf>, phoenix_runtime::UiRefusal> {
          use std::os::windows::ffi::OsStringExt;
 
@@ -504,6 +527,296 @@ mod windows {
          InvalidateRect(hwnd, std::ptr::null(), 0);
       }
       1
+   }
+
+   /// `ui.add-global-shortcut`: `RegisterHotKey` on a thread of its own with
+   /// no window, which owns every registration, so a press reaches plugins
+   /// while any program is focused and Discord's UI thread never waits.
+   mod hotkeys {
+      use std::{
+         sync::{
+            OnceLock,
+            mpsc,
+         },
+         time::Duration,
+      };
+
+      use phoenix_runtime::{
+         ShortcutSpec,
+         UiRefusal,
+      };
+
+      const MOD_ALT: u32 = 0x0001;
+      const MOD_CONTROL: u32 = 0x0002;
+      const MOD_SHIFT: u32 = 0x0004;
+      const MOD_NOREPEAT: u32 = 0x4000;
+      const WM_HOTKEY: u32 = 0x0312;
+      /// `WM_APP`, posted to wake the thread for new asks.
+      const WM_ASK: u32 = 0x8000;
+      const PM_NOREMOVE: u32 = 0;
+      /// Hotkey ids an application may use run from 0 to `0xBFFF`.
+      const MOST_KEYS: i32 = 0xBFFF;
+
+      #[repr(C)]
+      struct Msg {
+         hwnd:    isize,
+         message: u32,
+         wparam:  usize,
+         lparam:  isize,
+         time:    u32,
+         pt:      [i32; 2],
+      }
+
+      #[link(name = "user32")]
+      unsafe extern "system" {
+         fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
+         fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
+         fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+         fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+         fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+      }
+
+      #[link(name = "kernel32")]
+      unsafe extern "system" {
+         fn GetCurrentThreadId() -> u32;
+      }
+
+      enum Ask {
+         Hold {
+            id:   u64,
+            mods: u32,
+            vk:   u32,
+            done: mpsc::SyncSender<bool>,
+         },
+         Release(u64),
+      }
+
+      /// One registered key and the wasm shortcuts that share it.
+      struct Key {
+         hotkey: i32,
+         mods:   u32,
+         vk:     u32,
+         ids:    Vec<u64>,
+      }
+
+      struct Thread {
+         id:   u32,
+         asks: mpsc::Sender<Ask>,
+      }
+
+      static THREAD: OnceLock<Option<Thread>> = OnceLock::new();
+
+      /// The virtual-key code of a GPUI key name, for the keys a global
+      /// shortcut can use.
+      pub fn virtual_key(key: &str) -> Option<u32> {
+         let key = key.to_ascii_lowercase();
+         match key.as_bytes() {
+            [letter @ b'a'..=b'z'] => return Some(u32::from(letter.to_ascii_uppercase())),
+            [digit @ b'0'..=b'9'] => return Some(u32::from(*digit)),
+            _ => {},
+         }
+         if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<u32>().ok())
+            && (1..=24).contains(&n)
+         {
+            return Some(0x6F + n);
+         }
+         Some(match key.as_str() {
+            "space" => 0x20,
+            "enter" => 0x0D,
+            "escape" => 0x1B,
+            "tab" => 0x09,
+            "backspace" => 0x08,
+            "delete" => 0x2E,
+            "insert" => 0x2D,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" => 0x21,
+            "pagedown" => 0x22,
+            "left" => 0x25,
+            "up" => 0x26,
+            "right" => 0x27,
+            "down" => 0x28,
+            "pause" => 0x13,
+            ";" => 0xBA,
+            "=" => 0xBB,
+            "," => 0xBC,
+            "-" => 0xBD,
+            "." => 0xBE,
+            "/" => 0xBF,
+            "`" => 0xC0,
+            "[" => 0xDB,
+            "\\" => 0xDC,
+            "]" => 0xDD,
+            "'" => 0xDE,
+            _ => return None,
+         })
+      }
+
+      const fn modifiers(shortcut: &ShortcutSpec) -> u32 {
+         let mut mods = MOD_NOREPEAT;
+         if shortcut.ctrl {
+            mods |= MOD_CONTROL;
+         }
+         if shortcut.shift {
+            mods |= MOD_SHIFT;
+         }
+         if shortcut.alt {
+            mods |= MOD_ALT;
+         }
+         mods
+      }
+
+      pub fn hold(id: u64, shortcut: &ShortcutSpec) -> Result<(), UiRefusal> {
+         let vk = virtual_key(&shortcut.key).ok_or(UiRefusal::NotFoundInThisBuild)?;
+         let thread = thread().ok_or(UiRefusal::Failed)?;
+         let (done, answer) = mpsc::sync_channel(1);
+         let ask = Ask::Hold {
+            id,
+            mods: modifiers(shortcut),
+            vk,
+            done,
+         };
+         if !send(thread, ask) {
+            return Err(UiRefusal::Failed);
+         }
+         match answer.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => Ok(()),
+            _ => Err(UiRefusal::Failed),
+         }
+      }
+
+      pub fn release(id: u64) {
+         if let Some(thread) = THREAD.get().and_then(Option::as_ref) {
+            send(thread, Ask::Release(id));
+         }
+      }
+
+      fn send(thread: &Thread, ask: Ask) -> bool {
+         // SAFETY: posting to a thread id this module started, which keeps a
+         // message queue until the process ends.
+         thread.asks.send(ask).is_ok() && unsafe { PostThreadMessageW(thread.id, WM_ASK, 0, 0) } != 0
+      }
+
+      fn thread() -> Option<&'static Thread> {
+         THREAD
+            .get_or_init(|| {
+               let (asks, inbox) = mpsc::channel::<Ask>();
+               let (started, thread_id) = mpsc::sync_channel::<u32>(1);
+               std::thread::Builder::new()
+                  .name("sunbird-global-keys".to_owned())
+                  .spawn(move || run(&inbox, &started))
+                  .ok()?;
+               let id = thread_id.recv_timeout(Duration::from_secs(2)).ok()?;
+               Some(Thread { id, asks })
+            })
+            .as_ref()
+      }
+
+      fn run(inbox: &mpsc::Receiver<Ask>, started: &mpsc::SyncSender<u32>) {
+         let mut msg = Msg {
+            hwnd:    0,
+            message: 0,
+            wparam:  0,
+            lparam:  0,
+            time:    0,
+            pt:      [0; 2],
+         };
+         // SAFETY: peeking makes Windows give this thread a message queue
+         // before its id goes out, so no posted ask is lost.
+         let id = unsafe {
+            PeekMessageW(&raw mut msg, 0, 0, 0, PM_NOREMOVE);
+            GetCurrentThreadId()
+         };
+         if started.send(id).is_err() {
+            return;
+         }
+         let mut keys = Vec::<Key>::new();
+         // SAFETY: `msg` is a valid MSG this thread owns.
+         while unsafe { GetMessageW(&raw mut msg, 0, 0, 0) } > 0 {
+            match msg.message {
+               WM_HOTKEY => {
+                  let pressed = i32::try_from(msg.wparam).ok();
+                  let ids = keys
+                     .iter()
+                     .find(|key| Some(key.hotkey) == pressed)
+                     .map(|key| key.ids.clone())
+                     .unwrap_or_default();
+                  for id in ids {
+                     phoenix_runtime::wasm_button_pressed(id);
+                  }
+               },
+               WM_ASK => {
+                  for ask in inbox.try_iter() {
+                     answer(&mut keys, ask);
+                  }
+               },
+               _ => {},
+            }
+         }
+      }
+
+      fn answer(keys: &mut Vec<Key>, ask: Ask) {
+         match ask {
+            Ask::Hold { id, mods, vk, done } => {
+               if let Some(key) = keys.iter_mut().find(|key| key.mods == mods && key.vk == vk) {
+                  key.ids.push(id);
+                  let _ = done.send(true);
+                  return;
+               }
+               let Some(hotkey) = (1..=MOST_KEYS).find(|n| keys.iter().all(|key| key.hotkey != *n))
+               else {
+                  let _ = done.send(false);
+                  return;
+               };
+               // SAFETY: a thread-bound hotkey, unregistered on this thread.
+               let held = unsafe { RegisterHotKey(0, hotkey, mods, vk) } != 0;
+               if held {
+                  keys.push(Key {
+                     hotkey,
+                     mods,
+                     vk,
+                     ids: vec![id],
+                  });
+               }
+               let _ = done.send(held);
+            },
+            Ask::Release(id) => {
+               for key in keys.iter_mut() {
+                  key.ids.retain(|held| *held != id);
+               }
+               keys.retain(|key| {
+                  if key.ids.is_empty() {
+                     // SAFETY: a hotkey this thread registered.
+                     unsafe { UnregisterHotKey(0, key.hotkey) };
+                     false
+                  } else {
+                     true
+                  }
+               });
+            },
+         }
+      }
+
+      #[cfg(test)]
+      mod tests {
+         use super::virtual_key;
+
+         #[test]
+         fn key_names_map_to_virtual_keys() {
+            assert_eq!(virtual_key("m"), Some(0x4D));
+            assert_eq!(virtual_key("M"), Some(0x4D));
+            assert_eq!(virtual_key("7"), Some(0x37));
+            assert_eq!(virtual_key("f1"), Some(0x70));
+            assert_eq!(virtual_key("F24"), Some(0x87));
+            assert_eq!(virtual_key("space"), Some(0x20));
+            assert_eq!(virtual_key("pagedown"), Some(0x22));
+            assert_eq!(virtual_key("\\"), Some(0xDC));
+            assert_eq!(virtual_key("f25"), None);
+            assert_eq!(virtual_key("f0"), None);
+            assert_eq!(virtual_key("volumeup"), None);
+            assert_eq!(virtual_key(""), None);
+         }
+      }
    }
 }
 

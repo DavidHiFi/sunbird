@@ -412,6 +412,10 @@ interface ui {
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
+   /// Sends `press` to `tag` when `shortcut` is pressed anywhere, even while another program is
+   /// focused. It needs Ctrl or Alt, or a key from F13 to F24 alone. `failed` when another
+   /// program already holds it. Desktop on Windows only.
+   add-global-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
    /// Asks `ui-handler.double-tapped` on each double tap on a message (double click on Desktop).
    add-double-tap: func(tag: u32) -> result<mounted, ui-error>;
    enum tap-modifier { ctrl, shift }
