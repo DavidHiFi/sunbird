@@ -311,6 +311,7 @@ impl Platform for Mobile {
          | Tweak::UnlockStreamQuality
          | Tweak::WheelLineHeight
          | Tweak::NoAnimationMessageFade
+         | Tweak::NoAnimationTypingDots
          | Tweak::CtrlEnterSend
          | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
       }

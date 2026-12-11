@@ -97,6 +97,8 @@ mod super_reactions;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
+#[cfg(all(windows, x86_desktop))]
+mod typing_dots;
 mod user_link;
 mod user_panel;
 #[cfg(windows)]
@@ -540,6 +542,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("typing_dots", || typing_dots::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1077,6 +1081,7 @@ impl Platform for Desktop {
          },
          Tweak::NativeTitlebar if cfg!(target_os = "linux") => Hold::NativeTitlebar,
          Tweak::NoAnimationMessageFade if cfg!(x86_desktop) => Hold::NoMessageFade,
+         Tweak::NoAnimationTypingDots if cfg!(all(windows, x86_desktop)) => Hold::NoTypingDots,
          Tweak::CtrlEnterSend if cfg!(any(x86_desktop, target_os = "macos")) => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
@@ -1088,6 +1093,7 @@ impl Platform for Desktop {
          | Tweak::WheelLineHeight
          | Tweak::NativeTitlebar
          | Tweak::NoAnimationMessageFade
+         | Tweak::NoAnimationTypingDots
          | Tweak::CtrlEnterSend => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
