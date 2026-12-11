@@ -41,6 +41,7 @@ use crate::{
       raw_div,
       str_to_any,
       style_div,
+      svg_any,
       v_stack,
       write_any,
    },
@@ -52,10 +53,25 @@ use crate::{
    modal,
 };
 
-/// A plugin's button, as drawn.
+/// A plugin's button, as drawn: its icon when it has one Sunbird can draw,
+/// and its label when that is not blank.
 pub struct Button {
    pub id:    u64,
    pub label: String,
+   pub icon:  Option<&'static str>,
+}
+
+/// What a button's pill holds. A blank label never becomes a text element,
+/// and a button with neither part is not drawn at all.
+#[derive(Debug, PartialEq, Eq)]
+struct Parts<'a> {
+   icon: bool,
+   text: Option<&'a str>,
+}
+
+fn parts(label: &str, has_icon: bool) -> Option<Parts<'_>> {
+   let text = Some(label.trim()).filter(|text| !text.is_empty());
+   (has_icon || text.is_some()).then_some(Parts { icon: has_icon, text })
 }
 
 /// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
@@ -97,6 +113,7 @@ const CURSOR_POINTING_HAND: u8 = 5;
 /// A server's icon is this wide, and so are the buttons.
 const BUTTON_PX: f32 = 48.0;
 const FONT_PX: f32 = 11.0;
+const ICON_PX: f32 = 20.0;
 const SEMIBOLD: f32 = 600.0;
 
 static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
@@ -244,9 +261,13 @@ extern "C" fn item(
 }
 
 /// Puts Home's element, which `sret` holds, in a column above the buttons.
+/// Everything is built before Home moves, so nothing that can fail runs
+/// while `sret` is empty.
 fn decorate(sret: *mut RawAnyElement) {
    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-   if buttons.is_empty() {
+   let pills = buttons.iter().filter_map(pill).collect::<Vec<_>>();
+   drop(buttons);
+   if pills.is_empty() {
       return;
    }
    let Some(mut column) = v_stack(GAP_PX) else {
@@ -264,20 +285,28 @@ fn decorate(sret: *mut RawAnyElement) {
       unsafe { ptr::write(sret, home) };
       return;
    }
-   for button in buttons.iter() {
-      if let Some(pill) = pill(button) {
-         column = push_div(column, pill);
-      }
+   for pill in pills {
+      column = push_div(column, pill);
    }
-   drop(buttons);
    write_any(column, sret);
 }
 
-/// A button as wide as a server's icon, its label small and centered on the
-/// surface the server list's own controls use.
+/// A button as wide as a server's icon, its icon and label small and centered
+/// on the surface the server list's own controls use.
 fn pill(button: &Button) -> Option<RawDiv> {
+   let mut parts = parts(&button.label, button.icon.is_some())?;
    let palette = sunbird_palette();
-   let mut pill = h_row(0.0, false)?;
+   let color = color_to_hsla(palette.text_muted, None);
+   // A build that cannot draw SVGs shows the label alone, or nothing.
+   let mut icon = button
+      .icon
+      .and_then(|path| svg_any(path, gpui_px(ICON_PX), color));
+   if icon.is_none() {
+      parts.icon = false;
+      parts.text?;
+   }
+   let gap = if parts.icon && parts.text.is_some() { 4.0 } else { 0.0 };
+   let mut pill = h_row(gap, false)?;
    style_div(&mut pill, |s| {
       s.length(s.at.size[0], gpui_px(BUTTON_PX));
       s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(4.0));
@@ -293,21 +322,28 @@ fn pill(button: &Button) -> Option<RawDiv> {
       &format!("sunbird-server-list-button-{}", button.id),
       color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
    );
-   let mut label = raw_div()?;
-   style_div(&mut label, |s| {
-      s.length(s.at.font_size, gpui_px(FONT_PX));
-      s.length(s.at.line_height, gpui_px(FONT_PX + 3.0));
-      s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
-      if let Some(field) = s.at.font_weight {
-         // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
-         s.float(field, SEMIBOLD);
-      }
-   });
-   let mut text = str_to_any(&button.label)?;
-   if !push_any(&mut label, &mut text) {
+   if let Some(icon) = icon.as_mut()
+      && !push_any(&mut pill, icon)
+   {
       return None;
    }
-   pill = push_div(pill, label);
+   if let Some(text) = parts.text {
+      let mut label = raw_div()?;
+      style_div(&mut label, |s| {
+         s.length(s.at.font_size, gpui_px(FONT_PX));
+         s.length(s.at.line_height, gpui_px(FONT_PX + 3.0));
+         s.hsla(s.at.text_color, color);
+         if let Some(field) = s.at.font_weight {
+            // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
+            s.float(field, SEMIBOLD);
+         }
+      });
+      let mut text = str_to_any(text)?;
+      if !push_any(&mut label, &mut text) {
+         return None;
+      }
+      pill = push_div(pill, label);
+   }
    // The id is never 0, so the data pointer is never null.
    modal::listen_mouse_down(&mut pill, button.id as *mut u8, &PRESS_VTBL);
    Some(pill)
@@ -375,5 +411,43 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
          log::warn!("server list: no thread for button presses: {err}");
          None
       },
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      Parts,
+      parts,
+   };
+
+   #[test]
+   fn a_blank_label_never_becomes_text() {
+      assert_eq!(parts("", true), Some(Parts {
+         icon: true,
+         text: None,
+      }));
+      assert_eq!(parts("   ", true), Some(Parts {
+         icon: true,
+         text: None,
+      }));
+   }
+
+   #[test]
+   fn a_button_with_nothing_to_show_is_not_drawn() {
+      assert_eq!(parts("", false), None);
+      assert_eq!(parts(" \t", false), None);
+   }
+
+   #[test]
+   fn a_label_is_trimmed_and_kept_beside_the_icon() {
+      assert_eq!(parts(" Search ", true), Some(Parts {
+         icon: true,
+         text: Some("Search"),
+      }));
+      assert_eq!(parts("3", false), Some(Parts {
+         icon: false,
+         text: Some("3"),
+      }));
    }
 }
