@@ -1,12 +1,12 @@
 //! Stereo voice, from Phoenix Stereo by Zak (99f9, <https://github.com/99f9>).
 //!
-//! Two switches in Voice & Video. Stereo makes the media engine's Opus
+//! Four switches in Voice & Video. Stereo makes the media engine's Opus
 //! constructor ask for two channels. Lossless keeps every `opus_encoder_ctl`
 //! Discord sends on a high constant bitrate with the music codec at full
-//! band, and puts Discord's input profile on Studio, which turns its noise
-//! suppression, echo cancelling and auto gain off for calls and the Mic Test.
-//! Discord's own values are kept per encoder, so turning a switch off
-//! mid-call puts them back.
+//! band. Unfiltered puts Discord's input profile on Studio, which turns its
+//! noise suppression, echo cancelling and auto gain off for calls and the Mic
+//! Test, and Mic Test plays your own mic back. Discord's own values are kept
+//! per encoder, so turning a switch off mid-call puts them back.
 //!
 //! The encode path takes no lock, allocates nothing and logs only once per
 //! encoder, or every few seconds while verbose stats are on.
@@ -70,15 +70,17 @@ const GAIN_SAMPLES: usize = 5760;
 /// How many frames apart verbose stats log, 5 s of 20 ms frames.
 const STATS_EVERY: u32 = 250;
 
-/// The values picked in Voice & Video. Stereo, Lossless and the account row
-/// buttons are on the page; the bitrate, gain and stats sit under More.
+/// The values picked in Voice & Video. Stereo, Lossless, Unfiltered and the
+/// Mic Test are on the page; the bitrate, gain and stats sit under More.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
    /// Two channels from the encoder's constructor on, from the next call.
    pub stereo:       bool,
    /// [`Settings::bitrate_kbps`], constant bitrate, the music codec at full
-   /// band with no silence gaps, and Discord's voice filters off.
+   /// band with no silence gaps.
    pub lossless:     bool,
+   /// Discord's voice filters off, at each start and as it runs.
+   pub unfiltered:   bool,
    /// Stereo and Lossless as buttons beside Mute at the foot of the channel
    /// list.
    pub buttons:      bool,
@@ -93,6 +95,7 @@ impl Settings {
    pub const DEFAULT: Self = Self {
       stereo:       true,
       lossless:     true,
+      unfiltered:   true,
       buttons:      true,
       bitrate_kbps: 510,
       gain_db:      0,
@@ -108,10 +111,12 @@ impl Settings {
    }
 
    /// Reads `stereo.conf`. A file from before Lossless with its master
-   /// switch off turns both Stereo and Lossless off.
+   /// switch off turns both Stereo and Lossless off, and a file from before
+   /// Unfiltered takes Lossless's value for it.
    fn parse(text: &str) -> Self {
       let mut out = Self::DEFAULT;
       let mut lossless = None;
+      let mut unfiltered = None;
       let mut master = true;
       for line in text.lines() {
          let Some((key, value)) = line.split_once('=') else {
@@ -123,6 +128,7 @@ impl Settings {
             "enabled" => master = flag,
             "stereo" => out.stereo = flag,
             "lossless" => lossless = Some(flag),
+            "unfiltered" => unfiltered = Some(flag),
             "buttons" => out.buttons = flag,
             "bitrate_kbps" => out.bitrate_kbps = value.parse().unwrap_or(510),
             "gain_db" => out.gain_db = value.parse().unwrap_or(0),
@@ -131,6 +137,7 @@ impl Settings {
          }
       }
       out.lossless = lossless.unwrap_or(master);
+      out.unfiltered = unfiltered.unwrap_or(out.lossless);
       if !master {
          out.stereo = false;
       }
@@ -139,9 +146,10 @@ impl Settings {
 
    fn render(&self) -> String {
       let b = |flag: bool| i32::from(flag);
-      let fields: [(&str, i32); 6] = [
+      let fields: [(&str, i32); 7] = [
          ("stereo", b(self.stereo)),
          ("lossless", b(self.lossless)),
+         ("unfiltered", b(self.unfiltered)),
          ("buttons", b(self.buttons)),
          ("bitrate_kbps", i32::from(self.bitrate_kbps)),
          ("gain_db", i32::from(self.gain_db)),
@@ -239,10 +247,10 @@ pub fn set(next: Settings) {
    };
    publish(&next);
    save(&next);
-   if prev.lossless != next.lossless
+   if prev.unfiltered != next.unfiltered
       && let Some(home) = HOME.get()
    {
-      filters::switch_live(home.clone(), next.lossless);
+      filters::switch_live(home.clone(), next.unfiltered);
    }
    crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Settings]);
    crate::accessories::invalidate_discord_windows();
@@ -604,7 +612,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded;
    publish(&loaded);
-   filters::at_start(home, loaded.lossless);
+   filters::at_start(home, loaded.unfiltered);
    let on = loaded.stereo || loaded.lossless;
    match crate::located::get("opus::encoder", || phoenix_sigs::locate::opus::encoder(ix)) {
       Ok(enc) => hook_encoder(image, &enc, on),
@@ -811,10 +819,10 @@ fn save_media_offsets(
 }
 
 
-/// Discord's own voice filters. Lossless puts Discord's input profile on
+/// Discord's own voice filters. Unfiltered puts Discord's input profile on
 /// Studio, which has noise suppression, echo cancelling and auto gain off,
-/// and keeps what the filters were in Sunbird's home so turning Lossless off
-/// puts them back. Discord reads `device_prefs.json` once at start and
+/// and keeps what the filters were in Sunbird's home so turning Unfiltered
+/// off puts them back. Discord reads `device_prefs.json` once at start and
 /// writes its copy back while it runs, so the file is set before Discord
 /// reads it and the profile is switched live through Discord's own command.
 pub mod filters {
@@ -834,7 +842,7 @@ pub mod filters {
    const INPUT_MODE: &str = "libdiscord.voice.input_mode";
    /// The older desktop copy, kept in step so either reader agrees.
    const DESKTOP: &str = "desktop.voice";
-   /// Discord's filters as they were before Lossless, in Sunbird's home.
+   /// Discord's filters as they were before Unfiltered, in Sunbird's home.
    const SNAPSHOT: &str = "voice-filters.json";
    /// The input profile with noise suppression, echo cancelling and auto
    /// gain off.
@@ -857,9 +865,9 @@ pub mod filters {
    }
 
    impl Snapshot {
-      /// Lossless: Studio, every filter off and Krisp's voice detection off.
+      /// Unfiltered: Studio, every filter off and Krisp's voice detection off.
       #[must_use]
-      pub fn lossless() -> Self {
+      pub fn unfiltered() -> Self {
          Self {
             profile:       STUDIO.to_owned(),
             processing:    [Some(false); 4],
@@ -868,7 +876,7 @@ pub mod filters {
       }
 
       /// The filters `prefs` holds. A profile already on Studio counts as
-      /// Discord's default, so Lossless off never puts Studio back.
+      /// Discord's default, so Unfiltered off never puts Studio back.
       #[must_use]
       pub fn of(prefs: &Map<String, Value>) -> Self {
          let voice = inner(prefs, PREFERENCES).unwrap_or_default();
@@ -1046,7 +1054,7 @@ pub mod filters {
       Snapshot::from_json(&std::fs::read_to_string(home.join(SNAPSHOT)).ok()?)
    }
 
-   /// The filters from before Lossless, saved the first time Lossless turns
+   /// The filters from before Unfiltered, saved the first time Unfiltered turns
    /// them off: from the copy of Discord's file kept before Sunbird first
    /// changed it, else from `prefs`.
    fn keep_snapshot(home: &Path, prefs: &Map<String, Value>) -> Snapshot {
@@ -1062,18 +1070,18 @@ pub mod filters {
       snap
    }
 
-   /// Sets Discord's file before Discord reads it: Lossless on turns the
-   /// filters off, Lossless off puts back the ones it turned off, once.
-   pub fn at_start(home: &Path, lossless: bool) {
+   /// Sets Discord's file before Discord reads it: Unfiltered on turns the
+   /// filters off, Unfiltered off puts back the ones it turned off, once.
+   pub fn at_start(home: &Path, unfiltered: bool) {
       let Some((before, mut prefs)) = prefs_path(home).and_then(|path| read_prefs(&path)) else {
          log::info!("stereo: no readable {PREFS} yet, Discord's voice filters stay as they are");
          return;
       };
-      let (changed, said) = if lossless {
+      let (changed, said) = if unfiltered {
          let was = keep_snapshot(home, &prefs);
          (
-            write(&mut prefs, &Snapshot::lossless()),
-            format!("off for Lossless, input profile {STUDIO} (was {})", was.profile),
+            write(&mut prefs, &Snapshot::unfiltered()),
+            format!("off for Unfiltered, input profile {STUDIO} (was {})", was.profile),
          )
       } else {
          let Some(snap) = load_snapshot(home) else { return };
@@ -1083,7 +1091,7 @@ pub mod filters {
          }
          (
             write(&mut prefs, &snap),
-            format!("back as before Lossless, input profile {}", snap.profile),
+            format!("back as before Unfiltered, input profile {}", snap.profile),
          )
       };
       if !changed {
@@ -1096,7 +1104,7 @@ pub mod filters {
       }
    }
 
-   /// Lossless turned on or off while Discord runs: switches the input
+   /// Unfiltered turned on or off while Discord runs: switches the input
    /// profile now. Runs on a thread of its own, since Discord's command runner
    /// must not be called under the page's lock.
    pub fn switch_live(home: PathBuf, on: bool) {
@@ -1147,9 +1155,9 @@ pub mod filters {
       }
 
       #[test]
-      fn lossless_turns_every_filter_off_and_keeps_the_rest() {
+      fn unfiltered_turns_every_filter_off_and_keeps_the_rest() {
          let mut prefs = prefs();
-         assert!(write(&mut prefs, &Snapshot::lossless()));
+         assert!(write(&mut prefs, &Snapshot::unfiltered()));
          let voice = inner_of(&prefs, PREFERENCES);
          assert_eq!(voice["input_profile"], STUDIO);
          for key in PROCESSING {
@@ -1164,18 +1172,18 @@ pub mod filters {
          assert_eq!(desktop["echo_cancellation"], Value::Bool(false));
          assert!(desktop.get("noise_suppression").is_none(), "only keys Discord wrote");
          assert_eq!(prefs["other"], "kept");
-         assert!(!write(&mut prefs, &Snapshot::lossless()), "a second pass changes nothing");
+         assert!(!write(&mut prefs, &Snapshot::unfiltered()), "a second pass changes nothing");
       }
 
       #[test]
-      fn lossless_off_puts_the_old_filters_back() {
+      fn unfiltered_off_puts_the_old_filters_back() {
          let mut prefs = prefs();
          let was = Snapshot::of(&prefs);
          assert_eq!(was.profile, "custom");
          assert_eq!(was.processing, [Some(true), Some(false), Some(true), Some(true)]);
          assert_eq!(was.vad_use_krisp, Some(true));
          assert_eq!(Snapshot::from_json(&was.to_json()), Some(was.clone()));
-         assert!(write(&mut prefs, &Snapshot::lossless()));
+         assert!(write(&mut prefs, &Snapshot::unfiltered()));
          assert_eq!(profile_of(&prefs).as_deref(), Some(STUDIO));
          assert!(write(&mut prefs, &was));
          assert_eq!(Snapshot::of(&prefs), was);
@@ -1261,12 +1269,16 @@ pub mod ui {
    const FLEX_WRAP: u8 = 1;
    /// Whether More is open. Not saved: the page opens folded.
    static MORE: AtomicBool = AtomicBool::new(false);
+   /// Whether our Mic Test switch started Discord's mic test.
+   static MIC_TEST: AtomicBool = AtomicBool::new(false);
 
    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
    #[repr(u8)]
    enum Control {
       Stereo,
       Lossless,
+      Unfiltered,
+      MicTest,
       Buttons,
       Verbose,
       Bitrate,
@@ -1275,9 +1287,11 @@ pub mod ui {
       More,
    }
 
-   const CONTROLS: [Control; 8] = [
+   const CONTROLS: [Control; 10] = [
       Control::Stereo,
       Control::Lossless,
+      Control::Unfiltered,
+      Control::MicTest,
       Control::Buttons,
       Control::Verbose,
       Control::Bitrate,
@@ -1298,6 +1312,7 @@ pub mod ui {
       Some(match control {
          Control::Stereo => &mut s.stereo,
          Control::Lossless => &mut s.lossless,
+         Control::Unfiltered => &mut s.unfiltered,
          Control::Buttons => &mut s.buttons,
          Control::Verbose => &mut s.verbose,
          _ => return None,
@@ -1329,6 +1344,34 @@ pub mod ui {
       crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Settings]);
    }
 
+   /// Starts or stops Discord's own mic test, which plays the captured mic
+   /// through the speakers. Discord's command runner must not run on the UI
+   /// thread, so it runs on a thread of its own.
+   fn mic_test(on: bool) {
+      let was = MIC_TEST.swap(on, Ordering::Relaxed);
+      let args = if on {
+         r#"{"enabled":true}"#
+      } else {
+         r#"{"enabled":false}"#
+      };
+      let spawned = std::thread::Builder::new()
+         .name("sunbird-mic-test".to_owned())
+         .spawn(move || {
+            match phoenix_runtime::discord::command("set_mic_test", args) {
+               Ok(_) => log::info!("stereo: mic test {}", if on { "on" } else { "off" }),
+               Err(err) => {
+                  MIC_TEST.store(was, Ordering::Relaxed);
+                  log::warn!("stereo: could not switch the mic test: {err}");
+               },
+            }
+            crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Settings]);
+         });
+      if let Err(err) = spawned {
+         MIC_TEST.store(was, Ordering::Relaxed);
+         log::warn!("stereo: could not start the mic test thread: {err}");
+      }
+   }
+
    unsafe fn switch_changed(
       self_ptr: *const u64,
       checked: u8,
@@ -1344,6 +1387,10 @@ pub mod ui {
          let Some(control) = control_of(id) else {
             return;
          };
+         if control == Control::MicTest {
+            mic_test(checked != 0);
+            return;
+         }
          let mut s = current();
          if let Some(value) = flag(&mut s, control) {
             *value = checked != 0;
@@ -1436,8 +1483,7 @@ pub mod ui {
    /// The words under Lossless, which name the bitrate it holds.
    fn lossless_text(s: &Settings) -> String {
       format!(
-         "{} kbps with Discord's noise suppression, echo cancelling and auto gain off. The Mic \
-          Test below plays you back the same way.",
+         "{} kbps, constant, tuned for music at full band with quiet parts kept.",
          s.bitrate_kbps
       )
    }
@@ -1467,12 +1513,34 @@ pub mod ui {
          ("Lossless audio", &lossless_text(&s)),
          s.lossless,
       );
+      section = switch(
+         section,
+         Control::Unfiltered,
+         "sunbird-voice-unfiltered",
+         (
+            "Unfiltered mic",
+            "Turns Discord's noise suppression, echo cancelling, auto gain and Krisp off. The \
+             Mic Test plays you back the same way.",
+         ),
+         s.unfiltered,
+      );
+      section = switch(
+         section,
+         Control::MicTest,
+         "sunbird-voice-mic-test",
+         (
+            "Mic Test",
+            "Plays your mic back through your speakers so you hear yourself. Stop it when you \
+             are done.",
+         ),
+         MIC_TEST.load(Ordering::Relaxed),
+      );
       if !super::ready() {
          section = note(
             section,
             "Voice encoder not found",
             "This Discord build's encoder was not found, so stereo and the bitrate stay as \
-             Discord sends them. Lossless still turns Discord's filters off.",
+             Discord sends them. Unfiltered still turns Discord's filters off.",
          );
       }
       let open = MORE.load(Ordering::Relaxed);
@@ -1583,6 +1651,7 @@ pub mod ui {
          let s = Settings {
             stereo:       false,
             lossless:     false,
+            unfiltered:   false,
             buttons:      false,
             bitrate_kbps: 128,
             gain_db:      6,
@@ -1599,10 +1668,17 @@ pub mod ui {
             }
          }
          let mut s = Settings::DEFAULT;
-         for control in [Control::Stereo, Control::Lossless, Control::Buttons, Control::Verbose] {
+         for control in [
+            Control::Stereo,
+            Control::Lossless,
+            Control::Unfiltered,
+            Control::Buttons,
+            Control::Verbose,
+         ] {
             assert!(flag(&mut s, control).is_some(), "{control:?} is a switch");
          }
          assert!(flag(&mut s, Control::More).is_none());
+         assert!(flag(&mut s, Control::MicTest).is_none());
          assert!(lossless_text(&s).starts_with("510 kbps"));
       }
    }
@@ -1777,6 +1853,7 @@ mod tests {
       let s = Settings {
          stereo:       false,
          lossless:     true,
+         unfiltered:   false,
          buttons:      false,
          bitrate_kbps: 128,
          gain_db:      -6,
@@ -1797,7 +1874,11 @@ mod tests {
                  stereo_guard=1\nraw_pcm=1\nverbose=0\nmanage_filters=1\necho=0\nnoise=0\n";
       assert_eq!(Settings::parse(old), Settings::DEFAULT);
       let off = Settings::parse("enabled=0\nstereo=1\n");
-      assert!(!off.stereo && !off.lossless);
+      assert!(!off.stereo && !off.lossless && !off.unfiltered);
+      let quiet = Settings::parse("lossless=0\n");
+      assert!(!quiet.lossless && !quiet.unfiltered, "Unfiltered follows Lossless");
+      let split = Settings::parse("lossless=1\nunfiltered=0\n");
+      assert!(split.lossless && !split.unfiltered);
    }
 
    #[test]
