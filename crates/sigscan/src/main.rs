@@ -13,6 +13,8 @@
 //! - `check`: runs every locator the runtime uses on this file's platform and
 //!   exits 1 if any misses, so a new Discord build can be vetted before
 //!   shipping against it.
+//! - `media`: the same for Discord's media engine library, where the voice
+//!   encoder lives.
 //! - `dis <addr> [count]`: the bounds of the function holding `addr`, and
 //!   `count` instructions from `addr` to that function's end.
 //!
@@ -58,9 +60,10 @@ use phoenix_sigs::{
 };
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
-                     [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
+                     main.jsbundle> [check | media | strings <text> | refs <addr> [end] | dis \
+                     <addr> [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
 
+#[expect(clippy::too_many_lines, reason = "one arm per command")]
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
    let args = env::args().skip(1).collect::<Vec<String>>();
@@ -140,6 +143,10 @@ fn main() -> misstep::Result<()> {
          explain(&ix, addr(2)?, base);
          Ok(())
       },
+      Some("media") => {
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         media(&ix)
+      },
       Some("strings") => tools.strings(args.get(2).context(USAGE)?),
       Some("scan") => tools.scan(&args[2..].join(" ")),
       Some("refs") => {
@@ -162,6 +169,22 @@ fn main() -> misstep::Result<()> {
       },
       Some(_) => Err(misstep::Report::msg(USAGE)),
    }
+}
+
+/// Runs the locators for Discord's media engine library
+/// (`libdiscord_media_core.so`, `discord_media_core.dll`), which `check` on
+/// the main program can't reach, and exits 1 on a miss.
+fn media(ix: &Index<'_>) -> misstep::Result<()> {
+   let found = locate::opus::encoder(ix).map_err(misstep::Report::msg)?;
+   println!(
+      "ok    {:<20} new {:#x}, create {:#x}, ctl {:#x}, encode_float {:#x}",
+      "opus encoder", found.new, found.create, found.ctl, found.encode_float
+   );
+   if ix.image.format == Format::Elf {
+      let slot = locate::opus::encode_slot(ix, found.encode_float).map_err(misstep::Report::msg)?;
+      println!("ok    {:<20} {slot:#x}", "opus encode slot");
+   }
+   Ok(())
 }
 
 const fn isa_of(image: &Image<'_>, machine: Machine) -> Isa {
