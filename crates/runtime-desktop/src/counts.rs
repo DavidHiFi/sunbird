@@ -28,6 +28,7 @@ use phoenix_sigs::{
    Found,
    locate::counts::{
       self,
+      Badges,
       FRIENDS_BADGE,
       FriendRequests,
       MESSAGE_REQUESTS_BADGE,
@@ -37,6 +38,8 @@ use phoenix_sigs::{
 
 /// The DM list's row badge, `fn(out, id: &str, count: u32, _, _) -> out`.
 type BadgeFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u32, usize, usize) -> *mut u8;
+/// One row's badge since 2.0.101321, `fn(out, count: u32, _) -> out`.
+type RowBadgeFn = unsafe extern "C" fn(*mut u8, u32, usize) -> *mut u8;
 /// `u32 f(&RelationshipStore)`.
 type CountFn = unsafe extern "C" fn(*const u8) -> u32;
 /// `fn(out: &mut [u64; 8], &RelationshipStore) -> out`.
@@ -58,6 +61,7 @@ static HIDE_MESSAGE_REQUESTS: AtomicBool = AtomicBool::new(false);
 const BADGES: usize = 2;
 static BADGE: [OnceLock<BadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
 const BADGE_DETOURS: [BadgeFn; BADGES] = [badge::<0>, badge::<1>];
+static ROW_BADGE: [OnceLock<RowBadgeFn>; BADGES] = [const { OnceLock::new() }; BADGES];
 static FRIEND_REQUESTS: OnceLock<CountFn> = OnceLock::new();
 static MESSAGE_REQUESTS: OnceLock<CountFn> = OnceLock::new();
 static HOME_COUNT: OnceLock<CountFn> = OnceLock::new();
@@ -115,20 +119,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       counts::relationship_counts(ix)
    });
 
-   for (index, &func) in found.badges.iter().take(BADGES).enumerate() {
-      // SAFETY: runs before Discord's threads, and the detour has the badge's
-      // ABI.
-      if let Some(original) = unsafe {
-         attach::<BadgeFn>(
-            image,
-            Ok(func),
-            BADGE_DETOURS[index] as usize,
-            Returns::Slot,
-         )
-      } {
-         let _ = BADGE[index].set(original);
-      }
-   }
+   attach_badges(image, &found.badges);
    // SAFETY: as above, for the count's ABI.
    if let Some(original) = unsafe {
       attach::<CountFn>(
@@ -200,6 +191,45 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// Hooks the DM list's row badges.
+fn attach_badges(image: &Image<'static>, badges: &Badges) {
+   match badges {
+      Badges::ById(funcs) => {
+         for (index, &func) in funcs.iter().take(BADGES).enumerate() {
+            // SAFETY: runs before Discord's threads, and the detour has the
+            // badge's ABI.
+            if let Some(original) = unsafe {
+               attach::<BadgeFn>(
+                  image,
+                  Ok(func),
+                  BADGE_DETOURS[index] as usize,
+                  Returns::Slot,
+               )
+            } {
+               let _ = BADGE[index].set(original);
+            }
+         }
+      },
+      &Badges::PerRow {
+         friends,
+         message_requests,
+      } => {
+         let rows: [(usize, RowBadgeFn); BADGES] = [
+            (friends, row_badge::<FRIENDS_ROW>),
+            (message_requests, row_badge::<MESSAGE_REQUESTS_ROW>),
+         ];
+         for (index, (func, detour)) in rows.into_iter().enumerate() {
+            // SAFETY: as above, for the row badge's ABI.
+            if let Some(original) =
+               unsafe { attach::<RowBadgeFn>(image, Ok(func), detour as usize, Returns::Slot) }
+            {
+               let _ = ROW_BADGE[index].set(original);
+            }
+         }
+      },
+   }
+}
+
 /// Sends `func` to `detour` and returns what runs the original as `F`.
 ///
 /// # Safety
@@ -257,6 +287,18 @@ extern "C" fn badge<const N: usize>(
    let count = if hidden { 0 } else { count };
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    unsafe { original(out, id, id_len, count, cx, window) }
+}
+
+const FRIENDS_ROW: usize = 0;
+const MESSAGE_REQUESTS_ROW: usize = 1;
+
+extern "C" fn row_badge<const ROW: usize>(out: *mut u8, count: u32, flag: usize) -> *mut u8 {
+   // The jump is written just before `ROW_BADGE` is set, all before Discord runs.
+   let original = *ROW_BADGE[ROW].wait();
+   let hide = if ROW == FRIENDS_ROW { &HIDE_FRIEND_REQUESTS } else { &HIDE_MESSAGE_REQUESTS };
+   let count = if hide.load(Ordering::Acquire) { 0 } else { count };
+   // SAFETY: the trampoline runs the original with Phoenix's arguments.
+   unsafe { original(out, count, flag) }
 }
 
 extern "C" fn friend_requests(store: *const u8) -> u32 {

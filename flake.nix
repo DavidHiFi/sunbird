@@ -125,6 +125,18 @@
         fenix = fenix.packages.x86_64-linux;
       };
 
+      checks.aarch64-linux = {
+        inherit
+          (import ./nix/checks.nix {
+            pkgs = nixpkgs.legacyPackages.aarch64-linux;
+            inherit crane;
+            fenix = fenix.packages.aarch64-linux;
+          })
+          clippy-host
+          test
+          ;
+      };
+
       checks.aarch64-darwin = import ./nix/darwin-checks.nix {
         pkgs = import nixpkgs {
           system = "aarch64-darwin";

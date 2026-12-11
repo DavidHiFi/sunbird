@@ -4,9 +4,9 @@ use super::{
    Expr,
    Trace,
    current_view,
+   render_window,
    trace,
    unique,
-   verify_composer_args,
 };
 use crate::{
    Found,
@@ -65,6 +65,10 @@ pub struct ComposerInput {
    pub active: usize,
    /// `fn(&Entity<RichTextState>, &mut App, &String)`.
    pub insert: usize,
+   /// The render drawing the message box when the button row's render no
+   /// longer does (2.0.101321), taking the same pane, channel, Window and
+   /// Context.
+   pub field:  Option<usize>,
 }
 
 /// The caret observes both focus within the editor and window activation.
@@ -200,6 +204,8 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
    if !loads(ix, clone, source, 8) {
       return Err("the weak entity's id no longer opens it".into());
    }
+   // arm64 2.0.101321 adds 0x4000 to the Window first, past ldr's reach.
+   let window = parameter(ix, 1);
    let mut focused = None;
    trace(ix, &steps(ix, &ix.func(test)?), |step, regs| {
       if focused.is_none()
@@ -209,9 +215,13 @@ pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
             size: 4,
             ..
          } = step.op
-         && regs.get(base) == parameter(ix, 1)
       {
-         focused = usize::try_from(offset).ok();
+         let bias = match regs.get(base) {
+            read if read == window => Some(0),
+            Expr::Offset(read, bias) if *read == window => Some(bias),
+            _ => None,
+         };
+         focused = bias.and_then(|bias| usize::try_from(bias.checked_add(offset)?).ok());
       }
    });
    Ok(RichTextFocus {
@@ -476,11 +486,18 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
 /// the callback reads exactly its pointer and length for the mention edit.
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    let (editor, update_entity, insert_text) = mention(ix)?;
-   verify_composer_args(ix, current_view(ix)?)?;
-   let render = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
-   if !draws_editor(ix, &render, editor) {
-      return Err("composer does not draw the mention action's editor".to_owned());
-   }
+   let view = current_view(ix)?;
+   // The pane's channel comes after it only while the Window is the fourth.
+   let draws = |render: &Func<'_>| {
+      render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
+         && draws_editor(ix, render, editor)
+   };
+   let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
+   let field = if draws(&bar) {
+      None
+   } else {
+      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
+   };
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {
       let Some(f) = ix.function(site) else { continue };
@@ -528,5 +545,6 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
       editor,
       active: active_window(ix)?,
       insert: unique(wrappers, "borrowed composer insert")?,
+      field,
    })
 }
