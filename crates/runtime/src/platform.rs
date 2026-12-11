@@ -943,6 +943,11 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Files the user picks with the OS file picker, none when cancelled.
+   fn pick_files(&self) -> Option<Vec<crate::arguments::Attachment>> {
+      None
+   }
+
    /// Registers a wasm plugin's slash command with the platform's `/` list.
    fn command_added(&self, _command: &WasmCommand) -> Result<(), CommandRefusal> {
       Err(CommandRefusal::NotOnThisPlatform)

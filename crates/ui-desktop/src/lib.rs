@@ -212,6 +212,11 @@ trait DesktopHost {
       None
    }
 
+   /// Several files at once; none when cancelled or unsupported.
+   fn pick_paths(_pick: &Pick) -> Option<Vec<PathBuf>> {
+      None
+   }
+
    fn notify(_title: &str, _body: &str) {}
 
    fn notify_caps() -> NotifyCaps {
@@ -409,6 +414,13 @@ impl Pick {
 #[must_use]
 pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
    Os::pick_path(pick)
+}
+
+/// Opens the native OS file picker for one or more files matching `pick`.
+/// Linux only for now.
+#[must_use]
+pub fn pick_paths(pick: &Pick) -> Option<Vec<PathBuf>> {
+   Os::pick_paths(pick)
 }
 
 /// Opens the native OS file picker for choosing a `.js` or `.wasm` plugin to

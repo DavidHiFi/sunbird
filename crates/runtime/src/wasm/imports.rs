@@ -94,6 +94,7 @@ use crate::{
             ui_handler::Event as UiEvent,
          },
          sunbird::plugin::{
+            commands,
             discord,
             discord_write,
             gateway,
@@ -1644,6 +1645,31 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
       })
       .await
       .ok_or(discord::FavoritesError::Network)?
+   }
+}
+
+impl<T: Send> commands::HostWithStore<T> for HasSelf<Guest> {
+   async fn pick_files(accessor: &Accessor<T, Self>) -> Option<Vec<commands::File>> {
+      // One of Discord's own threads waits out a blocking hook, and a picker
+      // waits on the user.
+      if blocking(accessor) {
+         return None;
+      }
+      off_thread(&owner(accessor), || crate::platform()?.pick_files())
+         .await
+         .flatten()
+         .map(|files| {
+            files
+               .into_iter()
+               .map(|file| {
+                  commands::File {
+                     filename:     file.filename,
+                     content_type: file.content_type,
+                     bytes:        file.bytes,
+                  }
+               })
+               .collect()
+         })
    }
 }
 

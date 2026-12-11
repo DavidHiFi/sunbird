@@ -1316,6 +1316,10 @@ impl Platform for Desktop {
       })
    }
 
+   fn pick_files(&self) -> Option<Vec<phoenix_runtime::arguments::Attachment>> {
+      builtins::pick_files()
+   }
+
    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
       phoenix_ui_desktop::open_url(url).map_err(|err| {
          log::warn!("open {url}: {err}");
