@@ -622,6 +622,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "composer text",
+      families: DESKTOP,
+      run:      |ix| gpui::composer_input::text(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "message header",
       families: DESKTOP,
       run:      |ix| header::message_header(ix).map(|found| format!("{found:x?}")),

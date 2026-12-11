@@ -626,6 +626,15 @@ pub enum Look {
    Fonts { main: String, mono: String },
 }
 
+/// The open channel's message box as it last drew: its text, and the selected byte range in it,
+/// `start` at most `end`, both on char boundaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerText {
+   pub text:  String,
+   pub start: usize,
+   pub end:   usize,
+}
+
 /// A picker under the message box whose presses plugins take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picker {
@@ -927,6 +936,11 @@ pub trait Platform: Sync {
 
    fn insert_composer(&self, _text: &str) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// The open channel's message box as it last drew.
+   fn composer_text(&self) -> Option<ComposerText> {
+      None
    }
 
    /// Registers a wasm plugin's slash command with the platform's `/` list.

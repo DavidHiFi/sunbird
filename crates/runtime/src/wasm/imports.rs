@@ -116,6 +116,10 @@ use crate::{
             ui,
          },
       },
+      composer::{
+         self,
+         ComposerHook,
+      },
       endpoint,
       entities::{
          self,
@@ -1183,6 +1187,14 @@ impl messages::Host for Guest {
 
    fn hook_sticker_picks(&mut self, tag: u32) -> wasmtime::Result<Resource<PickHook>> {
       self.hook_picks(Picker::Sticker, tag)
+   }
+
+   fn hook_pastes(&mut self, tag: u32) -> wasmtime::Result<Resource<ComposerHook>> {
+      self.hook_composer(composer::Kind::Paste, tag)
+   }
+
+   fn hook_composer_changes(&mut self, tag: u32) -> wasmtime::Result<Resource<ComposerHook>> {
+      self.hook_composer(composer::Kind::Change, tag)
    }
 }
 
@@ -3073,6 +3085,15 @@ impl ui::Host for Guest {
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .insert_composer(&text)
          .map_err(refusal)
+   }
+
+   fn composer(&mut self) -> Option<types::ComposerText> {
+      let composer = crate::platform()?.composer_text()?;
+      Some(types::ComposerText {
+         start: u32::try_from(composer.start).ok()?,
+         end:   u32::try_from(composer.end).ok()?,
+         text:  composer.text,
+      })
    }
 
    fn navigate(
