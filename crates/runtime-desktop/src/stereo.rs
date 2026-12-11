@@ -236,7 +236,7 @@ pub fn step_bitrate(kbps: u16, by: isize) -> u16 {
 /// `db` as a linear factor.
 #[must_use]
 pub fn db_to_linear(db: i8) -> f32 {
-   10_.0f32.powf(f32::from(db) / 20.0)
+   10.0_f32.powf(f32::from(db) / 20.0)
 }
 
 /// Phoenix Stereo's limiter: straight up to 0.985, then a tanh knee that
@@ -361,17 +361,19 @@ struct Slot {
 }
 
 impl Slot {
-   const EMPTY: Self = Self {
-      st:       AtomicUsize::new(0),
-      channels: AtomicU8::new(0),
-      applied:  AtomicU32::new(0),
-      logged:   AtomicBool::new(false),
-      frames:   AtomicU32::new(0),
-      discord:  [const { AtomicI32::new(UNSEEN) }; CTLS.len()],
-   };
+   const fn empty() -> Self {
+      Self {
+         st:       AtomicUsize::new(0),
+         channels: AtomicU8::new(0),
+         applied:  AtomicU32::new(0),
+         logged:   AtomicBool::new(false),
+         frames:   AtomicU32::new(0),
+         discord:  [const { AtomicI32::new(UNSEEN) }; CTLS.len()],
+      }
+   }
 }
 
-static TABLE: [Slot; SLOTS] = [const { Slot::EMPTY }; SLOTS];
+static TABLE: [Slot; SLOTS] = [const { Slot::empty() }; SLOTS];
 
 fn slot_of(st: *mut c_void) -> Option<&'static Slot> {
    let key = st as usize;
@@ -539,6 +541,7 @@ unsafe extern "C" fn ctl_detour(st: *mut c_void, request: i32, arg1: usize, arg2
    {
       #[expect(
          clippy::cast_possible_truncation,
+         clippy::cast_possible_wrap,
          reason = "an `opus_int32` in a 64-bit register"
       )]
       slot.discord[at].store(arg1 as i32, Ordering::Relaxed);
@@ -590,6 +593,10 @@ unsafe extern "C" fn encode_detour(
       // SAFETY: forwards the call as Discord made it.
       return unsafe { orig(st, pcm, frame_size, data, max_bytes) };
    }
+   #[expect(
+      clippy::large_stack_arrays,
+      reason = "the largest frame libopus takes, kept off the heap on the voice thread"
+   )]
    let mut scaled = [MaybeUninit::<f32>::uninit(); GAIN_SAMPLES];
    // SAFETY: libopus reads `samples` floats from `pcm`, which fit the buffer.
    let input = unsafe { std::slice::from_raw_parts(pcm, samples) };
@@ -610,7 +617,7 @@ fn log_stats(input: &[f32], channels: usize, bps: i32) {
       return;
    }
    let (mut l_peak, mut r_peak, mut diff) = (0.0_f32, 0.0_f32, 0.0_f32);
-   for pair in input.chunks_exact(2) {
+   for pair in input.as_chunks::<2>().0 {
       l_peak = l_peak.max(pair[0].abs());
       r_peak = r_peak.max(pair[1].abs());
       diff = diff.max((pair[0] - pair[1]).abs());
@@ -765,21 +772,20 @@ fn media_library(home: &Path, main_err: &str, on: bool) {
    let image: &'static Image<'static> = Box::leak(Box::new(image));
    let base = module as usize;
    let started = std::time::Instant::now();
-   let enc = match media_offsets(home, &path, base) {
-      Some(enc) => enc,
-      None => {
-         let ix = phoenix_sigs::index::Index::new(image, phoenix_sigs::index::Isa::HOST);
-         match phoenix_sigs::locate::opus::encoder(&ix) {
-            Ok(enc) => {
-               save_media_offsets(home, &path, base, &enc);
-               enc
-            },
-            Err(err) => {
-               log::info!("stereo: {err} in {MEDIA_LIBRARY}, voice stays as Discord sends it");
-               return;
-            },
-         }
-      },
+   let enc = if let Some(enc) = media_offsets(home, &path, base) {
+      enc
+   } else {
+      let ix = phoenix_sigs::index::Index::new(image, phoenix_sigs::index::Isa::HOST);
+      match phoenix_sigs::locate::opus::encoder(&ix) {
+         Ok(enc) => {
+            save_media_offsets(home, &path, base, &enc);
+            enc
+         },
+         Err(err) => {
+            log::info!("stereo: {err} in {MEDIA_LIBRARY}, voice stays as Discord sends it");
+            return;
+         },
+      }
    };
    log::info!(
       "stereo: found the encoder in {MEDIA_LIBRARY} in {:?}",
@@ -1162,7 +1168,7 @@ pub mod ui {
       ((control as u64) << 8) | op
    }
 
-   fn flag(s: &mut Settings, control: Control) -> Option<&mut bool> {
+   const fn flag(s: &mut Settings, control: Control) -> Option<&mut bool> {
       Some(match control {
          Control::Enabled => &mut s.enabled,
          Control::Stereo => &mut s.stereo,
@@ -1330,6 +1336,7 @@ pub mod ui {
       }
    }
 
+   #[expect(clippy::too_many_lines, reason = "one row per switch, in page order")]
    fn section() -> Option<RawDiv> {
       let s = current();
       let d = Settings::DEFAULT;

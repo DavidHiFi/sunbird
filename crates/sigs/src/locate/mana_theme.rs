@@ -419,21 +419,21 @@ fn locate_get_mut(ix: &Index<'_>) -> Found<usize> {
    // What still sets them apart: `get` reads the color out of the field
    // (`[self + 0xbbc]`, or `[ptr]` after `ptr = self + 0xbbc`), while
    // `get_mut` only hands the pointer back.
-   const FIELD_MIN: isize = 0x400;
+   let field_min: isize = 0x400;
    let field_reads = |steps: &[crate::index::Step]| {
       let mut pointers = Vec::new();
       let mut reads = 0;
       for step in steps {
          match step.op {
             Op::Load { size: 4, base, offset, .. }
-               if offset >= FIELD_MIN || (offset == 0 && pointers.contains(&base)) =>
+               if offset >= field_min || (offset == 0 && pointers.contains(&base)) =>
             {
                reads += 1;
             },
-            Op::Offset { reg, offset, .. } if offset >= FIELD_MIN => {
-               if !pointers.contains(&reg) {
-                  pointers.push(reg);
-               }
+            Op::Offset { reg, offset, .. }
+               if offset >= field_min && !pointers.contains(&reg) =>
+            {
+               pointers.push(reg);
             },
             _ => {},
          }

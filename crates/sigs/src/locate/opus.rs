@@ -163,7 +163,7 @@ fn most_shared(targets: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
       *counts.entry(target).or_default() += 1;
    }
    let mut ranked = counts.into_iter().collect::<Vec<(usize, usize)>>();
-   ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+   ranked.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
    match ranked[..] {
       [first, second, ..] if first.1 == second.1 => None,
       [first, ..] => Some(first),

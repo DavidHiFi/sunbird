@@ -309,10 +309,10 @@ pub fn vtable_fmt(ix: &Index<'_>, vtable: usize) -> Found<usize> {
 /// The first instructions at `start`, whether or not unwind data names it
 /// (leaf `fmt`s have none).
 fn head_at(ix: &Index<'_>, start: usize, count: usize) -> Vec<Step> {
-   match ix.func(start) {
-      Ok(func) => func.head(count),
-      Err(_) => op::decode_head(ix.image, ix.isa, start, start + 0x100, count),
-   }
+   ix.func(start).map_or_else(
+      |_| op::decode_head(ix.image, ix.isa, start, start + 0x100, count),
+      |func| func.head(count),
+   )
 }
 
 /// `variant`'s discriminant, from the fieldless enum `Debug` `fmt` at `fmt`.
