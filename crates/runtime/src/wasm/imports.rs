@@ -2916,7 +2916,20 @@ impl ui::Host for Guest {
       modifier: Option<ui::TapModifier>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let id = next_id();
-      actions::add_tap(id, self.session.clone(), tag, modifier)?;
+      actions::add_tap(id, self.session.clone(), tag, 2, actions::tap_key(modifier))?;
+      self
+         .table
+         .push(Mounted::DoubleTap(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn add_message_click(
+      &mut self,
+      tag: u32,
+      click: ui::MessageClick,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_tap(id, self.session.clone(), tag, click.count, click.key)?;
       self
          .table
          .push(Mounted::DoubleTap(id))

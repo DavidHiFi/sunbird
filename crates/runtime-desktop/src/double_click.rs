@@ -1,4 +1,5 @@
-//! Double clicks on message rows, for `phoenix.ui.onEvent("rowDoubleTap")`.
+//! Double clicks on message rows, for `phoenix.ui.onEvent("rowDoubleTap")`,
+//! and the clicks wasm plugins ask about with `ui.add-message-click`.
 //! A handler that calls `ev.press(action)` turns the click into the right
 //! click that opens the row's menu, and the menu presses that item for it.
 
@@ -94,14 +95,14 @@ fn active() -> bool {
    ACTIVE.load(Ordering::Acquire) || WASM_ACTIVE.load(Ordering::Acquire)
 }
 
-/// The menu item a wasm plugin picks for a double click on `message`.
-fn wasm_item(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<String> {
-   if !WASM_ACTIVE.load(Ordering::Acquire) {
+/// The menu item a wasm plugin picks for `count` clicks in a row on `message`.
+fn wasm_item(message: u64, count: u8, modifiers: phoenix_runtime::TapModifiers) -> Option<String> {
+   if !WASM_ACTIVE.load(Ordering::Acquire) || !phoenix_runtime::wasm_wants_click(count, modifiers) {
       return None;
    }
    let json = crate::rows::json(message)
       .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
-   let item = match phoenix_runtime::wasm_double_tap(&json, Some(modifiers))? {
+   let item = match phoenix_runtime::wasm_message_click(&json, count, modifiers)? {
       Gesture::Reply => "reply",
       Gesture::Edit => "edit",
    };
@@ -310,15 +311,18 @@ unsafe fn row_press(
             event.add(BUTTON).read(),
          )
       };
-      if count != 2 || button != LEFT {
+      if button != LEFT || !(1..=3).contains(&count) {
          return;
       }
       let message = data as u64;
       let modifiers = Os::tap_modifiers();
-      let Some(item) = phoenix_runtime::engine()
-         .and_then(|engine| crate::js::ui::double_tap(&engine, message))
-         .or_else(|| wasm_item(message, modifiers))
-      else {
+      let js = || {
+         phoenix_runtime::engine().and_then(|engine| crate::js::ui::double_tap(&engine, message))
+      };
+      #[expect(clippy::cast_possible_truncation, reason = "count is 1 to 3")]
+      let item = if count == 2 { js() } else { None }
+         .or_else(|| wasm_item(message, count as u8, modifiers));
+      let Some(item) = item else {
          return;
       };
       // Reply is a store command; edit mode only lives in the chat pane.

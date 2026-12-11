@@ -684,6 +684,18 @@ pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option
    wasm::actions::double_tapped(message, modifiers)
 }
 
+/// Like [`wasm_double_tap`] for `count` desktop clicks in a row.
+#[must_use]
+pub fn wasm_message_click(message: &str, count: u8, modifiers: TapModifiers) -> Option<Gesture> {
+   wasm::actions::clicked(message, count, Some(modifiers))
+}
+
+/// Whether a wasm plugin asks about `count` clicks in a row with `modifiers`.
+#[must_use]
+pub fn wasm_wants_click(count: u8, modifiers: TapModifiers) -> bool {
+   wasm::actions::wants_click(count, Some(modifiers))
+}
+
 /// Passes what the user did on wasm page `page` to the plugin that opened it.
 pub fn wasm_page_event(page: u64, event: PageEvent) {
    wasm::pages::event(page, event);

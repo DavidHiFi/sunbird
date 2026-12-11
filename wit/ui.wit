@@ -425,6 +425,15 @@ interface ui {
    enum tap-modifier { ctrl, shift }
    /// Requires this key on desktop (Ctrl means Command on macOS). Touch gestures ignore it.
    add-double-tap-with-modifier: func(tag: u32, modifier: option<tap-modifier>) -> result<mounted, ui-error>;
+   /// A key held down for `add-message-click`.
+   enum click-key { ctrl, shift, alt, backspace, delete }
+   /// Which clicks on a message `add-message-click` answers: `count` clicks in a row (1 to 3)
+   /// with `key` held, or any keys when it is `none`.
+   record message-click { count: u8, key: option<click-key> }
+   /// Asks `ui-handler.double-tapped` on each left click on a message that matches `click`, which
+   /// answers as it does for a double tap. A single click asks on every click of a double click
+   /// too. Desktop only; a touch double tap counts as 2 clicks with no key.
+   add-message-click: func(tag: u32, click: message-click) -> result<mounted, ui-error>;
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;

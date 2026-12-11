@@ -267,10 +267,21 @@ fn registered(id: u64) -> Option<(Arc<Session>, u32)> {
 
 #[derive(Clone)]
 struct Tap {
-   id:       u64,
-   session:  Weak<Session>,
-   tag:      u32,
-   modifier: Option<ui::TapModifier>,
+   id:      u64,
+   session: Weak<Session>,
+   tag:     u32,
+   /// Clicks in a row: 2 for a double tap.
+   count:   u8,
+   key:     Option<ui::ClickKey>,
+}
+
+/// The click key a double tap's modifier asks for.
+pub(crate) const fn tap_key(modifier: Option<ui::TapModifier>) -> Option<ui::ClickKey> {
+   match modifier {
+      Some(ui::TapModifier::Ctrl) => Some(ui::ClickKey::Ctrl),
+      Some(ui::TapModifier::Shift) => Some(ui::ClickKey::Shift),
+      None => None,
+   }
 }
 
 static TAPS: Mutex<Vec<Tap>> = Mutex::new(Vec::new());
@@ -281,8 +292,12 @@ pub(crate) fn add_tap(
    id: u64,
    session: Weak<Session>,
    tag: u32,
-   modifier: Option<ui::TapModifier>,
+   count: u8,
+   key: Option<ui::ClickKey>,
 ) -> Result<(), ui::UiError> {
+   if !(1..=3).contains(&count) {
+      return Err(ui::UiError::Invalid);
+   }
    let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
    let mut taps = lock(&TAPS);
    if taps.is_empty() {
@@ -292,7 +307,8 @@ pub(crate) fn add_tap(
       id,
       session,
       tag,
-      modifier,
+      count,
+      key,
    });
    drop(taps);
    Ok(())
@@ -308,12 +324,28 @@ pub(crate) fn remove_tap(id: u64) {
    }
 }
 
+/// Whether a plugin asks about `count` clicks in a row with `modifiers` held,
+/// so a caller can skip building the message for the common click.
+#[must_use]
+pub fn wants_click(count: u8, modifiers: Option<TapModifiers>) -> bool {
+   lock(&TAPS)
+      .iter()
+      .any(|tap| tap.count == count && accepts_key(tap.key, modifiers))
+}
+
 #[must_use]
 pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
+   clicked(message, 2, modifiers)
+}
+
+/// Asks the plugins about `count` clicks in a row on `message`, in the order
+/// they asked, and the first gesture any answers.
+#[must_use]
+pub fn clicked(message: &str, count: u8, modifiers: Option<TapModifiers>) -> Option<Gesture> {
    let taps = lock(&TAPS).clone();
    let lease = lease_of(message);
    let gesture = taps.into_iter().find_map(|tap| {
-      if !accepts_modifier(tap.modifier, modifiers) {
+      if tap.count != count || !accepts_key(tap.key, modifiers) {
          return None;
       }
       let session = tap.session.upgrade()?;
@@ -342,10 +374,14 @@ pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<G
    })
 }
 
-const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapModifiers>) -> bool {
+/// Touch gestures, which hold no keys, pass every key.
+const fn accepts_key(required: Option<ui::ClickKey>, held: Option<TapModifiers>) -> bool {
    match (required, held) {
-      (Some(ui::TapModifier::Ctrl), Some(held)) => held.ctrl,
-      (Some(ui::TapModifier::Shift), Some(held)) => held.shift,
+      (Some(ui::ClickKey::Ctrl), Some(held)) => held.ctrl,
+      (Some(ui::ClickKey::Shift), Some(held)) => held.shift,
+      (Some(ui::ClickKey::Alt), Some(held)) => held.alt,
+      (Some(ui::ClickKey::Backspace), Some(held)) => held.backspace,
+      (Some(ui::ClickKey::Delete), Some(held)) => held.delete,
       _ => true,
    }
 }
@@ -494,4 +530,32 @@ pub fn gif_press(id: u64, gif: PickedGif) {
          }
       })
    }));
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn clicks_need_the_key_they_ask_for_and_touch_passes_any() {
+      let held = TapModifiers {
+         backspace: true,
+         ..TapModifiers::default()
+      };
+      assert!(accepts_key(Some(ui::ClickKey::Backspace), Some(held)));
+      assert!(!accepts_key(Some(ui::ClickKey::Delete), Some(held)));
+      let none = TapModifiers::default();
+      assert!(!accepts_key(Some(ui::ClickKey::Alt), Some(none)));
+      assert!(accepts_key(None, Some(held)));
+      assert!(accepts_key(Some(ui::ClickKey::Ctrl), None));
+   }
+
+   #[test]
+   fn double_tap_modifiers_map_to_click_keys() {
+      let ctrl = tap_key(Some(ui::TapModifier::Ctrl));
+      let shift = tap_key(Some(ui::TapModifier::Shift));
+      assert!(matches!(ctrl, Some(ui::ClickKey::Ctrl)));
+      assert!(matches!(shift, Some(ui::ClickKey::Shift)));
+      assert!(tap_key(None).is_none());
+   }
 }

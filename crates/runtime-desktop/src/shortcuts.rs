@@ -202,8 +202,10 @@ pub mod linux {
    pub fn tap_modifiers() -> phoenix_runtime::TapModifiers {
       let state = MODIFIERS.load(Ordering::Relaxed);
       phoenix_runtime::TapModifiers {
-         ctrl:  state & CONTROL != 0,
+         ctrl: state & CONTROL != 0,
          shift: state & SHIFT != 0,
+         alt: state & ALT != 0,
+         ..Default::default()
       }
    }
 

@@ -273,8 +273,14 @@ mod windows {
       fn tap_modifiers() -> phoenix_runtime::TapModifiers {
          // SAFETY: valid virtual keys, queried on the thread processing the
          // click.
-         let (ctrl, shift) = unsafe { (GetKeyState(0x11) < 0, GetKeyState(0x10) < 0) };
-         phoenix_runtime::TapModifiers { ctrl, shift }
+         let held = |key| unsafe { GetKeyState(key) < 0 };
+         phoenix_runtime::TapModifiers {
+            ctrl:      held(0x11),
+            shift:     held(0x10),
+            alt:       held(0x12),
+            backspace: held(0x08),
+            delete:    held(0x2E),
+         }
       }
 
       fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
@@ -1440,8 +1446,10 @@ mod macos {
          let flags = unsafe { CGEventSourceFlagsState(1) };
          phoenix_runtime::TapModifiers {
             // Control-click opens the native context menu on macOS.
-            ctrl:  flags & (1 << 20) != 0,
+            ctrl: flags & (1 << 20) != 0,
             shift: flags & (1 << 17) != 0,
+            alt: flags & (1 << 19) != 0,
+            ..Default::default()
          }
       }
 

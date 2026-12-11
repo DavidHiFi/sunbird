@@ -640,11 +640,14 @@ pub enum Gesture {
    Edit,
 }
 
-/// Keyboard state captured before dispatching a desktop double click.
+/// Keyboard state captured before dispatching a desktop click on a message.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TapModifiers {
-   pub ctrl:  bool,
-   pub shift: bool,
+   pub ctrl:      bool,
+   pub shift:     bool,
+   pub alt:       bool,
+   pub backspace: bool,
+   pub delete:    bool,
 }
 
 /// What a phone draws in place of gg sans.
