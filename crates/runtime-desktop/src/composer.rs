@@ -205,6 +205,10 @@ pub mod buttons {
       Account,
    }
 
+   /// The bit Sunbird's own buttons carry, apart from `OWNED` plugin ids and
+   /// the script engine's.
+   pub const BUILTIN: u64 = 1 << 62;
+
    static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
    static ACCOUNT: Mutex<Vec<Button>> = Mutex::new(Vec::new());
 
@@ -487,8 +491,12 @@ pub mod buttons {
    /// Puts the account buttons first in the microphone pair, so they sit
    /// ahead of Mute, in boxes the size of the row's own buttons.
    fn join_account(pair: *mut RawDiv) {
+      #[cfg(all(windows, x86_desktop))]
+      let builtin = crate::stereo::buttons::account();
+      #[cfg(not(all(windows, x86_desktop)))]
+      let builtin: Vec<Button> = Vec::new();
       let buttons = ACCOUNT.lock().unwrap_or_else(PoisonError::into_inner);
-      if buttons.is_empty() {
+      if buttons.is_empty() && builtin.is_empty() {
          return;
       }
       let Some(mut ours) = h_row(0.0, false) else {
@@ -499,7 +507,7 @@ pub mod buttons {
          s.lengths(&s.at.gap, gpui_rems(ACCOUNT_GAP_REMS));
          s.length(s.at.padding[1], gpui_rems(ACCOUNT_GAP_REMS));
       });
-      for button in buttons.iter() {
+      for button in builtin.iter().chain(buttons.iter()) {
          if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS) {
             ours = push_cell(ours, cell, button, "sunbird-account");
          }
@@ -838,6 +846,9 @@ pub mod buttons {
                while let Ok(id) = rx.recv() {
                   if id & OWNED != 0 {
                      imports::pressed(id);
+                  } else if id & BUILTIN != 0 {
+                     #[cfg(all(windows, x86_desktop))]
+                     crate::stereo::buttons::pressed(id);
                   } else if let Some(engine) = phoenix_runtime::engine() {
                      js::ui::press_composer_button(&engine, id);
                   }
