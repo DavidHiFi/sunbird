@@ -38,6 +38,11 @@ pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = b.push_div(root, developer_card(b));
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
+   #[cfg(windows)]
+   {
+      root = heading(b, root, "Window");
+      root = b.push_div(root, super::window_card::card(b));
+   }
    root
 }
 
