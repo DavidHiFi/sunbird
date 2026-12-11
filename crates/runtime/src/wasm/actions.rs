@@ -30,7 +30,10 @@ use crate::{
    WasmGifAction,
    wasm::{
       Guest,
-      bindings::sunbird::plugin::ui,
+      bindings::sunbird::plugin::{
+         types,
+         ui,
+      },
       entities::{
          Doc,
          Lease,
@@ -255,6 +258,54 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
          .map_err(|_| ui::UiError::Failed)?;
       rx.await.unwrap_or(Err(ui::UiError::Failed))
    }
+
+   async fn pick_files(
+      accessor: &Accessor<T, Self>,
+      title: String,
+      extensions: Vec<String>,
+      multiple: bool,
+   ) -> Result<Vec<types::FileData>, ui::UiError> {
+      // As with `save_file`, a blocking hook can't wait on the user.
+      if accessor.with(|mut access| access.get().blocking) {
+         return Err(ui::UiError::Failed);
+      }
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let (tx, rx) = oneshot::channel();
+      std::thread::Builder::new()
+         .name("sunbird-wasm-pick".to_owned())
+         .spawn(move || {
+            let picked = platform
+               .pick_files(&title, &extensions, multiple)
+               .map_err(refusal)
+               .and_then(read_picked);
+            let _ = tx.send(picked);
+         })
+         .map_err(|_| ui::UiError::Failed)?;
+      rx.await.unwrap_or(Err(ui::UiError::Failed))
+   }
+}
+
+/// Reads the files the user picked, refusing more than [`SAVE_MOST`] in all.
+fn read_picked(paths: Vec<std::path::PathBuf>) -> Result<Vec<types::FileData>, ui::UiError> {
+   let mut total = 0_u64;
+   let most = u64::try_from(SAVE_MOST).unwrap_or(u64::MAX);
+   paths
+      .into_iter()
+      .map(|path| {
+         let name = path
+            .file_name()
+            .ok_or(ui::UiError::Failed)?
+            .to_string_lossy()
+            .into_owned();
+         let size = std::fs::metadata(&path).map_err(|_| ui::UiError::Failed)?.len();
+         total = total.saturating_add(size);
+         if total > most {
+            return Err(ui::UiError::Invalid);
+         }
+         let bytes = std::fs::read(&path).map_err(|_| ui::UiError::Failed)?;
+         Ok(types::FileData { name, bytes })
+      })
+      .collect()
 }
 
 /// The session and `tag` of action `id`.

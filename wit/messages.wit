@@ -2,6 +2,8 @@ package sunbird:plugin@0.1.0;
 
 /// Needs the `messages` grant.
 interface messages {
+   use types.{file-filter};
+
    resource send-hook;
 
    /// Dropping it gives the picker back to Discord.
@@ -9,6 +11,9 @@ interface messages {
 
    /// Stops its calls to `composer-handler` once dropped.
    resource composer-hook;
+
+   /// Gives files back to Discord once dropped.
+   resource file-hook;
 
    hook-send: func(tag: u32) -> send-hook;
    /// Presses on custom emojis in the picker under the message box ask `on-emoji-pick`, and
@@ -19,12 +24,17 @@ interface messages {
    /// reach it in place of the Nitro ad.
    hook-sticker-picks: func(tag: u32) -> pick-hook;
    /// Text pasted into the message box with Ctrl+V asks `on-paste` first. An answer has 150 ms;
-   /// after that, or with none, Discord pastes as usual. Pasted files and images stay Discord's.
+   /// after that, or with none, Discord pastes as usual. Pasted files go to `hook-files` instead.
    /// Desktop on Windows only.
    hook-pastes: func(tag: u32) -> composer-hook;
    /// Calls `on-composer-change` each time the message box draws with other text or another
    /// selection, and once with the current one. Desktop only.
    hook-composer-changes: func(tag: u32) -> composer-hook;
+   /// Files dropped on Discord's window or pasted into the message box with Ctrl+V that match
+   /// `filter` go to `on-files` and never reach Discord's upload list. The first hook to match a
+   /// file takes it. Files over 256 MiB, and files past 256 MiB in one drop, stay Discord's.
+   /// Desktop on Windows only.
+   hook-files: func(tag: u32, filter: file-filter) -> file-hook;
 }
 
 interface messages-handler {
@@ -46,10 +56,13 @@ interface messages-handler {
 }
 
 interface composer-handler {
-   use types.{place, composer-text};
+   use types.{place, composer-text, file-data};
 
    /// Text to paste in place of `text`, or none to let Discord paste it. The first plugin to
    /// answer wins. An empty string pastes nothing.
    on-paste: func(tag: u32, text: string, place: place) -> option<string>;
    on-composer-change: async func(tag: u32, composer: composer-text, place: place);
+   /// The files a `messages.hook-files` with `tag` took from one drop or paste, in order. Files
+   /// Windows would not read are left out.
+   on-files: async func(tag: u32, files: list<file-data>, place: place);
 }

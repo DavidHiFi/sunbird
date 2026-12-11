@@ -162,6 +162,9 @@ const PASTE_WAIT: Duration = Duration::from_millis(150);
 /// stays.
 #[cfg(windows)]
 fn paste() -> bool {
+   if crate::ctrl_enter::message_box_focused() && crate::files::pasted() {
+      return true;
+   }
    if !crate::ctrl_enter::message_box_focused() || !phoenix_runtime::wasm_hooks_pastes() {
       return false;
    }
@@ -372,6 +375,9 @@ type Insert = unsafe extern "C" fn(*const u8, *mut c_void, *const BorrowedString
 /// Called after the message box was drawn, with this render's pane, channel,
 /// Window and Context still live on GPUI's thread.
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
+   // Attached files wait for a draw on this thread to start their drop.
+   #[cfg(windows)]
+   crate::files::arm();
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
    let window = ptr::with_exposed_provenance::<*const usize>(window);

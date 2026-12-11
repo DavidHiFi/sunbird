@@ -34,6 +34,8 @@ mod emoji;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
+#[cfg(windows)]
+mod files;
 mod folder_icons;
 mod forward;
 mod frames;
@@ -467,6 +469,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    );
    #[cfg(windows)]
    feature("restart", || restart::install(&image));
+   #[cfg(windows)]
+   feature("files", files::install);
    feature("staff", || staff::prepare(&ix));
    #[cfg(windows)]
    modal::install_redraw(&ix);
@@ -1373,6 +1377,21 @@ impl Platform for Desktop {
 
    fn play_sound(&self, wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
       Os::play_sound(wav)
+   }
+
+   #[cfg(windows)]
+   fn pick_files(
+      &self,
+      title: &str,
+      extensions: &[String],
+      multiple: bool,
+   ) -> Result<Vec<std::path::PathBuf>, UiRefusal> {
+      Ok(files::pick(title, extensions, multiple))
+   }
+
+   #[cfg(windows)]
+   fn attach_files(&self, files: Vec<(String, Vec<u8>)>) -> Result<(), UiRefusal> {
+      files::attach(files)
    }
 
    fn save_file(&self, name: &str, bytes: &[u8]) -> Result<bool, UiRefusal> {

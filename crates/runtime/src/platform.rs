@@ -1123,6 +1123,24 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Asks for files to open, titled `title`, offering `extensions` (no
+   /// dots) first when given. One unless `multiple`, and none when the user
+   /// cancels. Blocks, so call it off Discord's UI threads.
+   fn pick_files(
+      &self,
+      _title: &str,
+      _extensions: &[String],
+      _multiple: bool,
+   ) -> Result<Vec<std::path::PathBuf>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Adds `files`, each a clean file name and its bytes, to the open
+   /// channel's upload list as a drop of them would.
+   fn attach_files(&self, _files: Vec<(String, Vec<u8>)>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Whether pages can hold `control`, drawn by the client's own component.
    fn page_control(&self, _control: PageControl) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)

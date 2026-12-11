@@ -120,6 +120,7 @@ use crate::{
          self,
          ComposerHook,
       },
+      files::FileHook,
       endpoint,
       entities::{
          self,
@@ -839,6 +840,9 @@ fn subject(json: &Json) -> Option<u64> {
 /// The most bytes a plugin may hand `save-file`.
 pub(crate) const SAVE_MOST: usize = 256 << 20;
 
+/// The most files `ui.attach-files` takes at once, as many as a message holds.
+pub(crate) const ATTACH_MOST: usize = 10;
+
 /// `name` as a file name to suggest: its last path part without characters
 /// Windows refuses or trailing dots and spaces, cut to 200 characters.
 /// `None` when nothing is left.
@@ -1247,6 +1251,14 @@ impl messages::Host for Guest {
 
    fn hook_composer_changes(&mut self, tag: u32) -> wasmtime::Result<Resource<ComposerHook>> {
       self.hook_composer(composer::Kind::Change, tag)
+   }
+
+   fn hook_files(
+      &mut self,
+      tag: u32,
+      filter: types::FileFilter,
+   ) -> wasmtime::Result<Resource<FileHook>> {
+      Self::hook_files(self, tag, &filter)
    }
 }
 
@@ -3142,6 +3154,25 @@ impl ui::Host for Guest {
       crate::platform()
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .insert_composer(&text)
+         .map_err(refusal)
+   }
+
+   fn attach_files(&mut self, files: Vec<types::FileData>) -> Result<(), ui::UiError> {
+      if files.is_empty() || files.len() > ATTACH_MOST {
+         return Err(ui::UiError::Invalid);
+      }
+      let total = files.iter().map(|file| file.bytes.len()).fold(0, usize::saturating_add);
+      if total > SAVE_MOST {
+         return Err(ui::UiError::Invalid);
+      }
+      let files = files
+         .into_iter()
+         .map(|file| Some((save_name(&file.name)?, file.bytes)))
+         .collect::<Option<Vec<_>>>()
+         .ok_or(ui::UiError::Invalid)?;
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .attach_files(files)
          .map_err(refusal)
    }
 

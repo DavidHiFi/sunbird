@@ -26,6 +26,22 @@ interface types {
       start: u32,
       end: u32,
    }
+
+   /// A file's name, without folders, and its contents.
+   record file-data {
+      name: string,
+      bytes: list<u8>,
+   }
+
+   /// Which files a `messages.hook-files` takes: those with one of `extensions` (lowercase, no
+   /// dot, any when empty) and at least `min-size` bytes, dropped on Discord when `drops` and
+   /// pasted into the message box when `pastes`.
+   record file-filter {
+      extensions: list<string>,
+      min-size: u64,
+      drops: bool,
+      pastes: bool,
+   }
 }
 
 interface host {
