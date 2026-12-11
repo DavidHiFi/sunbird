@@ -1,13 +1,22 @@
 <#
 .SYNOPSIS
-Rebases this fork on upstream Sunbird, rebuilds phoenix.dll and installs it.
+Merges upstream Sunbird into this fork, rebuilds phoenix.dll and installs it.
 
 .DESCRIPTION
-Keeps the fork's own work (stereo voice and anything else on the branch) on top of
-sunbird-tools/sunbird main. The new phoenix.dll is installed for the next Discord start;
-a running Discord keeps the copy it already loaded. The old DLL is kept as
-phoenix.dll.bak-<stamp> beside it (newest three; older ones move to _old\).
-Sunbird's own auto update is switched off in launcher.conf so it cannot replace this build.
+Keeps the fork's own work (stereo voice and anything else on the branch) together with
+sunbird-tools/sunbird main, by a merge so the fork's published history never changes. The new
+phoenix.dll is installed for the next Discord start; a running Discord keeps the copy it
+already loaded. The old DLL and version.txt are kept as .bak-<stamp> beside them (newest
+three; older ones move to _old\).
+
+Sunbird's launcher replaces phoenix.dll on start when auto update is on, or when version.txt
+names a build of the other channel than launcher.conf's channel= (a channel switch). So the
+script switches auto update off and builds for the channel launcher.conf selects: on the
+prerelease channel the build's version ends in -pre.<run>, and version.txt records the
+installed build's own version, so the launcher keeps this build on either channel.
+
+.PARAMETER Channel
+stable or prerelease. Defaults to launcher.conf's channel=, else stable.
 
 When web\discord.json pins a newer Discord than the one installed, the pinned package is
 downloaded, checked and staged the way Sunbird's own updater does it, after the current app
@@ -29,9 +38,9 @@ and a build newer than the pin turns hold_discord_at_pin off in launcher.conf.
 .EXAMPLE
 .\scripts\halocord-update.ps1 -ToPin -Restart -WorkDir "D:\Agent Work\sunbird-rollback"
 .\scripts\halocord-update.ps1 -StageFrom "D:\Agent Work\sunbird-rollback\discord-app-2.0.101368" -Restart
-.\scripts\halocord-update.ps1 -Restart   # the whole update: Discord, rebase, build, install, restart
+.\scripts\halocord-update.ps1 -Restart   # the whole update: Discord, merge, build, install, restart
 .\scripts\halocord-update.ps1            # same, but the change waits for the next Discord start
-.\scripts\halocord-update.ps1 -NoRebase  # build and install the branch as it is
+.\scripts\halocord-update.ps1 -NoRebase  # build and install the branch as it is (no merge)
 .\scripts\halocord-update.ps1 -Rollback  # put the newest phoenix.dll backup back
 #>
 [CmdletBinding()]
@@ -44,6 +53,8 @@ param(
    [switch]$Rollback,
    [switch]$ToPin,
    [string]$StageFrom = "",
+   [ValidateSet("", "stable", "prerelease")]
+   [string]$Channel = "",
    [string]$Upstream = "upstream",
    [string]$Base = "main",
    [string]$TargetDir = $(if ($env:HALOCORD_TARGET) { $env:HALOCORD_TARGET } else { "" }),
@@ -90,6 +101,32 @@ function Set-Dll([string]$from) {
       Rename-Item -LiteralPath $dll (Split-Path -Leaf $aside)
    }
    Copy-Item -LiteralPath $from $dll -Force
+   Set-Stamp
+}
+
+# version.txt tells the launcher which build is installed and so which channel it belongs to
+# (a -pre.<run> version is a prerelease). It must match the DLL, or the next start swaps in the
+# site's loader for launcher.conf's channel.
+function Set-Stamp {
+   $bytes = [IO.File]::ReadAllBytes($dll)
+   $text = [Text.Encoding]::ASCII.GetString($bytes)
+   $found = [regex]::Match($text, 'phoenix-version:([\w.-]+);')
+   if (-not $found.Success) { throw "$dll has no phoenix-version marker" }
+   $stamp = Join-Path $install "version.txt"
+   $version = $found.Groups[1].Value
+   if ((Test-Path -LiteralPath $stamp) -and ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $version)) { return }
+   Save-Backup $stamp
+   [IO.File]::WriteAllText($stamp, $version, [Text.UTF8Encoding]::new($false))
+   Write-Host "version.txt: $version"
+}
+
+function Get-Channel {
+   if ($Channel) { return $Channel }
+   if (Test-Path -LiteralPath $conf) {
+      $line = Get-Content -LiteralPath $conf -Encoding utf8 | Where-Object { $_ -match '^\s*channel\s*=' } | Select-Object -Last 1
+      if ($line -and ($line -split '=', 2)[1].Trim() -eq "prerelease") { return "prerelease" }
+   }
+   return "stable"
 }
 
 function Set-ConfValue([string]$key, [string]$value) {
@@ -282,14 +319,21 @@ try {
       if (git status --porcelain --untracked-files=no) { throw "The working tree has changes; commit or stash them first." }
       git fetch $Upstream $Base
       if ($LASTEXITCODE -ne 0) { throw "git fetch $Upstream failed" }
-      git rebase "$Upstream/$Base"
+      git merge --no-edit "$Upstream/$Base"
       if ($LASTEXITCODE -ne 0) {
-         git rebase --abort
-         throw "The rebase on $Upstream/$Base hit a conflict and was undone. Resolve it by hand."
+         git merge --abort
+         throw "The merge of $Upstream/$Base hit a conflict and was undone. Resolve it by hand."
       }
    }
 
    $env:RUSTFLAGS = "-C target-feature=+crt-static"
+   # The build's version carries its channel (crates/runtime/build.rs): a prerelease build ends
+   # in -pre.<run>, so the launcher on the prerelease channel keeps it.
+   if ((Get-Channel) -eq "prerelease") {
+      if (-not $env:SUNBIRD_PRERELEASE) { $env:SUNBIRD_PRERELEASE = Get-Date -Format "yyMMddHHmm" }
+   } else {
+      Remove-Item Env:SUNBIRD_PRERELEASE -ErrorAction SilentlyContinue
+   }
    # sunhook-sys builds ShadowHook with clang-cl.
    $llvm = "C:\Program Files\LLVM\bin"
    if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $llvm)) {
