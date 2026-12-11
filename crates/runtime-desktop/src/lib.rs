@@ -70,6 +70,7 @@ mod observers;
 mod onboarding;
 mod os;
 mod pending_delete;
+mod profile;
 mod reactions;
 mod ready;
 mod recovery;
@@ -516,6 +517,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
       views::install(&ix);
+      feature("profile_decorations", profile::install);
    }
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
@@ -1128,6 +1130,7 @@ impl Platform for Desktop {
             before: Vec::new(),
             after:  Vec::new(),
             hidden: true,
+            slots:  Vec::new(),
          };
          return views::add(plugin, name, spec).map(Holding::View).map_err(|err| {
             log::warn!("[{plugin}] hides no view {name}: {err}");
@@ -1853,7 +1856,10 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::MessageContentMarkup
       | Decoration::MessageText => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
-      Decoration::ProfileSection => {},
+      Decoration::ProfileSection
+      | Decoration::ProfileBanner
+      | Decoration::ProfileJoined
+      | Decoration::ProfileConnections => accessories::invalidate_discord_windows(),
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart

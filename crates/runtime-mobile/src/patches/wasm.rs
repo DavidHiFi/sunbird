@@ -154,7 +154,10 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       Decoration::ChannelStart
       | Decoration::ChannelEnd
       | Decoration::ServerTooltip
-      | Decoration::MessageText => None,
+      | Decoration::MessageText
+      | Decoration::ProfileBanner
+      | Decoration::ProfileJoined
+      | Decoration::ProfileConnections => None,
    }
 }
 

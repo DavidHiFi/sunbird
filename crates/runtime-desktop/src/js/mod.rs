@@ -88,13 +88,20 @@ pub struct Desktop<'js> {
 }
 
 impl<'js> Desktop<'js> {
-   /// The decorations `place` draws.
-   pub const fn decorations(&self, place: Place) -> &RefCell<Vec<DesktopMember<'js>>> {
-      match place {
+   /// The decorations `place` draws, or none for wasm-only places.
+   pub const fn decorations(
+      &self,
+      place: Place,
+   ) -> Option<&RefCell<Vec<DesktopMember<'js>>>> {
+      Some(match place {
          Place::Members => &self.members,
          Place::Headers => &self.headers,
          Place::Channels => &self.channels,
-      }
+         Place::ProfileSection
+         | Place::ProfileBanner
+         | Place::ProfileJoined
+         | Place::ProfileConnections => return None,
+      })
    }
 }
 
@@ -137,7 +144,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    unload_server_tooltips(&registry, name);
 
    for place in [Place::Members, Place::Headers, Place::Channels] {
-      let mut decorations = registry.decorations(place).borrow_mut();
+      let Some(place_decorations) = registry.decorations(place) else {
+         continue;
+      };
+      let mut decorations = place_decorations.borrow_mut();
       let before = decorations.len();
       decorations.retain(|entry| entry.plugin != name);
       if decorations.len() != before {

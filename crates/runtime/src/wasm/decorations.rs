@@ -37,7 +37,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static COUNTS: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -51,6 +51,9 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ProfileSection => 7,
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
+      Decoration::ProfileBanner => 10,
+      Decoration::ProfileJoined => 11,
+      Decoration::ProfileConnections => 12,
    }
 }
 
@@ -68,6 +71,9 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "profile-banner" => Decoration::ProfileBanner,
+      "profile-joined" => Decoration::ProfileJoined,
+      "profile-connections" => Decoration::ProfileConnections,
       _ => return None,
    })
 }
@@ -164,7 +170,7 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
 /// decorators, so the lock goes before calling them.
 #[must_use]
 pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   let (session, tag, priority) = lock(&REGISTRATIONS)
+   let (session, tag, priority, title) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -172,6 +178,7 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.session.clone(),
             registration.tag,
             registration.decorator.priority,
+            registration.decorator.title.clone(),
          )
       })?;
    let rendered = session.upgrade()?.blocking(async |accessor, exports| {
@@ -180,7 +187,7 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
          None => Ok(None),
       }
    })??;
-   let pieces = rendered
+   let mut pieces = rendered
       .pieces
       .into_iter()
       .map(|piece| {
@@ -192,6 +199,17 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       })
       .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
       .collect::<Vec<_>>();
+   // A profile section's heading, which the platform draws over its content.
+   if !title.is_empty() {
+      pieces.insert(
+         0,
+         Piece {
+            text:  title,
+            color: None,
+            icons: Vec::new(),
+         },
+      );
+   }
    (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
       priority,
       pieces,
@@ -211,5 +229,21 @@ impl From<ui::Glyph> for Glyph {
          color: glyph.color,
          uri: glyph.uri,
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn profile_places_are_named() {
+      assert_eq!(named("profile-banner"), Some(Decoration::ProfileBanner));
+      assert_eq!(named("profile-joined"), Some(Decoration::ProfileJoined));
+      assert_eq!(
+         named("profile-connections"),
+         Some(Decoration::ProfileConnections)
+      );
+      assert_eq!(named("no-such-place"), None);
    }
 }

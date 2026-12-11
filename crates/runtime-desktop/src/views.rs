@@ -46,6 +46,9 @@ struct Patch {
    before:  Vec<Piece>,
    after:   Vec<Piece>,
    hidden:  bool,
+   /// Profile decorations drawn from what wasm plugins render for the
+   /// profile's user id, instead of fixed pieces.
+   slots:   Vec<phoenix_runtime::Decoration>,
 }
 
 /// What a plugin draws around a view.
@@ -53,6 +56,9 @@ pub struct Spec {
    pub before: Vec<Piece>,
    pub after:  Vec<Piece>,
    pub hidden: bool,
+   /// Wasm decorations to draw where the view is, keyed by the profile's user
+   /// id. The banner's content replaces the view when `hidden` is set.
+   pub slots:  Vec<phoenix_runtime::Decoration>,
 }
 
 static FOUND: OnceLock<Vec<ViewEntry>> = OnceLock::new();
@@ -108,6 +114,14 @@ fn entries(name: &str) -> Result<Vec<usize>, String> {
 
 /// Draws `spec` around the views `name` names and returns the patch's id.
 pub fn add(plugin: &str, name: &str, spec: Spec) -> Result<u64, String> {
+   let (id, affected) = register(plugin, name, spec)?;
+   invalidate(&affected);
+   Ok(id)
+}
+
+/// Hooks the views `name` names and keeps `spec` for them, without repainting:
+/// for hooks made before Discord draws, at install time.
+fn register(plugin: &str, name: &str, spec: Spec) -> Result<(u64, Vec<usize>), String> {
    let entries = entries(name)?;
    for &entry in &entries {
       hook(entry)?;
@@ -124,9 +138,31 @@ pub fn add(plugin: &str, name: &str, spec: Spec) -> Result<u64, String> {
          before: spec.before,
          after: spec.after,
          hidden: spec.hidden,
+         slots: spec.slots,
       });
-   invalidate(&affected);
-   Ok(id)
+   Ok((id, affected))
+}
+
+/// Draws wasm `slot`'s content in the views `name` names, replacing them when
+/// `hidden` and a slot draws something. Made at install time, so it does not
+/// repaint.
+pub fn add_slots(
+   plugin: &str,
+   name: &str,
+   slot: phoenix_runtime::Decoration,
+   hidden: bool,
+) -> Result<u64, String> {
+   register(
+      plugin,
+      name,
+      Spec {
+         before: Vec::new(),
+         after: Vec::new(),
+         hidden,
+         slots: vec![slot],
+      },
+   )
+   .map(|(id, _)| id)
 }
 
 /// Replaces patch `id`'s rows.
@@ -136,6 +172,7 @@ pub fn update(id: u64, spec: Spec) {
       patch.before = spec.before;
       patch.after = spec.after;
       patch.hidden = spec.hidden;
+      patch.slots = spec.slots;
       let affected = patch.entries.clone();
       drop(patches);
       invalidate(&affected);
@@ -254,7 +291,15 @@ fn wrap(entry: usize, out: *mut RawAnyElement) {
    {
       before.extend(patch.before.iter().cloned());
       after.extend(patch.after.iter().cloned());
-      hidden |= patch.hidden;
+      let mut drew = false;
+      for &slot in &patch.slots {
+         for piece in slot_pieces(slot) {
+            after.push(piece);
+            drew = true;
+         }
+      }
+      // A slot that drew nothing leaves the view it would stand in for.
+      hidden |= patch.hidden && (patch.slots.is_empty() || drew);
       any = true;
    }
    if !any {
@@ -303,6 +348,25 @@ fn row(pieces: &[Piece]) -> Option<Vec<RawAnyElement>> {
       return None;
    }
    Some(vec![gpui::div_any(row)?])
+}
+
+/// What wasm plugins drew at `slot` for the profile's user, as pieces. Drawn
+/// from the place's cache, which a worker fills, so the popout never waits on
+/// a plugin; the first draw after a change shows nothing and the worker's
+/// redraw shows the rest.
+fn slot_pieces(slot: phoenix_runtime::Decoration) -> Vec<Piece> {
+   let user = crate::profile::viewed_user();
+   if user < crate::members::MIN_SNOWFLAKE {
+      return Vec::new();
+   }
+   let Some(place) = crate::members::Place::of(slot) else {
+      return Vec::new();
+   };
+   place
+      .decorations()
+      .lookup(user)
+      .map(|items| items.iter().map(crate::accessories::RenderedAccessory::piece).collect())
+      .unwrap_or_default()
 }
 
 /// `element` inside a `display: none` holder, so it lays out at no size.

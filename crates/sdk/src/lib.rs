@@ -261,5 +261,12 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// The banner on a profile popout, on Desktop. The id is the user's, and what draws
+      /// here replaces Discord's banner.
+      ProfileBanner = "profile-banner",
+      /// Under the joined date on a profile popout, on Desktop. The id is the user's.
+      ProfileJoined = "profile-joined",
+      /// Under the connections on a profile popout, on Desktop. The id is the user's.
+      ProfileConnections = "profile-connections",
    }
 }

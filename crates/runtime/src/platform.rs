@@ -228,8 +228,16 @@ pub enum Decoration {
    ChannelEnd,
    /// A row of a server's tooltip, by server id.
    ServerTooltip,
-   /// A titled section on phone profiles, by user id.
+   /// A titled section on profiles, by user id. Phones draw it on the profile page,
+   /// Desktop in the profile popout.
    ProfileSection,
+   /// The banner on a profile popout, by user id. What draws here replaces Discord's
+   /// banner. Desktop only.
+   ProfileBanner,
+   /// Under the joined date on a profile popout, by user id. Desktop only.
+   ProfileJoined,
+   /// Under the connections on a profile popout, by user id. Desktop only.
+   ProfileConnections,
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,

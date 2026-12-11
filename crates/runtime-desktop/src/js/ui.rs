@@ -432,6 +432,11 @@ const fn api_name(place: Place) -> &'static str {
       Place::Members => "addMemberDecoration",
       Place::Headers => "addMessageHeaderDecoration",
       Place::Channels => "addChannelDecoration",
+      // Profile places take wasm decorations only.
+      Place::ProfileSection
+      | Place::ProfileBanner
+      | Place::ProfileJoined
+      | Place::ProfileConnections => "decoration",
    }
 }
 
@@ -444,7 +449,10 @@ fn evaluate_decorations_in_ctx<'js>(
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return Vec::new();
    };
-   let snapshot: Vec<DesktopMember<'js>> = registry.decorations(place).borrow().clone();
+   let snapshot: Vec<DesktopMember<'js>> = match registry.decorations(place) {
+      Some(decorations) => decorations.borrow().clone(),
+      None => return Vec::new(),
+   };
    drop(registry);
    let key = if place == Place::Channels { "channelId" } else { "userId" };
 
@@ -1998,6 +2006,7 @@ fn view_spec(patch: &Object<'_>) -> crate::views::Spec {
          .ok()
          .flatten()
          .unwrap_or(false),
+      slots:  Vec::new(),
    }
 }
 
