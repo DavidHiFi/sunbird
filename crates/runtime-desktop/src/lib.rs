@@ -1273,6 +1273,21 @@ impl Platform for Desktop {
       Os::set_app_icon(png)
    }
 
+   fn play_sound(&self, wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
+      Os::play_sound(wav)
+   }
+
+   fn save_file(&self, name: &str, bytes: &[u8]) -> Result<bool, UiRefusal> {
+      let Some(path) = Os::save_path(name)? else {
+         return Ok(false);
+      };
+      std::fs::write(&path, bytes).map_err(|err| {
+         log::warn!("save-file: {}", err.kind());
+         UiRefusal::Failed
+      })?;
+      Ok(true)
+   }
+
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       ctx.store_userdata(js::Desktop::default())
          .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;

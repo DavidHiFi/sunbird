@@ -19,6 +19,7 @@ use std::{
       PoisonError,
       Weak,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -426,6 +427,33 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
    }
 }
 
+/// The most bytes a plugin may save in a text setting itself.
+const SETTING_TEXT_MOST: usize = 64 << 10;
+
+/// What `settings.set` saves for `value` in a setting of `kind`, or `None`
+/// when it doesn't fit.
+fn chosen_for(kind: &settings::Kind, value: settings::Value) -> Option<Chosen> {
+   match (kind, value) {
+      (settings::Kind::Switch(_), settings::Value::Switch(on)) => Some(Chosen::Switch(on)),
+      (
+         settings::Kind::Text(_) | settings::Kind::Multiline(_) | settings::Kind::Secret(_),
+         settings::Value::Text(text),
+      ) if text.len() <= SETTING_TEXT_MOST => Some(Chosen::Text(text)),
+      (settings::Kind::Select(select), settings::Value::Text(text))
+         if select.options.iter().any(|option| option.value == text) =>
+      {
+         Some(Chosen::Text(text))
+      },
+      (settings::Kind::Number(_), settings::Value::Number(number)) if number.is_finite() => {
+         Some(Chosen::Number(number))
+      },
+      _ => None,
+   }
+}
+
+/// Set while a thread is on its way to save settings a plugin set itself.
+static SAVING_SETTINGS: AtomicBool = AtomicBool::new(false);
+
 /// The setting as the platform's settings page shows it.
 #[must_use]
 pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
@@ -499,6 +527,41 @@ impl settings::Host for Guest {
          Control::Number(number) => settings::Value::Number(number),
          Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
       }
+   }
+
+   fn set(&mut self, key: String, value: settings::Value) -> bool {
+      let Some(kind) = lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.key == key)
+         .map(|spec| spec.kind.clone())
+      else {
+         return false;
+      };
+      if matches!(value, settings::Value::None) {
+         lock(&self.plugin.chosen).remove(&key);
+      } else {
+         let Some(chosen) = chosen_for(&kind, value) else {
+            return false;
+         };
+         lock(&self.plugin.chosen).insert(key, chosen);
+      }
+      self.sync_holds();
+      // Saving takes the JS engine, which may be waiting on this plugin, so
+      // it happens on its own thread, one at a time; one already on its way
+      // saves this change too.
+      if !SAVING_SETTINGS.swap(true, Ordering::AcqRel) {
+         let spawned = std::thread::Builder::new()
+            .name("sunbird-wasm-settings".to_owned())
+            .spawn(|| {
+               SAVING_SETTINGS.store(false, Ordering::Release);
+               crate::save_choices();
+               crate::refresh_settings();
+            });
+         if spawned.is_err() {
+            SAVING_SETTINGS.store(false, Ordering::Release);
+         }
+      }
+      true
    }
 }
 
@@ -742,6 +805,23 @@ fn subject(json: &Json) -> Option<u64> {
    snowflake(json.get("author").and_then(|author| author.get("id")))
       .or_else(|| snowflake(json.get("user").and_then(|user| user.get("id"))))
       .or_else(|| snowflake(json.get("user_id")))
+}
+
+/// The most bytes a plugin may hand `save-file`.
+pub(crate) const SAVE_MOST: usize = 256 << 20;
+
+/// `name` as a file name to suggest: its last path part without characters
+/// Windows refuses or trailing dots and spaces, cut to 200 characters.
+/// `None` when nothing is left.
+pub(crate) fn save_name(name: &str) -> Option<String> {
+   let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+   let name: String = name
+      .chars()
+      .filter(|&c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+      .take(200)
+      .collect();
+   let name = name.trim_end_matches(['.', ' ']).trim_start();
+   (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// The largest app icon a plugin may hand over, in bytes.
@@ -1372,24 +1452,100 @@ pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
    accessor.with(|mut access| Arc::clone(&access.get().plugin))
 }
 
+/// The most uploads `send-multipart` takes.
+const UPLOADS_MOST: usize = 10;
+
+/// The most bytes `send-multipart`'s uploads hold in all.
+const UPLOAD_BYTES_MOST: usize = 256 << 20;
+
+/// A boundary that no upload's bytes are likely to hold.
+fn boundary() -> String {
+   use std::hash::{
+      BuildHasher,
+      RandomState,
+   };
+   let random = RandomState::new();
+   format!("sunbird-{:016x}{:016x}", random.hash_one(next_id()), random.hash_one(SystemTime::now()))
+}
+
+/// `payload` and `files` as a `multipart/form-data` body split by `boundary`,
+/// or `None` when there are too many files or bytes, or a name or type could
+/// break out of its header.
+fn multipart(
+   boundary: &str,
+   payload: Option<&str>,
+   files: &[discord_write::Upload],
+) -> Option<Vec<u8>> {
+   let header_safe =
+      |text: &str| !text.is_empty() && !text.chars().any(|c| c.is_control() || c == '"');
+   let total = files.iter().map(|file| file.bytes.len()).sum::<usize>();
+   let fits = files.len() <= UPLOADS_MOST
+      && total <= UPLOAD_BYTES_MOST
+      && files.iter().all(|file| {
+         header_safe(&file.filename)
+            && !file.filename.contains(['/', '\\'])
+            && header_safe(&file.content_type)
+            && !file.content_type.contains([';', ' '])
+      });
+   if !fits {
+      return None;
+   }
+   let mut body = Vec::with_capacity(total + 256 * (files.len() + 1));
+   if let Some(payload) = payload {
+      body.extend_from_slice(
+         format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\
+             Content-Type: application/json\r\n\r\n"
+         )
+         .as_bytes(),
+      );
+      body.extend_from_slice(payload.as_bytes());
+      body.extend_from_slice(b"\r\n");
+   }
+   for (index, file) in files.iter().enumerate() {
+      body.extend_from_slice(
+         format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[{index}]\"; \
+             filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            file.filename, file.content_type,
+         )
+         .as_bytes(),
+      );
+      body.extend_from_slice(&file.bytes);
+      body.extend_from_slice(b"\r\n");
+   }
+   body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+   Some(body)
+}
+
 async fn api(
    plugin: &Arc<Shared>,
    method: &'static str,
    path: String,
    body: Option<String>,
 ) -> Result<discord::Response, discord::RequestError> {
+   let body = body.map(|body| ("application/json".to_owned(), body.into_bytes()));
+   api_bytes(plugin, method, path, body).await
+}
+
+/// `api` with a body of any content type.
+async fn api_bytes(
+   plugin: &Arc<Shared>,
+   method: &'static str,
+   path: String,
+   body: Option<(String, Vec<u8>)>,
+) -> Result<discord::Response, discord::RequestError> {
    if !path.starts_with('/') {
       return Err(discord::RequestError::BadPath);
    }
    let sent = off_thread(plugin, move || {
       let platform = crate::platform().ok_or(discord::RequestError::NoSessionYet)?;
-      let headers = body
-         .is_some()
-         .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
-         .into_iter()
-         .collect();
+      let (headers, body) = match body {
+         Some((kind, body)) => (vec![("Content-Type".to_owned(), kind)], body),
+         None => (Vec::new(), Vec::new()),
+      };
       platform
-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
+         .discord(method, &path, headers, body)
          .map_err(|err| {
             match err {
                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
@@ -1421,18 +1577,36 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
+const fn write_method(method: discord_write::WriteMethod) -> &'static str {
+   match method {
+      discord_write::WriteMethod::Post => "POST",
+      discord_write::WriteMethod::Put => "PUT",
+      discord_write::WriteMethod::Patch => "PATCH",
+      discord_write::WriteMethod::Delete => "DELETE",
+   }
+}
+
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn send(
       accessor: &Accessor<T, Self>,
       request: discord_write::Write,
    ) -> Result<discord::Response, discord::RequestError> {
-      let method = match request.method {
-         discord_write::WriteMethod::Post => "POST",
-         discord_write::WriteMethod::Put => "PUT",
-         discord_write::WriteMethod::Patch => "PATCH",
-         discord_write::WriteMethod::Delete => "DELETE",
-      };
+      let method = write_method(request.method);
       api(&owner(accessor), method, request.path, request.body).await
+   }
+
+   async fn send_multipart(
+      accessor: &Accessor<T, Self>,
+      request: discord_write::Write,
+      files: Vec<discord_write::Upload>,
+   ) -> Result<discord::Response, discord::RequestError> {
+      let method = write_method(request.method);
+      let boundary = boundary();
+      let body = multipart(&boundary, request.body.as_deref(), &files)
+         .ok_or(discord::RequestError::BadPath)?;
+      drop(files);
+      let kind = format!("multipart/form-data; boundary={boundary}");
+      api_bytes(&owner(accessor), method, request.path, Some((kind, body))).await
    }
 
    async fn command(
@@ -2831,6 +3005,23 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn play_sound(&mut self, wav: Option<Vec<u8>>, volume: u8) -> Result<(), ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let wav = match wav {
+         Some(mut wav) => {
+            if volume > 100 || !crate::wav::check(&wav) {
+               return Err(ui::UiError::Invalid);
+            }
+            if volume < 100 && !crate::wav::scale(&mut wav, volume) {
+               return Err(ui::UiError::Invalid);
+            }
+            Some(wav)
+         },
+         None => None,
+      };
+      platform.play_sound(wav).map_err(refusal)
+   }
+
    fn toast(&mut self, text: String) {
       crate::toast(&text);
    }
@@ -2945,6 +3136,81 @@ mod tests {
       thread_send,
       written,
    };
+
+   #[test]
+   fn multipart_bodies_carry_payload_then_files_and_refuse_header_breaks() {
+      use super::{
+         UPLOADS_MOST,
+         discord_write::Upload,
+         multipart,
+      };
+      let upload = |filename: &str, content_type: &str| {
+         Upload {
+            filename:     filename.to_owned(),
+            content_type: content_type.to_owned(),
+            bytes:        b"PNG".to_vec(),
+         }
+      };
+      let body = multipart("b", Some("{}"), &[upload("a.png", "image/png")]).unwrap();
+      assert_eq!(
+         String::from_utf8(body).unwrap(),
+         "--b\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\
+          Content-Type: application/json\r\n\r\n{}\r\n\
+          --b\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"a.png\"\r\n\
+          Content-Type: image/png\r\n\r\nPNG\r\n--b--\r\n"
+      );
+      assert!(multipart("b", None, &[upload("a\".png", "image/png")]).is_none());
+      assert!(multipart("b", None, &[upload("a.png\r\nX: y", "image/png")]).is_none());
+      assert!(multipart("b", None, &[upload("../a.png", "image/png")]).is_none());
+      assert!(multipart("b", None, &[upload("a.png", "image/png; x=\"")]).is_none());
+      assert!(multipart("b", None, &[upload("", "image/png")]).is_none());
+      let many = vec![upload("a.png", "image/png"); UPLOADS_MOST + 1];
+      assert!(multipart("b", None, &many).is_none());
+      assert!(multipart("b", None, &many[..UPLOADS_MOST]).is_some());
+   }
+
+   #[test]
+   fn plugins_set_only_values_that_fit_the_setting() {
+      use super::{
+         Chosen,
+         SETTING_TEXT_MOST,
+         chosen_for,
+         settings::{
+            Choice,
+            Kind,
+            Select,
+            SwitchSpec,
+            Value,
+         },
+      };
+      let switch = Kind::Switch(SwitchSpec { default: false, holds: None });
+      let select = Kind::Select(Select {
+         options: vec![Choice { value: "a".to_owned(), label: "A".to_owned() }],
+         default: "a".to_owned(),
+      });
+      let text = |len: usize| Value::Text("x".repeat(len));
+      assert!(matches!(chosen_for(&switch, Value::Switch(true)), Some(Chosen::Switch(true))));
+      assert!(chosen_for(&switch, Value::Number(1.0)).is_none());
+      assert!(matches!(chosen_for(&select, Value::Text("a".to_owned())), Some(Chosen::Text(_))));
+      assert!(chosen_for(&select, Value::Text("b".to_owned())).is_none());
+      assert!(chosen_for(&Kind::Multiline(String::new()), text(SETTING_TEXT_MOST)).is_some());
+      assert!(chosen_for(&Kind::Text(String::new()), text(SETTING_TEXT_MOST + 1)).is_none());
+      assert!(chosen_for(&Kind::Number(0.0), Value::Number(f64::NAN)).is_none());
+      assert!(chosen_for(&Kind::Button(None), Value::Text(String::new())).is_none());
+   }
+
+   #[test]
+   fn save_names_keep_only_a_windows_file_name() {
+      use super::save_name;
+      assert_eq!(save_name("export.json").as_deref(), Some("export.json"));
+      assert_eq!(save_name("../../Windows/evil.dll").as_deref(), Some("evil.dll"));
+      assert_eq!(save_name("C:\\Users\\x\\a<b>?.txt").as_deref(), Some("ab.txt"));
+      assert_eq!(save_name(" chat log. . ").as_deref(), Some("chat log"));
+      assert_eq!(save_name("nul\u{0}\u{7}x").as_deref(), Some("nulx"));
+      assert_eq!(save_name("folder/"), None);
+      assert_eq!(save_name("..."), None);
+      assert_eq!(save_name(&"a".repeat(500)).map(|name| name.len()), Some(200));
+   }
 
    #[test]
    fn app_icons_are_capped_pngs() {

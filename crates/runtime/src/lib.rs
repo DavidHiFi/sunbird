@@ -67,6 +67,7 @@ pub mod store;
 pub mod traffic;
 pub mod update;
 pub mod wasm;
+pub mod wav;
 
 pub use platform::{
    Align,

@@ -36,9 +36,11 @@ use crate::{
          Lease,
       },
       imports::{
+         SAVE_MOST,
          icon_uri,
          next_id,
          refusal,
+         save_name,
       },
       lock,
       session::Session,
@@ -227,6 +229,31 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
          })
          .ok()?;
       rx.await.ok().flatten()
+   }
+
+   async fn save_file(
+      accessor: &Accessor<T, Self>,
+      name: String,
+      bytes: Vec<u8>,
+   ) -> Result<bool, ui::UiError> {
+      // As with `choose`, a blocking hook can't wait on the user.
+      if accessor.with(|mut access| access.get().blocking) {
+         return Err(ui::UiError::Failed);
+      }
+      let name = save_name(&name).ok_or(ui::UiError::Invalid)?;
+      if bytes.len() > SAVE_MOST {
+         return Err(ui::UiError::Invalid);
+      }
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let (tx, rx) = oneshot::channel();
+      // The dialog waits on the user, so it waits on its own thread.
+      std::thread::Builder::new()
+         .name("sunbird-wasm-save".to_owned())
+         .spawn(move || {
+            let _ = tx.send(platform.save_file(&name, &bytes).map_err(refusal));
+         })
+         .map_err(|_| ui::UiError::Failed)?;
+      rx.await.unwrap_or(Err(ui::UiError::Failed))
    }
 }
 
