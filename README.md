@@ -313,7 +313,7 @@ This fork adds a Stereo voice section to Discord's own Voice & Video settings pa
 
 The encoder settings and the limiter come from [Phoenix Stereo](https://github.com/99f9) by Zak ([99f9](https://github.com/99f9)). The Sunbird port finds the encoder in each Discord build by its code, not by fixed offsets, and turns itself off when it cannot.
 
-To pull the newest Sunbird under this work, run `scripts/halocord-update.ps1`. It rebases on upstream, rebuilds and installs.
+To pull the newest Sunbird under this work, run `scripts/halocord-update.ps1`. It merges upstream, rebuilds and installs. It builds for the channel picked in Sunbird's settings and writes that build's version to `version.txt`, so the launcher keeps this build on the prerelease channel too. Leave Sunbird's auto update off (the script turns it off): with it on, or after switching channel in Sunbird's settings, the launcher downloads Sunbird's own loader over this one until the script runs again.
 
 ## Contributors
 

@@ -12,6 +12,7 @@ use crate::{
    Found,
    index::{
       Func,
+      Funcs,
       Index,
       Isa,
       op::{
@@ -40,6 +41,20 @@ pub fn play(ix: &Index<'_>) -> Found<usize> {
       if let Some(inner) = through_thunk(ix, &thunk)
          && !found.contains(&inner)
       {
+         found.push(inner);
+      }
+   }
+   // 2.0.101321's arm64 thunk is an outlined stub that sets two arguments and
+   // jumps to the player. Other functions reach the player through it too.
+   for step in notify.steps() {
+      let Op::Call(target) = step.op else {
+         continue;
+      };
+      let Some(Op::Jump(inner)) = ix.outlined(target, 12).and_then(|stub| Some(stub.last()?.op))
+      else {
+         continue;
+      };
+      if !found.contains(&inner) && plays(ix, inner, target, Func::callers) {
          found.push(inner);
       }
    }
@@ -99,16 +114,29 @@ fn through_thunk(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
    let [inner] = calls[..] else {
       return None;
    };
-   let player = ix.func(inner).ok()?;
+   plays(ix, inner, thunk.start, Func::flat_callers).then_some(inner)
+}
+
+/// Whether `player` saves the volume and `callers` finds only `caller` and one
+/// other function.
+fn plays<'ix>(
+   ix: &'ix Index<'ix>,
+   player: usize,
+   caller: usize,
+   callers: impl Fn(&Func<'ix>) -> Funcs<'ix>,
+) -> bool {
+   let Ok(player) = ix.func(player) else {
+      return false;
+   };
    if volume(ix, &player) != Volume::Saved {
-      return None;
+      return false;
    }
-   let callers = player.flat_callers();
+   let callers = callers(&player);
    let callers = callers.iter().collect::<Vec<_>>();
    let [first, second] = callers[..] else {
-      return None;
+      return false;
    };
-   (first.start == thunk.start || second.start == thunk.start).then_some(inner)
+   first.start == caller || second.start == caller
 }
 
 /// How far into a function the player saves the volume. Build 2498's Windows
@@ -153,6 +181,10 @@ mod x86 {
             break;
          }
          let insn = decoder.decode();
+         // A thunk's size runs past its `ret` into padding cut off mid-instruction.
+         if insn.mnemonic() == Mnemonic::Ret {
+            break;
+         }
          if insn.is_invalid() {
             return Volume::Clobbered;
          }

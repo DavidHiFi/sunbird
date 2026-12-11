@@ -1270,7 +1270,7 @@ impl gateway_send::Host for Guest {
          session: self.session.clone(),
          tag,
       };
-      let Ok(id) = crate::gateway::register_send_hook(&self.plugin.name, op, handler) else {
+      let Some(id) = crate::gateway::register_send_hook(&self.plugin.name, op, handler) else {
          return Ok(Err(gateway_send::SendError::Refused));
       };
       Ok(Ok(self.table.push(GatewaySendHook { id })?))
@@ -1284,15 +1284,16 @@ impl gateway_send::HostSendHook for Guest {
    }
 }
 
-/// Runs the wasm send hooks `hooks` on `frame`, a gateway frame with opcode
-/// `op` the client is about to send.
+/// Runs the wasm send hooks `hooks` in turn on `frame`, a gateway frame with
+/// opcode `op` the client is about to send, each on the `d` the ones before it
+/// left. A gone, busy or trapped store keeps the frame.
 #[must_use]
 pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -> SendAction {
    thread_send(frame, hooks, |hook, d| {
+      let session = hook.session.upgrade()?;
       if !crate::gateway::send_hook_registered(hook.id) {
          return None;
       }
-      let session = hook.session.upgrade()?;
       session.blocking(async |accessor, exports| {
          let Some(handler) = exports.gateway_send.as_ref() else {
             return Ok(FrameVerdict::Keep);
@@ -1303,8 +1304,8 @@ pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -
 }
 
 /// `frame` after each of `hooks` in turn, where `call` runs one on the frame's
-/// `d` as the hooks before it left it, and `None` (a gone or trapped store)
-/// keeps the frame.
+/// `d` as the hooks before it left it, and `None` (a gone, busy or trapped
+/// store) keeps the frame.
 fn thread_send(
    frame: &str,
    hooks: &[WasmSend],
@@ -1318,18 +1319,13 @@ fn thread_send(
       let d = fields.get("d").map_or("null", |d| d.get()).to_owned();
       match call(hook, d) {
          Some(FrameVerdict::Drop) => return SendAction::Drop,
-         Some(FrameVerdict::Replace(d))
-            if fields.get("d").is_some_and(|current| current.get() == d) => {},
          Some(FrameVerdict::Replace(d)) => {
-            if let Ok(d) = RawValue::from_string(d) {
-               fields.insert("d".to_owned(), d);
-               changed = true;
-            } else {
-               log::warn!(
-                  "[{}] a gateway send hook's `d` is not JSON, frame kept",
-                  hook.plugin
-               );
-            }
+            let Ok(d) = RawValue::from_string(d) else {
+               log::warn!("[{}] a gateway send hook's `d` is not JSON, frame kept", hook.plugin);
+               continue;
+            };
+            changed |= fields.get("d").is_none_or(|current| current.get() != d.get());
+            fields.insert("d".to_owned(), d);
          },
          Some(FrameVerdict::Keep) | None => {},
       }
@@ -1611,12 +1607,43 @@ async fn api_bytes(
    })
 }
 
+impl From<crate::favorites::FavoritesError> for discord::FavoritesError {
+   fn from(err: crate::favorites::FavoritesError) -> Self {
+      match err {
+         crate::favorites::FavoritesError::NoSession => Self::NoSessionYet,
+         crate::favorites::FavoritesError::Network => Self::Network,
+         crate::favorites::FavoritesError::Unreadable => Self::Unreadable,
+      }
+   }
+}
+
 impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    async fn get(
       accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
       api(&owner(accessor), "GET", path, None).await
+   }
+
+   async fn favorite_gifs(
+      accessor: &Accessor<T, Self>,
+   ) -> Result<Vec<discord::FavoriteGif>, discord::FavoritesError> {
+      off_thread(&owner(accessor), || {
+         let gifs = crate::favorites::favorite_gifs()?;
+         Ok(gifs
+            .into_iter()
+            .map(|gif| {
+               discord::FavoriteGif {
+                  url:    gif.url,
+                  src:    gif.src,
+                  width:  gif.width,
+                  height: gif.height,
+               }
+            })
+            .collect())
+      })
+      .await
+      .ok_or(discord::FavoritesError::Network)?
    }
 }
 

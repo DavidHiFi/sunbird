@@ -169,6 +169,11 @@ pub fn available() -> bool {
    LAYOUT.get().is_some()
 }
 
+/// The composer render's Window argument index, its Context the next.
+pub fn composer_window() -> Option<usize> {
+   LAYOUT.get().map(|layout| layout.view.composer_window)
+}
+
 fn queue() -> MutexGuard<'static, Queue> {
    QUEUE
       .get_or_init(Mutex::default)

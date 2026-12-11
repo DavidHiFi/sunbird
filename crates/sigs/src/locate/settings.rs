@@ -51,23 +51,23 @@ pub struct SettingsLabel {
 /// builds place them apart, and Linux builds after 2233 drop `DESKTOP_`.
 /// Development builds (2.0.100825) name the page `Phoenix Dev`, id
 /// `DESKTOP_PHOENIX_DEV`, while Windows and macOS System page names carry a
-/// plain `PhoenixPHOENIX` that only lacks Language & Time.
+/// plain `PhoenixPHOENIX` that only lacks Language & Time. Stable 2.0.101321
+/// names both a `Phoenix` page and the last gated one, `Phoenix Dev`, which
+/// is the page the visibility guard shows.
 pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
    const NAME: &[u8] = b"Phoenix";
    const DEV: &[u8] = b" Dev";
    const ID: &[u8] = b"PHOENIX";
    const PREFIX: &[u8] = b"DESKTOP_";
+   const ID_DEV: &[u8] = b"_DEV";
    const SIBLING: &[u8] = b"LANGUAGE_AND_TIME";
 
+   let dev_name = |name: usize| ix.image.read(name + NAME.len(), DEV.len()) == Some(DEV);
    let names_page = |name: usize| {
-      let after = name + NAME.len();
-      let after = if ix.image.read(after, DEV.len()) == Some(DEV) {
-         after + DEV.len()
-      } else {
-         after
-      };
+      let after = name + NAME.len() + if dev_name(name) { DEV.len() } else { 0 };
       ix.image.read(name, NAME.len()) == Some(NAME) && !continues_prose(ix, after)
    };
+   let dev_id = |suffix: usize| ix.image.read(suffix + ID.len(), ID_DEV.len()) == Some(ID_DEV);
    let mut found = Vec::new();
    for suffix in ix.text(ID) {
       let prefixed = suffix
@@ -82,10 +82,15 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
             {
                continue;
             }
-            let names = loads.into_iter().filter(|&name| names_page(name));
+            let names = loads
+               .into_iter()
+               .filter(|&name| names_page(name) && dev_name(name) == dev_id(suffix));
             found.extend(names.map(|name| (name, id, suffix, func.start)));
          }
       }
+   }
+   if found.iter().any(|&(name, ..)| dev_name(name)) {
+      found.retain(|&(name, ..)| dev_name(name));
    }
    let (name, id, suffix, func) = only(found, "settings label loader")?;
    Ok(SettingsLabel {
@@ -105,52 +110,66 @@ fn continues_prose(ix: &Index<'_>, at: usize) -> bool {
       .is_some_and(|byte| byte[0] == b' ' || byte[0].is_ascii_lowercase())
 }
 
-/// A `cmp page - 9, 15` that sends pages outside 9 to 24 to "visible".
+/// A `cmp page - 9, span` that sends pages outside 9 to `9 + span` to
+/// "visible".
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VisibilityGuard {
-   pub cmp: usize,
-   pub len: u8,
+   pub cmp:  usize,
+   pub len:  u8,
+   /// 15 up to 2.0.100825, 16 on 2.0.101321, which added a page before it.
+   pub span: u8,
 }
 
 impl VisibilityGuard {
+   /// The last flag-gated page, Phoenix's own, which the lowered guard shows.
+   #[must_use]
+   pub const fn page(&self) -> u8 {
+      FIRST_GATED + self.span
+   }
+
    /// The x86-64 `cmp r32, imm8` immediate byte.
    #[must_use]
    pub const fn imm8(&self) -> usize {
       self.cmp + self.len as usize - 1
    }
 
-   /// `cmp wN, #0xe`, written over the arm64 guard's `cmp wN, #0xf`.
+   /// The arm64 guard's `cmp wN, #span`, with `span - 1`.
    #[must_use]
-   pub const fn lowered(cmp: u32) -> u32 {
-      (cmp & !(0xFFF << 10)) | (0xE << 10)
+   pub const fn lowered(&self, cmp: u32) -> u32 {
+      (cmp & !(0xFFF << 10)) | ((self.span as u32 - 1) << 10)
    }
 }
 
+const FIRST_GATED: u8 = 9;
+
 /// Every copy of `is_page_visible`'s page-range guard, which the runtime
-/// lowers so page 24 is always shown.
+/// lowers so the last gated page is always shown.
 ///
-/// Pages 9 to 24 switch on flags through a jump table and the rest are
-/// visible, so each copy has `page - 9`, a compare with 15, a branch, and soon
-/// after the table's address. Builds before 2.0.3 open with it; 2.0.3 first
-/// tests a new flag and handles a few pages, about 20 instructions in.
+/// Pages 9 to `9 + span` switch on flags through a jump table and the rest
+/// are visible, so each copy has `page - 9`, a compare with the span, a
+/// branch, and soon after the table's address. Builds before 2.0.3 open with
+/// it; 2.0.3 first tests a new flag and handles a few pages, about 20
+/// instructions in.
 pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
    const HEAD: usize = 32;
    const OPENS: usize = 24;
    const TABLE: usize = 8;
    // macOS's `push rbp; mov rbp, rsp`.
    const FRAME: usize = 2;
+   const SPANS: std::ops::RangeInclusive<u64> = 12..=24;
 
    let guard = |head: &[Step]| {
       (1..OPENS.min(head.len().saturating_sub(1))).find_map(|at| {
-         let Op::Cmp { reg, value: 15 } = head[at].op else {
+         let Op::Cmp { reg, value } = head[at].op else {
             return None;
          };
+         let span = u8::try_from(value).ok().filter(|_| SPANS.contains(&value))?;
          let table = head[at + 2..head.len().min(at + 2 + TABLE)]
             .iter()
             .any(|step| matches!(step.op, Op::Addr { .. }));
          // arm64 2.0.3 sets a flag between the subtract and the compare.
          let subtracted = (at.saturating_sub(2)..at).rev().any(|from| {
-            subtracts(ix, &head[from]) == Some((reg, 9))
+            subtracts(ix, &head[from]) == Some((reg, u64::from(FIRST_GATED)))
                && head[from + 1..at]
                   .iter()
                   .all(|step| step.writes & 1 << reg == 0)
@@ -159,18 +178,19 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
             VisibilityGuard {
                cmp: head[at].at,
                len: head[at].len,
+               span,
             },
          )
       })
    };
-   // A compare with 15 among the first instructions rejects nearly every function cheaply.
+   // A compare with a span among the first instructions rejects nearly every function cheaply.
    let found = ix
       .heads(FRAME + OPENS, |head| {
          head[x86_frame(ix, head)..]
             .iter()
             .take(OPENS)
             .skip(1)
-            .any(|step| matches!(step.op, Op::Cmp { value: 15, .. }))
+            .any(|step| matches!(step.op, Op::Cmp { value, .. } if SPANS.contains(&value)))
       })
       .into_iter()
       .filter_map(|func| {
@@ -178,6 +198,9 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
          guard(&head[x86_frame(ix, &head)..])
       })
       .collect::<Vec<_>>();
+   if found.iter().any(|guard| guard.span != found[0].span) {
+      return Err(format!("settings visibility guards disagree on the span: {found:x?}"));
+   }
    match found.len() {
       1..=4 => Ok(found),
       count => Err(format!("settings visibility guard matched {count} times")),

@@ -23,6 +23,7 @@ use std::{
    time::Duration,
 };
 
+use phoenix_hook::image::Image;
 use phoenix_runtime::{
    ComposerText,
    Platform,
@@ -35,17 +36,25 @@ use phoenix_sigs::locate::gpui::composer_input::{
 
 use crate::{
    Desktop,
+   gpui::RawAnyElement,
    located,
 };
 
 thread_local! {
    pub(super) static FIELD_DRAWN: Cell<bool> = const { Cell::new(false) };
+   /// Whether this thread is inside the message box's own render.
+   static IN_FIELD: Cell<bool> = const { Cell::new(false) };
    /// Whether the bar drew its suggestion list, which takes Enter.
    #[cfg(any(x86_desktop, target_os = "macos"))]
    pub(super) static LIST_DRAWN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The message box render's arguments match the button row's: pane, channel,
+/// one more, Window and Context, with the element returned through its slot.
+type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> RawAnyElement;
+
 static INPUT: OnceLock<ComposerInput> = OnceLock::new();
+static ORIG_FIELD: OnceLock<RenderFn> = OnceLock::new();
 /// Where the editor's state keeps its text and selection.
 static TEXT: OnceLock<composer_input::ComposerText> = OnceLock::new();
 /// The text and selection of the message box drawn last, with its channel.
@@ -65,13 +74,8 @@ struct Edit {
    done:    mpsc::Sender<()>,
 }
 
-pub(super) fn install(ix: &located::LazyIndex<'_>) {
-   match located::COMPOSER_INPUT.get(ix) {
-      Ok(input) => {
-         let _ = INPUT.set(input);
-      },
-      Err(err) => log::warn!("composer insertion: {err}"),
-   }
+pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+   install_input(image, ix);
    match located::COMPOSER_TEXT.get(ix) {
       Ok(text) => {
          let _ = TEXT.set(text);
@@ -80,6 +84,70 @@ pub(super) fn install(ix: &located::LazyIndex<'_>) {
    }
    #[cfg(windows)]
    phoenix_ui_desktop::set_paste_handler(paste);
+}
+
+fn install_input(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+   let input = match located::COMPOSER_INPUT.get(ix) {
+      Ok(input) => input,
+      Err(err) => {
+         log::warn!("composer insertion: {err}");
+         return;
+      },
+   };
+   if let Some(field) = input.field {
+      // SAFETY: runs from `prepare` before Discord's threads, and the
+      // locator checked the render's Window and Context slots.
+      let Some(orig) = (unsafe {
+         crate::hook::<RenderFn>(
+            image,
+            field,
+            field_detour as *const () as usize,
+            "composer insertion: message box hook failed",
+         )
+      }) else {
+         return;
+      };
+      let _ = ORIG_FIELD.set(orig);
+   }
+   let _ = INPUT.set(input);
+}
+
+/// Whether the message box is drawn inside its own render, which the button
+/// row's render then leaves to [`field_detour`].
+pub(super) fn in_field() -> bool {
+   IN_FIELD.get()
+}
+
+/// Whether the button row's render draws the message box with its channel.
+pub(super) fn bar_draws_field() -> bool {
+   INPUT.get().is_some_and(|input| input.field.is_none())
+}
+
+unsafe extern "C" fn field_detour(
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+) -> RawAnyElement {
+   let orig = *ORIG_FIELD
+      .get()
+      .expect("the detour only runs once ORIG_FIELD is set");
+   let in_field = IN_FIELD.replace(true);
+   let previous_field = FIELD_DRAWN.replace(false);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   let previous_list = LIST_DRAWN.replace(false);
+   // SAFETY: forwards every argument to the render.
+   let out = unsafe { orig(a0, a1, a2, a3, a4) };
+   IN_FIELD.set(in_field);
+   if FIELD_DRAWN.replace(previous_field) {
+      // SAFETY: the render has released its child borrows. Its pane,
+      // Window and Context stay live until this detour returns.
+      unsafe { apply(a0, a1, a3, a4) };
+   }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   LIST_DRAWN.set(previous_list);
+   out
 }
 
 /// How long Ctrl+V waits for the paste hooks before Discord pastes as usual.

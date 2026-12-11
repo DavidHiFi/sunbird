@@ -94,6 +94,7 @@ const BUILTIN_ANCHORS: [(&[u8], &[u8]); 2] = [
 const NAME_REACH: usize = 0x40;
 const MAX_ENTRY: usize = 0x100;
 const MAX_NAME: usize = 32;
+const MAX_SHIM: usize = 0x100;
 const MAX_KEY: usize = 128;
 const MAX_TEXT: usize = 256;
 const MAX_OPTIONS: usize = 25;
@@ -135,6 +136,8 @@ pub struct BuiltinTable {
    /// `/shrug`'s entry, which every channel lists.
    pub shrug:   usize,
    pub names:   Vec<String>,
+   /// Other copies of the table, which 101321's name lookup reads.
+   pub copies:  Vec<usize>,
 }
 
 /// The table in `state-core/src/builtin_commands.rs`, each entry holding its
@@ -148,10 +151,74 @@ pub struct BuiltinTable {
 /// Two anchors give the name's distance and the stride; an entry starts where
 /// most of them are loaded.
 pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
-   let anchors = BUILTIN_ANCHORS.map(|(name, key)| builtin_entry(ix, name, key));
-   let [Some((shrug, name_at)), Some((tableflip, tableflip_name_at))] = anchors else {
-      return Err(format!("built-in command anchors: {anchors:x?}"));
-   };
+   let [shrugs, tableflips] = BUILTIN_ANCHORS.map(|(name, key)| builtin_entry(ix, name, key));
+   if shrugs.is_empty() || tableflips.is_empty() {
+      return Err(format!("built-in command anchors: {:x?}", [shrugs, tableflips]));
+   }
+   // 101321 keeps two copies of the table, and getBuiltInCommands reads one of them.
+   let mut tables = Vec::new();
+   let mut why = None;
+   for &shrug in &shrugs {
+      for &tableflip in &tableflips {
+         match table_from(ix, shrug, tableflip) {
+            Ok(table) => tables.push(table),
+            Err(err) => why = Some(err),
+         }
+      }
+   }
+   // arm64 loads a copy's start once and walks it, so a copy no code loads entry by entry takes
+   // the layout of the one that is.
+   if let Some(first) = tables.first().cloned()
+      && let Ok(name_at) = isize::try_from(first.name_at)
+      && let Ok(key_at) = isize::try_from(first.key_at)
+   {
+      for &(key, _) in &shrugs {
+         let Some(shrug) = key.checked_sub(first.key_at) else {
+            continue;
+         };
+         let Some(table) = shrug.checked_sub(first.shrug - first.table) else {
+            continue;
+         };
+         let names = (0..first.count)
+            .map(|at| {
+               builtin_name(ix, table + first.key_at + at * first.stride, name_at - key_at)
+            })
+            .collect::<Option<Vec<_>>>();
+         if tables.iter().all(|known| known.table != table)
+            && names.as_ref() == Some(&first.names)
+         {
+            tables.push(BuiltinTable {
+               table,
+               shrug,
+               ..first.clone()
+            });
+         }
+      }
+   }
+   let built = tables.len();
+   let (read, unread): (Vec<_>, Vec<_>) = tables
+      .into_iter()
+      .partition(|table| built == 1 || listing(ix, table).is_ok());
+   match <[_; 1]>::try_from(read) {
+      Ok([mut table]) => {
+         table.copies = unread.iter().map(|copy| copy.table).collect();
+         Ok(table)
+      },
+      Err(_) if built == 0 => Err(why.unwrap_or_default()),
+      Err(read) => {
+         Err(format!(
+            "getBuiltInCommands reads {} of {built} built-in command tables",
+            read.len()
+         ))
+      },
+   }
+}
+
+fn table_from(
+   ix: &Index<'_>,
+   (shrug, name_at): (usize, isize),
+   (tableflip, tableflip_name_at): (usize, isize),
+) -> Found<BuiltinTable> {
    if name_at != tableflip_name_at {
       return Err(format!(
          "built-in command names sit at {name_at:#x} and {tableflip_name_at:#x} from their keys"
@@ -227,6 +294,7 @@ pub fn builtin_table(ix: &Index<'_>) -> Found<BuiltinTable> {
       key_at,
       shrug,
       names,
+      copies: Vec::new(),
    })
 }
 
@@ -336,11 +404,8 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
          .last()
          .ok_or("getBuiltInCommands calls nothing")?,
    )?;
-   let source = ix.source("state-core/src/builtin_commands.rs");
    let collected = collect.calls();
-   let convert = source
-      .filter(|func| collected.contains(&func.start))
-      .one("built-in command convert")?;
+   let convert = ix.func(convert_of(ix, &collect).ok_or("no built-in command convert")?)?;
    let matcher = ix
       .loaders(table.table..table.table + 1)
       .filter(|func| func.start != listing.start && func.calls().contains(&convert.start))
@@ -376,11 +441,6 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
 /// which converts entries through `builtin_commands.rs`. 2498's listing carries
 /// no `getBuiltInCommands` name.
 fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {
-   let converts = ix
-      .source("state-core/src/builtin_commands.rs")
-      .iter()
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
    let loaders = ix.loaders(table.table..table.table + 1);
    let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
    loaders
@@ -389,10 +449,40 @@ fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {
             !starts.contains(&collect)
                && ix
                   .func(collect)
-                  .is_ok_and(|collect| collect.calls().iter().any(|call| converts.contains(call)))
+                  .is_ok_and(|collect| convert_of(ix, &collect).is_some())
          })
       })
       .one("getBuiltInCommands")
+}
+
+/// The one `builtin_commands.rs` function `collect` calls, directly or, from 101321 on Windows,
+/// through a small shim.
+fn convert_of(ix: &Index<'_>, collect: &Func<'_>) -> Option<usize> {
+   let converts = ix
+      .source("state-core/src/builtin_commands.rs")
+      .iter()
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let calls = collect.calls();
+   let direct = calls
+      .iter()
+      .copied()
+      .filter(|call| converts.contains(call))
+      .collect::<Vec<_>>();
+   let found = if direct.is_empty() {
+      calls
+         .iter()
+         .filter_map(|&call| ix.func(call).ok().filter(|shim| shim.size() <= MAX_SHIM))
+         .flat_map(|shim| shim.calls())
+         .filter(|call| converts.contains(call))
+         .collect()
+   } else {
+      direct
+   };
+   match dedup(found).as_slice() {
+      [convert] => Some(*convert),
+      _ => None,
+   }
 }
 
 /// Where a command keeps its id: the matcher's callers load the id's pointer
@@ -531,11 +621,11 @@ fn slot_in_x8(ix: &Index<'_>, func: &Func<'_>) -> bool {
    false
 }
 
-/// The slot of `key`'s `&str` in the entry whose name is `name`, and how far
+/// The slot of `key`'s `&str` in each entry whose name is `name`, and how far
 /// the name's `&str` sits from it.
-fn builtin_entry(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Option<(usize, isize)> {
+fn builtin_entry(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Vec<(usize, isize)> {
    let width = ix.image.pointer_width;
-   let found = ix
+   let mut found = ix
       .image
       .find_data(key)
       .into_iter()
@@ -555,10 +645,9 @@ fn builtin_entry(ix: &Index<'_>, name: &[u8], key: &[u8]) -> Option<(usize, isiz
             .map(|offset| (slot, offset))
       })
       .collect::<Vec<_>>();
-   match found.as_slice() {
-      [one] => Some(*one),
-      _ => None,
-   }
+   found.sort_unstable();
+   found.dedup();
+   found
 }
 
 /// The command name of the entry whose key's `&str` is at `key`, if it has a
@@ -617,6 +706,70 @@ fn entries(ix: &Index<'_>, name: &[u8]) -> Vec<usize> {
       .filter_map(|row| ix.image.read_usize(row + 16))
       .filter(|&entry| ix.function(entry).is_some_and(|func| func.start == entry))
       .collect()
+}
+
+/// A snake case name of `len` bytes at the address in `slot`, as the command
+/// tables and serde's variant lists hold them.
+fn name_at<'a>(ix: &Index<'a>, slot: usize) -> Option<&'a str> {
+   let len = ix.image.read_usize(slot + 8)?;
+   if len == 0 || len > MAX_KEY {
+      return None;
+   }
+   let name = str::from_utf8(ix.image.read(ix.image.read_usize(slot)?, len)?).ok()?;
+   name
+      .bytes()
+      .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+      .then_some(name)
+}
+
+/// The name of every command the runner takes, sorted.
+///
+/// Each module's commands are `{name, len, fn}` rows in a table of its own,
+/// so every such row in the image's data counts, and other tables of that
+/// shape add names no command has. The session's own commands
+/// (`list_guilds`, `select_channel`) are an enum instead, whose variant list
+/// is the `{name, len}` run around `list_guilds`.
+pub fn names<'a>(ix: &Index<'a>) -> Found<Vec<&'a str>> {
+   let rows = ix
+      .image
+      .segments
+      .iter()
+      .filter(|segment| !segment.executable)
+      .flat_map(|segment| {
+         (segment.addr.next_multiple_of(8)..segment.addr + segment.bytes.len()).step_by(8)
+      })
+      .filter_map(|row| {
+         let name = name_at(ix, row)?;
+         let entry = ix.image.read_usize(row + 16)?;
+         ix.function(entry)
+            .is_some_and(|func| func.start == entry)
+            .then_some(name)
+      });
+
+   let session = "list_guilds";
+   let variants = ix
+      .image
+      .find_data(session.as_bytes())
+      .into_iter()
+      .flat_map(|at| ix.image.pointers_to(at))
+      .filter(|&slot| name_at(ix, slot) == Some(session))
+      .flat_map(|slot| {
+         let before = (1..)
+            .map_while(move |back| slot.checked_sub(back * 16))
+            .map_while(|slot| name_at(ix, slot));
+         let after = (0..).map_while(move |ahead| name_at(ix, slot + ahead * 16));
+         before.chain(after)
+      });
+
+   let mut names = rows.chain(variants).collect::<Vec<&str>>();
+   names.sort_unstable();
+   names.dedup();
+   for needed in [session, "get_pending_reply"] {
+      if !names.contains(&needed) {
+         return Err(format!("no command named {needed}"));
+      }
+   }
+   Ok(names)
 }
 
 /// The store function `entry`'s future calls with the client.
@@ -1048,10 +1201,15 @@ pub fn builtin_lookup(
       .func(run.execute.func)?
       .callers()
       .one("built-in command resolver")?;
-   let end = table.table + table.count * table.stride;
+   let size = table.count * table.stride;
+   let starts = std::iter::once(table.table)
+      .chain(table.copies.iter().copied())
+      .collect::<Vec<_>>();
    let entries = |func: &Func<'_>| {
       let loaded = func.loads().into_iter().filter(|&at| {
-         (table.table..end).contains(&at) && (at - table.table).is_multiple_of(table.stride)
+         starts.iter().any(|&start| {
+            (start..start + size).contains(&at) && (at - start).is_multiple_of(table.stride)
+         })
       });
       dedup(loaded.collect()).len()
    };
@@ -1079,6 +1237,9 @@ pub fn builtin_lookup(
 const SLASH_UI: &[u8] = b"slash_ui";
 const COMMAND_USED: &[u8] = b"application_command_used";
 const USED_ARITY: usize = 6;
+/// How many of an analytics event's vtable methods may return its name.
+const EVENT_METHODS: usize = 4;
+const NAMER_SIZE: usize = 32;
 
 /// The tracker `used(ui, flag, &command, location, len, extra)` the analytics
 /// report a run built-in through. It only borrows what it takes, so a detour
@@ -1120,8 +1281,22 @@ pub fn builtin_analytics(ix: &Index<'_>, lookup: &BuiltinLookup) -> Found<Callee
       .text(COMMAND_USED)
       .into_iter()
       .collect::<std::collections::HashSet<_>>();
+   // 101321 names the event through a method of the event's vtable, which `used` loads. The
+   // method returns the name's `&str` and is a leaf Windows' unwind table leaves out.
+   let names_it = |method: usize| {
+      crate::index::op::decode_head(ix.image, ix.isa, method, method + NAMER_SIZE, 4)
+         .iter()
+         .any(|step| matches!(step.op, Op::Addr { target, .. } if names.contains(&target)))
+   };
+   let named_by = |vtable: usize| {
+      (3..3 + EVENT_METHODS).any(|slot| {
+         ix.image
+            .read_usize(vtable + slot * ix.image.pointer_width)
+            .is_some_and(|method| ix.image.is_code(method) && names_it(method))
+      })
+   };
    if !reaches(ix, used, TRACKER, 3, |func| {
-      func.loads().iter().any(|at| names.contains(at))
+      func.loads().iter().any(|&at| names.contains(&at) || named_by(at))
    }) {
       return Err(format!("{used:#x} sends no application_command_used"));
    }

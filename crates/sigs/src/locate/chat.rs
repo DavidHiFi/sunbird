@@ -189,7 +189,11 @@ fn item_id(ix: &Index<'_>, builder: &Func<'_>, at: usize) -> Option<Vec<u8>> {
       };
       match step.op {
          Op::Jump(target) if (builder.start..builder.end).contains(&target) => {
-            next = steps.iter().position(|step| step.at == target)?;
+            // 101321 macOS arm64's flat walk lacks the shared tail, and the id comes before it.
+            let Some(tail) = steps.iter().position(|step| step.at == target) else {
+               break;
+            };
+            next = tail;
          },
          _ => {
             path.push(*step);

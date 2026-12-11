@@ -57,10 +57,12 @@ pub enum Target {
    Member,
    /// After the author's name in a message header.
    Author,
+   /// The expression sheet's search row, shown only on its GIFs tab.
+   GifPicker,
 }
 
 impl Target {
-   pub const ALL: [Self; 10] = [
+   pub const ALL: [Self; 11] = [
       Self::Header,
       Self::Composer,
       Self::Content,
@@ -71,6 +73,7 @@ impl Target {
       Self::TabPage,
       Self::Member,
       Self::Author,
+      Self::GifPicker,
    ];
 
    /// The target whose contributions this one draws.
@@ -94,6 +97,7 @@ impl Target {
                || aids::snowflake(aid, aids::DM_ROW_PREFIX).is_some()
          },
          Self::Author => matches!(message_part(aid), Some((MessagePart::Author, _))),
+         Self::GifPicker => aid == aids::EXPRESSION_SEARCH,
       }
    }
 
@@ -172,6 +176,13 @@ impl Target {
             after(mirror, member_name(mirror, id)?.0, place)
          },
          Self::Author => after(mirror, id, Place::Message(message_part(aid)?.1.to_owned())),
+         Self::GifPicker => {
+            Some(Placement {
+               parent: mirror.parent(mirror.parent(id)?)?,
+               before: None,
+               place:  Place::Screen,
+            })
+         },
       }
    }
 
@@ -529,7 +540,9 @@ impl Templates {
       outcome: &impl Fn(&Contribution) -> Option<Outcome>,
    ) -> Vec<Draft> {
       match target {
-         Target::Header => Self::icon_buttons(self.header.as_ref(), contributions, place),
+         Target::Header | Target::GifPicker => {
+            Self::icon_buttons(self.header.as_ref(), contributions, place)
+         },
          Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
          Target::Content | Target::Timestamp => {
             contributions

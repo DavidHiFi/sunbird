@@ -13,7 +13,7 @@ use phoenix_sigs::locate::{
    profile_roles,
 };
 
-static PATCHES: OnceLock<[CodePatch; 2]> = OnceLock::new();
+static PATCHES: OnceLock<Vec<CodePatch>> = OnceLock::new();
 /// Plugins holding the patches in.
 static HOLDERS: Mutex<usize> = Mutex::new(0);
 
@@ -62,7 +62,7 @@ fn write(patches: &[CodePatch], on: bool) -> bool {
    };
    // SAFETY: each patch is one x86 byte, two bytes inside an aligned word, or
    // one aligned arm64 instruction, so a thread runs the old or the new
-   // instruction whole. A popout drawn between the two writes shows every role
+   // instruction whole. A popout drawn between the writes shows every role
    // with the toggle still under them.
    unsafe { apply_all(&state.image, patches, on) }
       .inspect_err(|err| log::error!("profile roles: {err}"))
