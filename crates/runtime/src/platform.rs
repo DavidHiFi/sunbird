@@ -754,6 +754,25 @@ pub trait Platform: Sync {
       Err(DiscordError::NoCommands)
    }
 
+   /// [`Self::discord`] as the signed-in account `account` (a user id), and
+   /// never as another.
+   fn discord_as(
+      &self,
+      _account: &str,
+      _method: &str,
+      _path: &str,
+      _headers: Vec<(String, String)>,
+      _body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      Err(DiscordError::NoSession)
+   }
+
+   /// [`Self::command`] on the client of the signed-in account `account`, and
+   /// never another's.
+   fn command_as(&self, _account: &str, _name: &str, _request: &str) -> Result<String, DiscordError> {
+      Err(DiscordError::NoCommands)
+   }
+
    /// The account in front, on a platform that keeps several signed in at
    /// once. Plugin hooks ask from Discord's own threads, so it reads only
    /// what the platform already holds and never calls into Discord.

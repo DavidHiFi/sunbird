@@ -116,6 +116,8 @@ pub enum Error {
    Timeout,
    /// The reply is not UTF-8.
    Reply,
+   /// No client is signed in as the account asked for.
+   NoAccount,
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -448,6 +450,23 @@ fn unavailable() -> Error {
 fn deadline_within(wait: Duration) -> Instant {
    let own = Instant::now() + wait;
    phoenix_runtime::discord::command_deadline().map_or(own, |deadline| deadline.min(own))
+}
+
+/// Runs `request` on the client signed in as `user`, and never another's.
+pub fn run_as(user: &str, request: &str) -> Result<String, Error> {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   let theirs = |arc: &usize| user_of(*arc).as_deref() == Some(user);
+   // The main client when it is that account's, else its newest: a sign-out and back in makes
+   // a new client, and the old one stays kept.
+   let arc = main_client(&kept)
+      .filter(theirs)
+      .or_else(|| kept.iter().rev().copied().find(theirs))
+      .ok_or(Error::NoAccount)?;
+   let reply = run_on(arc, request)?;
+   if let Some(channel) = reply_invalidation(request, &reply) {
+      invalidate_reply(arc, channel);
+   }
+   Ok(reply)
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]

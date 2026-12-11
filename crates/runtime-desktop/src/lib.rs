@@ -812,36 +812,22 @@ impl Platform for Desktop {
    }
 
    fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
-      client_commands::run(request).map_err(|err| {
-         match err {
-            client_commands::Error::Unavailable => DiscordError::NoCommands,
-            client_commands::Error::Pending => {
-               DiscordError::CommandPending {
-                  name: name.to_owned(),
-               }
-            },
-            // A blocking hook's commands get far less than the usual timeout.
-            client_commands::Error::Timeout
-               if phoenix_runtime::discord::command_deadline().is_some() =>
-            {
-               DiscordError::Command {
-                  name:    name.to_owned(),
-                  message: "no answer in the time a blocking hook allows".to_owned(),
-               }
-            },
-            client_commands::Error::Timeout => {
-               DiscordError::Timeout {
-                  path: name.to_owned(),
-               }
-            },
-            client_commands::Error::Reply => {
-               DiscordError::Command {
-                  name:    name.to_owned(),
-                  message: "the reply is not UTF-8".to_owned(),
-               }
-            },
-         }
-      })
+      client_commands::run(request).map_err(|err| command_error(name, &err))
+   }
+
+   fn command_as(&self, account: &str, name: &str, request: &str) -> Result<String, DiscordError> {
+      client_commands::run_as(account, request).map_err(|err| command_error(name, &err))
+   }
+
+   fn discord_as(
+      &self,
+      account: &str,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      discord::send_as(account, method, path, headers, body)
    }
 
    fn front_account(&self) -> FrontAccount {
@@ -2139,6 +2125,42 @@ fn install_update(
          failed_plugins.join("; ")
       )
    })
+}
+
+/// A command's failure as plugins see it.
+fn command_error(name: &str, err: &client_commands::Error) -> DiscordError {
+   match err {
+      client_commands::Error::Unavailable => DiscordError::NoCommands,
+      client_commands::Error::Pending => {
+         DiscordError::CommandPending {
+            name: name.to_owned(),
+         }
+      },
+      // A blocking hook's commands get far less than the usual timeout.
+      client_commands::Error::Timeout if phoenix_runtime::discord::command_deadline().is_some() => {
+         DiscordError::Command {
+            name:    name.to_owned(),
+            message: "no answer in the time a blocking hook allows".to_owned(),
+         }
+      },
+      client_commands::Error::Timeout => {
+         DiscordError::Timeout {
+            path: name.to_owned(),
+         }
+      },
+      client_commands::Error::Reply => {
+         DiscordError::Command {
+            name:    name.to_owned(),
+            message: "the reply is not UTF-8".to_owned(),
+         }
+      },
+      client_commands::Error::NoAccount => {
+         DiscordError::Command {
+            name:    name.to_owned(),
+            message: "that account is not signed in here".to_owned(),
+         }
+      },
+   }
 }
 
 /// Runs the JSON command in `body` for the debug shell's `POST /commands`.

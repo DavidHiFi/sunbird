@@ -103,6 +103,16 @@ pub fn command_deadline() -> Option<Instant> {
 /// libdiscord's named command `name` with `args` (a JSON object), through
 /// the client's own command runner. Returns the command's `ok` value as JSON.
 pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
+   run_command(None, name, args)
+}
+
+/// [`command`] on the client of the signed-in account `account` (a user id),
+/// and never another's.
+pub fn command_as(account: &str, name: &str, args: &str) -> Result<String, DiscordError> {
+   run_command(Some(account), name, args)
+}
+
+fn run_command(account: Option<&str>, name: &str, args: &str) -> Result<String, DiscordError> {
    #[derive(serde::Deserialize)]
    #[serde(untagged)]
    enum Reply {
@@ -118,9 +128,12 @@ pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
    let mut request = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(args)
       .map_err(|err| failed(format!("arguments are not a JSON object: {err}")))?;
    request.insert("type".to_owned(), name.into());
-   let reply = crate::platform()
-      .ok_or(DiscordError::NotStarted)?
-      .command(name, &serde_json::Value::Object(request).to_string())?;
+   let platform = crate::platform().ok_or(DiscordError::NotStarted)?;
+   let request = serde_json::Value::Object(request).to_string();
+   let reply = match account {
+      Some(account) => platform.command_as(account, name, &request)?,
+      None => platform.command(name, &request)?,
+   };
    match serde_json::from_str::<Reply>(&reply) {
       Ok(Reply::Ok { ok }) => Ok(ok.to_string()),
       Ok(Reply::Err { error }) => Err(failed(error)),
