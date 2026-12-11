@@ -66,6 +66,79 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
    }
 }
 
+/// The open list of every plugin, rebuilt after each switch on it.
+static LIST_PAGE: Mutex<Option<u64>> = Mutex::new(None);
+
+/// Opens a page listing every plugin with a switch to turn it on or off, and
+/// a button to each switched-on plugin's settings.
+pub(super) fn open_list() {
+   if !supports_accessories() {
+      log::warn!("desktop plugin list: GPUI text elements unavailable, not opening it");
+      return;
+   }
+   let id = crate::modal::open_page(list());
+   *LIST_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
+}
+
+fn list() -> PageModalSpec {
+   let plugins = phoenix_runtime::plugins();
+   let on = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+   let mut pages = Vec::new();
+   let mut switches = Vec::new();
+   for plugin in &plugins {
+      if plugin.state.is_on() && !plugin.settings.is_empty() {
+         let owned = plugin.name.clone();
+         pages.push(page_button(&plugin.name, false, move || {
+            open(&owned, ptr::null_mut(), ptr::null_mut());
+         }));
+      }
+      let owned = plugin.name.clone();
+      switches.push(ModalSection::Switch {
+         id:          format!("sunbird-plugin-list:{}", plugin.name),
+         label:       plugin.name.clone(),
+         description: plugin.header.description.clone(),
+         checked:     plugin.state.is_on(),
+         on_toggle:   Arc::new(move |on| {
+            phoenix_runtime::set_enabled(&owned, on);
+            refresh_list();
+         }),
+      });
+   }
+   let mut sections = vec![ModalSection::Text {
+      title: None,
+      text:  format!("{on} of {} plugins are on.", plugins.len()),
+   }];
+   if !pages.is_empty() {
+      sections.push(ModalSection::Buttons {
+         title:   Some("Settings".to_owned()),
+         buttons: pages,
+      });
+   }
+   sections.extend(switches);
+   PageModalSpec {
+      title: "Sunbird plugins".to_owned(),
+      sections,
+   }
+}
+
+/// Shows the plugin list again after a switch on it, unless it was closed.
+fn refresh_list() {
+   let mut open = LIST_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(id) = *open
+      && !crate::modal::replace_page(id, list())
+   {
+      *open = None;
+   }
+   drop(open);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[
+      crate::redraw::Target::Settings,
+      crate::redraw::Target::Overlays,
+   ]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   crate::modal::force_redraw();
+}
+
 /// The open plugin page's id, if it is `name`'s. A press handled after
 /// another plugin's page opened must leave that page alone.
 fn page_id(name: &str) -> Option<u64> {

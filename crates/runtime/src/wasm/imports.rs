@@ -833,6 +833,15 @@ fn app_icon_png(png: &[u8]) -> bool {
    png.len() <= APP_ICON_MOST && png.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
+/// The longest plugin name `open-sunbird-settings` takes, in bytes.
+const PLUGIN_NAME_MOST: usize = 128;
+
+/// Whether `name` could be a plugin's: not blank, not too long, and free of
+/// control characters.
+fn plugin_name(name: &str) -> bool {
+   !name.trim().is_empty() && name.len() <= PLUGIN_NAME_MOST && !name.chars().any(char::is_control)
+}
+
 /// Discord sends a presence's activities uncapped; plugins get this many.
 const PRESENCE_ACTIVITIES: usize = 16;
 
@@ -3005,6 +3014,16 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn open_sunbird_settings(&mut self, plugin: Option<String>) -> Result<(), ui::UiError> {
+      if plugin.as_deref().is_some_and(|name| !plugin_name(name)) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_sunbird_settings(plugin.as_deref())
+         .map_err(refusal)
+   }
+
    fn play_sound(&mut self, wav: Option<Vec<u8>>, volume: u8) -> Result<(), ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let wav = match wav {
@@ -3210,6 +3229,21 @@ mod tests {
       assert_eq!(save_name("folder/"), None);
       assert_eq!(save_name("..."), None);
       assert_eq!(save_name(&"a".repeat(500)).map(|name| name.len()), Some(200));
+   }
+
+   #[test]
+   fn settings_pages_take_plugin_names() {
+      use super::{
+         PLUGIN_NAME_MOST,
+         plugin_name,
+      };
+      assert!(plugin_name("hc-plugins-shortcut"));
+      assert!(plugin_name("Better Folders"));
+      assert!(plugin_name(&"a".repeat(PLUGIN_NAME_MOST)));
+      assert!(!plugin_name(&"a".repeat(PLUGIN_NAME_MOST + 1)));
+      assert!(!plugin_name(""));
+      assert!(!plugin_name("   "));
+      assert!(!plugin_name("bad\nname"));
    }
 
    #[test]

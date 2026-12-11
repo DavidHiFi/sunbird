@@ -1273,6 +1273,17 @@ impl Platform for Desktop {
       Os::set_app_icon(png)
    }
 
+   fn open_sunbird_settings(&self, plugin: Option<&str>) -> Result<(), UiRefusal> {
+      if !modal::hooked() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      // Listing plugins waits on the plugin host, which the calling plugin
+      // holds until this returns.
+      let plugin = plugin.map(str::to_owned);
+      std::thread::spawn(move || gpui::open_sunbird_settings(plugin.as_deref()));
+      Ok(())
+   }
+
    fn play_sound(&self, wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
       Os::play_sound(wav)
    }

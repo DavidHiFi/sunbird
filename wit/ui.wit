@@ -405,6 +405,10 @@ interface ui {
    /// Shows `png` (a PNG of at most 1 MiB) as the icon of Discord's open windows and their
    /// taskbar buttons, or Discord's own again without one. Desktop on Windows only.
    set-app-icon: func(png: option<list<u8>>) -> result<_, ui-error>;
+   /// Opens the settings page of the plugin named `plugin`, or without one a page listing every
+   /// plugin with a switch to turn it on or off and a button to each one's settings. A name no
+   /// plugin has opens nothing. Desktop only.
+   open-sunbird-settings: func(plugin: option<string>) -> result<_, ui-error>;
    /// Plays `wav` (a WAV file of at most 4 MiB) at `volume` percent, from 0 to 100, through the
    /// default output device, cutting off the last sound any plugin played; without `wav`, stops
    /// that sound. A volume under 100 needs PCM or float samples. Desktop on Windows only.

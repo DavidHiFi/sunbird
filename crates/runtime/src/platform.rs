@@ -942,6 +942,12 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Opens `plugin`'s settings page, or the list of every plugin without
+   /// one. Callers have checked the name is one a plugin could have.
+   fn open_sunbird_settings(&self, _plugin: Option<&str>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Plays `wav` through the default output device in place of the last
    /// sound, or stops that sound without one. Returns once playback starts.
    /// Callers have checked it is a WAV of at most [`crate::wav::MOST`] bytes.
