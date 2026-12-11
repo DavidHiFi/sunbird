@@ -457,6 +457,35 @@ if [ -z "\$sunbird" ] && [ "\$root" != "\$discord" ] && [ -f "\$root/.install-di
       break
    done
 fi
+# Discord 2.0.100825 reads its login from a keyring service named for its
+# channel and never from the one earlier builds wrote, so its first start
+# would sign out. Each login is copied there once, and the original stays for
+# an older build.
+case \$build in
+   [2-9].* | [1-9][0-9]*.*)
+      if [ ! -e "\$home/login-copied" ]; then
+         old=com.discord.libdiscord.storage new=com.discord.libdiscord.storage.integrated failed=
+         if command -v secret-tool >/dev/null 2>&1; then
+            for user in \$(secret-tool search --all --unlock service "\$old" 2>&1 >/dev/null |
+               sed -n 's/^attribute\\.username = //p'); do
+               [ -z "\$(secret-tool search service "\$new" username "\$user" 2>&1 >/dev/null)" ] || continue
+               login=\$(secret-tool lookup service "\$old" username "\$user" 2>/dev/null)
+               [ -n "\$login" ] && printf %s "\$login" | secret-tool store --label="\$user@\$new:default" \\
+                  application rust-keyring service "\$new" target default username "\$user" || failed=1
+            done
+            login=
+         else
+            failed=1
+         fi
+         if [ -n "\$failed" ]; then
+            msg="Sunbird couldn't carry your login over to Discord \$build, so it may ask you to sign in again."
+            command -v notify-send >/dev/null 2>&1 && notify-send -a Sunbird Sunbird "\$msg"
+            echo "\$msg" >&2
+         fi
+         : >"\$home/login-copied"
+      fi
+      ;;
+esac
 export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 EOF
 if [ -n "$runner" ]; then

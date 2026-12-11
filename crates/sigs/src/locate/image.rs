@@ -71,30 +71,12 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
    let isa = ix.isa;
    let out = isa.slot().ok_or("no return slot register")?;
    let ptr = isa.slot_arg(0).ok_or("no first argument register")?;
+   let second = isa.slot_arg(1).ok_or("no second argument register")?;
    let (new, callers) = img_new(ix, interactivity)?;
-
-   // `into_any_element` copies the element into its frame and hands the copy
-   // on, where a style setter copies it straight into its result.
-   let copies_element = |callee: usize| {
-      let head = ix.func(callee).ok()?.head(16);
-      let mut size = None;
-      let mut handed_on = false;
-      flow::walk(isa, &head, |_, step, regs| {
-         match step.op {
-            Op::Imm { reg, value } if Some(reg) == isa.arg(2) && size.is_none() => {
-               size = usize::try_from(value).ok();
-            },
-            Op::Call(_) if size.is_some() => {
-               handed_on |= matches!(regs[usize::from(ptr)], Val::Stack(_));
-            },
-            _ => {},
-         }
-      });
-      size.filter(|size| handed_on && (interactivity..interactivity + 0x400).contains(size))
-   };
 
    let mut votes = HashMap::<usize, usize>::new();
    let mut boxes = HashMap::<usize, usize>::new();
+   let mut takers = Vec::new();
    for caller in callers {
       let steps = ix.func(caller)?.flat_steps();
       let mut held = Vec::<isize>::new();
@@ -143,13 +125,28 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
             (_, Val::Stack(from)) if held.contains(&from) => ended.push(callee),
             _ => {},
          }
+         if let Val::Stack(from) = regs[usize::from(second)]
+            && held.contains(&from)
+         {
+            takers.push(callee);
+         }
       });
       ended.sort_unstable();
       ended.dedup();
       for callee in ended {
-         if copies_element(callee).is_some() {
+         if copies_element(ix, callee, interactivity).is_some() {
             *votes.entry(callee).or_default() += 1;
          }
+      }
+   }
+   if votes.is_empty() {
+      takers.sort_unstable();
+      takers.dedup();
+      for into_any in takers
+         .into_iter()
+         .filter_map(|taker| inlined_into_any(ix, taker, interactivity))
+      {
+         *votes.entry(into_any).or_default() += 1;
       }
    }
    let mut ranked = votes.into_iter().collect::<Vec<_>>();
@@ -158,7 +155,7 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
    if count < MIN_ANY_SITES || ranked.get(1).is_some_and(|&(_, next)| next == count) {
       return Err(format!("Img::into_any_element votes: {ranked:x?}"));
    }
-   let size = copies_element(into_any).ok_or("Img size not found")?;
+   let size = copies_element(ix, into_any, interactivity).ok_or("Img size not found")?;
    let mut box_votes = boxes
       .into_iter()
       .filter(|&(offset, _)| offset + 8 <= size)
@@ -177,6 +174,70 @@ pub fn img_builders(ix: &Index<'_>, interactivity: usize) -> Found<ImgBuilders> 
       style_box,
       takes_cx: takes_cx(ix, new)?,
    })
+}
+
+/// The size of the element `callee` copies into its frame and hands on, as
+/// `into_any_element` does, where a style setter copies it straight into its
+/// result.
+fn copies_element(ix: &Index<'_>, callee: usize, interactivity: usize) -> Option<usize> {
+   let isa = ix.isa;
+   let ptr = isa.slot_arg(0)?;
+   let head = ix.func(callee).ok()?.head(16);
+   let mut size = None;
+   let mut handed_on = false;
+   flow::walk(isa, &head, |_, step, regs| {
+      match step.op {
+         Op::Imm { reg, value } if Some(reg) == isa.arg(2) && size.is_none() => {
+            size = usize::try_from(value).ok();
+         },
+         Op::Call(_) if size.is_some() => {
+            handed_on |= matches!(regs[usize::from(ptr)], Val::Stack(_));
+         },
+         _ => {},
+      }
+   });
+   size.filter(|size| handed_on && (interactivity..interactivity + 0x400).contains(size))
+}
+
+/// `Img::into_any_element` from a `.child(img)` at `taker` that inlines it,
+/// as 2.0.101056 does on Windows arm64: the copy of the `Img` it makes goes
+/// to the same call `into_any_element` hands its own copy to.
+fn inlined_into_any(ix: &Index<'_>, taker: usize, interactivity: usize) -> Option<usize> {
+   let isa = ix.isa;
+   let (len, ptr) = (isa.arg(2)?, isa.slot_arg(0)?);
+   let mut size = None;
+   let mut copied = false;
+   let mut inner = None;
+   flow::walk(isa, &ix.func(taker).ok()?.head(24), |_, step, regs| {
+      match step.op {
+         Op::Imm { reg, value } if reg == len => size = usize::try_from(value).ok(),
+         Op::Call(callee)
+            if inner.is_none() && matches!(regs[usize::from(ptr)], Val::Stack(_)) =>
+         {
+            if copied {
+               inner = Some(callee);
+            }
+            copied |= size.is_some();
+         },
+         _ => {},
+      }
+   });
+   let (inner, size) = (inner?, size?);
+   let mut found = ix
+      .func(inner)
+      .ok()?
+      .callers()
+      .into_iter()
+      .map(|func| func.start)
+      .filter(|&start| {
+         start != taker
+            && copies_element(ix, start, interactivity) == Some(size)
+            && ix
+               .func(start)
+               .is_ok_and(|func| func.head(16).iter().any(|step| step.op == Op::Call(inner)))
+      });
+   let first = found.next()?;
+   found.next().is_none().then_some(first)
 }
 
 /// Whether `img` at `new` reads `&mut App` from the register after the string.

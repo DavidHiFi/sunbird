@@ -61,6 +61,8 @@ pub mod message_fade;
 pub mod modal;
 pub mod menu;
 #[cfg(desktop_locators)]
+pub mod opus;
+#[cfg(desktop_locators)]
 pub mod pending;
 #[cfg(desktop_locators)]
 pub mod profile_roles;
@@ -647,6 +649,7 @@ pub const LOCATORS: &[Locator] = &[
                found.set_value,
                match found.set_value_arg {
                   fields::ValueArg::Borrowed => "",
+                  fields::ValueArg::Windowless => " (no window)",
                   fields::ValueArg::Promoted => " (data, len)",
                },
                found.layout,
@@ -820,7 +823,15 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             let item = menu::message_context_menu(ix)?.layout.size;
-            menu::target_menus(ix, item).map(|menus| format!("{menus:x?}"))
+            // The runtime hooks whichever menus it finds, but a new build
+            // that loses one should still miss here.
+            let menus = menu::target_menus(ix, item)?;
+            for (what, menu) in
+               [("person", &menus.user), ("channel", &menus.channel), ("server", &menus.guild)]
+            {
+               menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+            }
+            Ok(format!("{menus:x?}"))
          }
       },
    },
@@ -929,6 +940,20 @@ pub const LOCATORS: &[Locator] = &[
             video::video_fallbacks(ix).map(|found| format!("{found:x?}"))
          } else {
             Ok("not a Linux build".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "video HTTP source check",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Elf
+            && matches!(ix.isa, crate::index::Isa::X86_64 { win64: false })
+         {
+            video::http_source_check(ix).map(|patch| format!("{patch:x?}"))
+         } else {
+            Ok("not a Linux x86-64 build".to_owned())
          }
       },
    },
@@ -1400,6 +1425,24 @@ pub const LOCATORS: &[Locator] = &[
          sounds::play(ix)
             .and_then(|play| hookable(ix, play))
             .map(|play| format!("play {play}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "opus encoder",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("not used off Win64".to_owned());
+         }
+         let found = opus::encoder(ix)?;
+         Ok(format!(
+            "new {}, create {:#x}, ctl {}, encode_float {}",
+            hookable(ix, found.new)?,
+            found.create,
+            hookable(ix, found.ctl)?,
+            hookable(ix, found.encode_float)?
+         ))
       },
    },
    #[cfg(desktop_locators)]

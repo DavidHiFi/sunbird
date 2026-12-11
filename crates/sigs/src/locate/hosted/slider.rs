@@ -35,7 +35,9 @@ use crate::{
    },
 };
 
-const ANCHOR: &[u8] = b"menu-saturation";
+/// Slider ids Discord passes `Slider::new` as literals. 101056 dropped
+/// menu-saturation.
+const ANCHORS: [&[u8]; 3] = [b"menu-saturation", b"image-crop-zoom", b"checkpoint-volume"];
 /// The tail of the state's type name (`leyline::slider::value::SliderState`
 /// on 100825), which the functions holding one name.
 const STATE: &[u8] = b"::SliderState";
@@ -94,16 +96,24 @@ pub struct StateLayout {
 /// The builders, or `None` on a build that inlines `new`, which then has
 /// none to call.
 pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
-   let (page, hit, calls) = anchored_calls(ix, ANCHOR)?;
-   if inlined(ix, &page, hit) {
-      return Ok(None);
+   let mut misses = Vec::new();
+   let mut inlines = false;
+   let mut made = None;
+   for anchor in ANCHORS {
+      match new_at(ix, anchor) {
+         Ok(Some(new)) => {
+            made = Some(new);
+            break;
+         },
+         Ok(None) => inlines = true,
+         Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
+      }
    }
-   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
-   let new = calls
-      .iter()
-      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .ok_or_else(|| format!("{page:?} doesn't make a Slider"))?
-      .callee;
+   let new = match made {
+      Some(new) => new,
+      None if inlines => return Ok(None),
+      None => return Err(misses.join("; ")),
+   };
    let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
    let built = extent(ix, new, 8)?;
    if built > size {
@@ -124,6 +134,21 @@ pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
       state_new,
       state,
    }))
+}
+
+/// The `Slider::new` the page loading `anchor` calls with it as the id, or
+/// `None` when the page inlines it.
+fn new_at(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<usize>> {
+   let (page, hit, calls) = anchored_calls(ix, anchor)?;
+   if inlined(ix, &page, hit) {
+      return Ok(None);
+   }
+   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
+   calls
+      .iter()
+      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
+      .map(|call| Some(call.callee))
+      .ok_or_else(|| format!("{page:?} doesn't make a Slider"))
 }
 
 /// `new`'s run of 8 `bool`s, zeroed but for the last, `percent`: the first

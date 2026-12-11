@@ -265,7 +265,6 @@ bundle_build() {
       *) echo "\$short.\$number" ;;
    esac
 }
-bundle_version() { /usr/bin/plutil -extract CFBundleVersion raw "\$1/Contents/Info.plist" 2>/dev/null; }
 version_gt() {
    [ -n "\$1" ] && [ -n "\$2" ] && /usr/bin/awk -v a="\$1" -v b="\$2" 'BEGIN {
       na = split(a, pa, "."); nb = split(b, pb, ".");
@@ -341,7 +340,7 @@ unset SUNBIRD_SELF_UPDATED
 # Discord Phoenix's. One the newest loader no longer runs on gets the last
 # loader that did, which the site keeps at its root for every channel.
 build=\$(bundle_build "\$discord")
-if [ -d "\$copy" ] && version_gt "\$(bundle_version "\$copy")" "\$(bundle_version "\$discord")"; then
+if [ -d "\$copy" ] && version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"; then
    build=\$(bundle_build "\$copy")
 fi
 case \$build in *[!0-9.]* | .* | *.) build= ;; esac
@@ -402,7 +401,7 @@ if needs_rebuild; then
    done
    if [ -n "\$locked" ] && needs_rebuild; then
       source=\$discord
-      if [ -d "\$copy" ] && version_gt "\$(bundle_version "\$copy")" "\$(bundle_version "\$discord")"; then
+      if [ -d "\$copy" ] && version_gt "\$(bundle_build "\$copy")" "\$(bundle_build "\$discord")"; then
          source=\$copy
       fi
       tmp=\$(mktemp -d "\$home/Sunbird.XXXXXX")

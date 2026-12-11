@@ -52,6 +52,8 @@ mod health;
 mod holds;
 mod icons;
 mod js;
+#[cfg(target_os = "macos")]
+mod krisp;
 mod located;
 mod looks;
 pub mod mana_theme;
@@ -87,6 +89,8 @@ mod sidebar;
 mod sound_volume;
 mod spotify;
 mod staff;
+#[cfg(all(windows, x86_desktop))]
+mod stereo;
 mod sticker;
 mod stream;
 mod super_reactions;
@@ -540,11 +544,15 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("sound_volume", || sound_volume::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("stereo", || stereo::install(&image, &ix, home));
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
+   #[cfg(target_os = "macos")]
+   feature("krisp", || krisp::install(&image));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let walked = located::get("registry::gateway", || {

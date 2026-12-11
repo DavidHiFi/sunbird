@@ -798,11 +798,23 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
          return;
       },
    };
+   let menus = [
+      ("person", &menus.user),
+      ("channel", &menus.channel),
+      ("server", &menus.guild),
+   ]
+   .map(|(what, menu)| {
+      menu
+         .as_ref()
+         .inspect_err(|err| log::warn!("desktop context menu: no rows on the {what} menu: {err}"))
+         .ok()
+         .map(|menu| (what, *menu))
+   });
    // The rows steps come first: without one a builder's detour has nothing to
    // append to. Windows shares one or two steps across the three menus while
    // Linux can compile one per menu, and ShadowHook refuses a second hook on
    // one address, so each distinct step is hooked once.
-   let mut unique = menus.rows.to_vec();
+   let mut unique = menus.iter().flatten().map(|(_, menu)| menu.rows).collect::<Vec<_>>();
    unique.sort_unstable();
    unique.dedup();
    let row_detours = [
@@ -831,15 +843,11 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       target_detour::<1> as *const () as usize,
       target_detour::<2> as *const () as usize,
    ];
-   for (kind_idx, (what, build, rows_step)) in [
-      ("person", menus.user, menus.rows[0]),
-      ("channel", menus.channel, menus.rows[1]),
-      ("server", menus.guild, menus.rows[2]),
-   ]
-   .into_iter()
-   .enumerate()
-   {
-      let Some(&(_, rows_slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == rows_step) else {
+   for (kind_idx, menu) in menus.into_iter().enumerate() {
+      let Some((what, menu)) = menu else {
+         continue;
+      };
+      let Some(&(_, rows_slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == menu.rows) else {
          continue;
       };
       // SAFETY: as above; each builder takes its target's id by value in the
@@ -848,14 +856,14 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       if let Some(build_fn) = unsafe {
          crate::hook::<BuildTargetFn>(
             image,
-            build,
+            menu.build,
             builder_detours[kind_idx],
             &format!("desktop context menu: {what} menu hook failed"),
          )
       } {
          let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
          let _ = TARGET_ORIG[kind_idx].set(build_fn);
-         log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
+         log::info!("desktop context menu: hooked the {what} menu @ {:#x}", menu.build);
       }
    }
 }

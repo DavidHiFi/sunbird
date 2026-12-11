@@ -943,6 +943,13 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
                .get(index)
                .map_or(Op::Other, |&word| arm64_other(u32::from_le_bytes(word)).0)
          },
+         Insn::Writeback { .. } => {
+            let (op, moved) = words
+               .get(index)
+               .map_or((Op::Other, None), |&word| arm64_other(u32::from_le_bytes(word)));
+            writeback = moved;
+            op
+         },
          _ => Op::Other,
       };
       let writes = words
@@ -951,6 +958,14 @@ fn aarch64(code: &[u8], pc: usize, steps: &mut Vec<Step>) {
       for (reg, value) in held.iter_mut().enumerate() {
          if writes & 1 << reg != 0 {
             *value = None;
+         }
+      }
+      // A page another instruction overwrote is no base for later offsets.
+      if !matches!(insn, Insn::Adrp { .. }) {
+         for (reg, page) in pages.iter_mut().enumerate() {
+            if writes & 1 << reg != 0 {
+               *page = (usize::MAX, 0);
+            }
          }
       }
       if let Op::Imm { reg, value } = op

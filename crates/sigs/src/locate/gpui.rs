@@ -662,17 +662,26 @@ fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
       }) else {
          continue;
       };
-      let check = near[shift + 1..].windows(2).find_map(|pair| {
+      // 2.0.101056 schedules frame address arithmetic between the two.
+      let after = &near[shift + 1..];
+      let check = after.iter().enumerate().find_map(|(load, step)| {
          let Op::Load {
             reg,
             base,
             offset,
             size: 8,
-         } = pair[0].op
+         } = step.op
          else {
             return None;
          };
-         matches!(pair[1].native, Native::Arm64(Insn::CmpReg { rm, wide: true, .. }) if rm == reg)
+         after[load + 1..]
+            .iter()
+            .take(3)
+            .take_while(|step| step.writes & 1 << reg == 0)
+            .any(|step| {
+               matches!(step.native,
+                  Native::Arm64(Insn::CmpReg { rm, wide: true, .. }) if rm == reg)
+            })
             .then_some((base, offset))
       });
       if let (true, Some((base, offset))) = (bounded, check)

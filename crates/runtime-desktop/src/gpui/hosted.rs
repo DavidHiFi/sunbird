@@ -303,8 +303,8 @@ fn locate_checkbox(ix: &crate::located::LazyIndex<'_>) {
    let Some(found) = usable("Checkbox", located, |found| found.size) else {
       return;
    };
-   // SAFETY: decoded from the leave group DM dialog, which calls them with
-   // these Rust-ABI signatures.
+   // SAFETY: Discord's own checkbox dialogs call them with these Rust-ABI
+   // signatures.
    let symbols = unsafe {
       CheckboxSymbols {
          new:       std::mem::transmute::<usize, CheckboxNewFn>(found.new),

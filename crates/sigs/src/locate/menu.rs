@@ -79,11 +79,11 @@ const HEAD: usize = 40;
 pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
    let sp = ix.isa.sp();
    let len = ix.isa.arg(2).ok_or("ISA has no arg2 register")?;
-   let mut found = ix
+   let ctors = ix
       .heads(HEAD, |head| shape(head, sp, |_| Some(0)).is_some())
       .iter()
       .filter_map(|func| {
-         shape(&func.head(HEAD), sp, |target| {
+         let layout = shape(&func.head(HEAD), sp, |target| {
             // The length goes to memcpy's third argument.
             ix.outlined(target, 4)?.iter().find_map(|step| {
                match step.op {
@@ -91,11 +91,30 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
                   _ => None,
                }
             })
-         })
+         })?;
+         Some((func.start, layout))
       })
       .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
+   let distinct = |ctors: &[(usize, SubmenuLayout)]| {
+      let mut layouts = ctors.iter().map(|&(_, layout)| layout).collect::<Vec<_>>();
+      layouts.sort_unstable();
+      layouts.dedup();
+      layouts
+   };
+   let mut found = distinct(&ctors);
+   if found.len() > 1 {
+      // 2.0.101368 has a second variant shaped the same under another tag.
+      // The message menu's own "Apps" and "Create Reminder" are submenus.
+      let called = message_menu_calls(ix);
+      let used = ctors
+         .iter()
+         .filter(|(start, _)| called.binary_search(start).is_ok())
+         .copied()
+         .collect::<Vec<_>>();
+      if !used.is_empty() {
+         found = distinct(&used);
+      }
+   }
    match found.as_slice() {
       [layout] => Ok(*layout),
       [] => Err("no MenuItem::submenu constructor".to_owned()),
@@ -105,6 +124,28 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
          ))
       },
    }
+}
+
+/// What the functions that load the bare `MessageContextMenu` name call,
+/// sorted.
+fn message_menu_calls(ix: &Index<'_>) -> Vec<usize> {
+   let mut builders = ix
+      .text(b"MessageContextMenu")
+      .into_iter()
+      .flat_map(|hit| ix.loads_of(hit..hit + 1))
+      .filter_map(|(site, _)| ix.function(site))
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   builders.sort_unstable();
+   builders.dedup();
+   let mut called = builders
+      .into_iter()
+      .filter_map(|start| ix.func(start).ok())
+      .flat_map(|func| func.calls())
+      .collect::<Vec<_>>();
+   called.sort_unstable();
+   called.dedup();
+   called
 }
 
 /// What a store wrote, with constants loaded into a register first (arm64
@@ -547,7 +588,9 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    const SMALL: usize = 0x400;
    const DEPTH: usize = 3;
    let input = ix.isa.slot_arg(0).ok_or("ISA has no input register")?;
-   let first = ix.isa.arg(0).ok_or("ISA has no argument registers")?;
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("ISA has no argument registers".to_owned());
+   };
    let (Some(value), Some(len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
       return Err("ISA has no setter argument registers".to_owned());
    };
@@ -558,6 +601,13 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    let mut cloned = None;
    let mut loaded = Vec::new();
    let mut index = 0;
+   let call_within = |at: usize| {
+      head[at + 1..]
+         .iter()
+         .take(3)
+         .position(flow::calls)
+         .map(|call| at + 1 + call)
+   };
    flow::follow(ix.isa, head, input, |step, holds| {
       let at = index;
       index += 1;
@@ -566,12 +616,30 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
          Op::Offset { reg, base, offset }
             if reg == first && holds(base) && fields.contains(&offset) && message.is_none() =>
          {
-            cloned = head[at + 1..]
-               .iter()
-               .take(3)
-               .position(flow::calls)
-               .map(|call| at + 1 + call);
+            cloned = call_within(at);
             message = cloned.map(|_| offset);
+         },
+         // 2.0.101368 deep-clones the message itself: the `&Message` the
+         // field holds goes into the second argument, a stack slot into the
+         // first, and the clone is boxed after.
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if reg == second && holds(base) && fields.contains(&offset) && message.is_none() => {
+            let call = call_within(at);
+            let into_slot = call.is_some_and(|call| {
+               head[at + 1..call]
+                  .iter()
+                  .any(|step| matches!(step.op, Op::Offset { reg, .. } if reg == first))
+            });
+            if into_slot {
+               cloned = call;
+               message = Some(offset);
+            } else {
+               loaded.push(offset);
+            }
          },
          Op::Load {
             base,
@@ -600,7 +668,12 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       .ok_or("MessageContextMenu id loads not found")?;
 
    let cloned = cloned.ok_or("MessageContextMenu message clone not found")?;
-   let message_channel_offset = message_channel_offset(ix, &steps[cloned + 1..])
+   // The clone comes back in the return register, or, from 2.0.101368, is
+   // copied into a box allocated just before it, whose pointer then travels.
+   let earlier = call_steps(&steps[..cloned]);
+   let message_channel_offset = std::iter::once(cloned)
+      .chain(earlier.iter().rev().map(|&(at, _)| at))
+      .find_map(|call| message_channel_offset(ix, &steps[call + 1..]))
       .ok_or("MessageContextMenu channel_id offset not found")?;
 
    let regs = regs_of(ix, &steps);
@@ -846,6 +919,16 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
          .take_while(|step| step.writes & 1 << second == 0 || flow::calls(step))
          .any(flow::calls)
    };
+   // 2.0.101368 also takes it in place (`add rdi, off`) on one branch and
+   // moves it into the second argument right after.
+   let reaches_second = |at: usize, reg: Reg| {
+      (reg == second && passed_on(at))
+         || head[at + 1..]
+            .iter()
+            .take(3)
+            .position(|step| matches!(step.op, Op::Move { dst, src } if dst == second && src == reg))
+            .is_some_and(|moved| passed_on(at + 1 + moved))
+   };
    let mut found = None;
    let mut deeper = Vec::new();
    let mut index = 0;
@@ -855,11 +938,10 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
       match step.op {
          Op::Offset { reg, base, offset }
             if found.is_none()
-               && reg == second
                && base != ix.isa.sp()
                && holds(base)
                && (0x100..=0x300).contains(&offset)
-               && passed_on(at) =>
+               && reaches_second(at, reg) =>
          {
             found = Some(offset);
          },
@@ -880,24 +962,30 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
    })
 }
 
-/// The menus Discord builds for one thing, a person or a channel, and the
-/// step that turns a builder's items into the menu it draws.
+/// A menu Discord builds for one thing, a person, a channel or a server,
+/// and the step that turns its items into the menu it draws.
 #[cfg(desktop_locators)]
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct TargetMenus {
-   /// Takes the person's id in the first argument after the return slot, by
+pub struct TargetMenu {
+   /// Takes the thing's id in the first argument after the return slot, by
    /// value.
-   pub user:    usize,
-   /// The same, with a channel's id.
-   pub channel: usize,
-   /// The same, with a server's id.
-   pub guild:   usize,
-   /// `fn(out, &Vec<MenuItem>)` for the user, channel and server menu in that
-   /// order. Unlike the message menu, which hands its `Vec<MenuItem>` back to
-   /// its caller, these convert it themselves, so a row has to be in the vec
-   /// before the step runs. Windows compiles one step for all three and Linux
-   /// one per menu, so the addresses repeat with the build.
-   pub rows:    [usize; 3],
+   pub build: usize,
+   /// `fn(out, &Vec<MenuItem>)`. Unlike the message menu, which hands its
+   /// `Vec<MenuItem>` back to its caller, these convert it themselves, so a
+   /// row has to be in the vec before the step runs. Windows compiles one
+   /// step for all three menus and Linux one per menu, so the addresses
+   /// repeat with the build.
+   pub rows:  usize,
+}
+
+/// The person, channel and server menus. Each is hooked on its own, since
+/// 101056 rebuilt the server menu on items of another type.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TargetMenus {
+   pub user:    Found<TargetMenu>,
+   pub channel: Found<TargetMenu>,
+   pub guild:   Found<TargetMenu>,
 }
 
 /// The one builder that loads every one of `ids`, the ids Discord gives its
@@ -1088,27 +1176,30 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
       return Err("target context menus are x86-64 only".to_owned());
    }
-   let user = target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])?;
-   let channel = target_menu(ix, "channel", &[
-      b"COLLAPSE_ALL_CATEGORIES",
-      b"EDIT_CHANNEL",
-      b"COPY_ID_CHANNEL",
-   ])?;
-   let guild = target_menu(ix, "server", &[
-      b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
-      b"MOVE_TO_MENU",
-      b"REPORT_SERVER_NO_NAME",
-   ])?;
-   Ok(TargetMenus {
-      user,
-      channel,
-      guild,
-      rows: [
-         menu_rows(ix, user, item_size)?,
-         menu_rows(ix, channel, item_size)?,
-         menu_rows(ix, guild, item_size)?,
-      ],
-   })
+   let menu = |what: &str, ids: &[&[u8]]| {
+      let build = target_menu(ix, what, ids)?;
+      Ok(TargetMenu {
+         build,
+         rows: menu_rows(ix, build, item_size)?,
+      })
+   };
+   let menus = TargetMenus {
+      user:    menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
+      channel: menu("channel", &[
+         b"COLLAPSE_ALL_CATEGORIES",
+         b"EDIT_CHANNEL",
+         b"COPY_ID_CHANNEL",
+      ]),
+      guild:   menu("server", &[
+         b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
+         b"MOVE_TO_MENU",
+         b"REPORT_SERVER_NO_NAME",
+      ]),
+   };
+   match (&menus.user, &menus.channel, &menus.guild) {
+      (Err(user), Err(channel), Err(guild)) => Err(format!("{user}; {channel}; {guild}")),
+      _ => Ok(menus),
+   }
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its

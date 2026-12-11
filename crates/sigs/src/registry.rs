@@ -404,7 +404,10 @@ fn entry(image: &Image<'_>, slot: usize) -> Option<GatewayEntry> {
    let name = image.read_usize(slot)?;
    let len = image.read_usize(slot + ptr_size)?;
    let handler = image.read_usize(slot + 2 * ptr_size)?;
-   if !(1..=MAX_NAME).contains(&len) || !image.is_function(handler) {
+   // The linker merges adjacent `.ARM.exidx` entries with the same unwind
+   // data, so a short Thumb handler can start inside the entry before it.
+   let thumb_code = image.arm_exidx.is_some() && handler & 1 == 1 && image.is_code(handler);
+   if !(1..=MAX_NAME).contains(&len) || !(image.is_function(handler) || thumb_code) {
       return None;
    }
    let name = image.read(name, len)?;

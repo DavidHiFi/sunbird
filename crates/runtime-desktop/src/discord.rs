@@ -638,22 +638,33 @@ unsafe fn read_method(raw: &RawMethod) -> Cow<'static, str> {
    Cow::Borrowed("GET")
 }
 
+/// Far above any real request's or response's header count.
+const MOST_HEADERS: usize = 256;
+
+/// The live buckets of `map`, none past [`MOST_HEADERS`].
+///
+/// # Safety
+///
+/// `map` is a live `http::HeaderMap`.
+unsafe fn buckets(map: &RawHeaderMap) -> impl Iterator<Item = &RawHeaderBucket> {
+   let all = if map.entries_ptr.is_null() || map.entries_len > MOST_HEADERS {
+      &[][..]
+   } else {
+      // SAFETY: `entries_ptr` holds `entries_len` initialized `RawHeaderBucket`s.
+      unsafe { slice::from_raw_parts(map.entries_ptr, map.entries_len) }
+   };
+   // `Option<Links>` stores its discriminant in the low byte; upper bytes may
+   // be padding.
+   all.iter().filter(|bucket| bucket.tag & 0xFF != 2)
+}
+
 /// # Safety
 ///
 /// Reads header `(name, value)` pairs from the host's `http::HeaderMap`.
 unsafe fn read_headers(map: &RawHeaderMap) -> Vec<(String, String)> {
-   if map.entries_ptr.is_null() || map.entries_len == 0 || map.entries_len > 256 {
-      return Vec::new();
-   }
-   // SAFETY: `entries_ptr` holds `entries_len` initialized `RawHeaderBucket`s.
-   let buckets = unsafe { slice::from_raw_parts(map.entries_ptr, map.entries_len) };
-   let mut out = Vec::with_capacity(buckets.len());
-   for bucket in buckets {
-      // `Option<Links>` stores its discriminant in the low byte; upper bytes
-      // may be padding.
-      if (bucket.tag & 0xFF) == 2 {
-         continue;
-      }
+   let mut out = Vec::new();
+   // SAFETY: forwarded from the caller.
+   for bucket in unsafe { buckets(map) } {
       // SAFETY: forwarded from the caller.
       let Some(name) = (unsafe { header_name(bucket) }) else {
          continue;

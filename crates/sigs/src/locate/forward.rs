@@ -139,13 +139,13 @@ fn inlined_switch(ix: &Index<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<Co
             )
          });
          if reads_ptr && offsets_dialog {
-            skips.push((steps[branch].at, target, steps[branch].native));
+            skips.push((steps[branch].at, target, steps[branch].native, steps[at]));
          }
       }
    }
    skips.sort_unstable_by_key(|&(site, ..)| site);
    skips.dedup_by_key(|&mut (site, ..)| site);
-   let [(site, target, native)] = skips[..] else {
+   let [(site, target, native, test)] = skips[..] else {
       return Err(format!(
          "forward channel switch matched 0 times, {} inlined",
          skips.len()
@@ -168,6 +168,20 @@ fn inlined_switch(ix: &Index<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<Co
    match ix.image.read(site, 2) {
       Some([0x75, _]) => CodePatch::at(ix, site, &[0xEB]),
       Some([0x0F, 0x85]) if site % 8 != 7 => CodePatch::at(ix, site, &[0x90, 0xE9]),
+      // Linux 2.0.101056 puts the opcode across a word, so its `cmp [len], 1`
+      // compares with -128 instead, which no length equals.
+      Some([0x0F, 0x85])
+         if matches!(test.op, Op::CmpMem { .. })
+            && test.at + usize::from(test.len) == site
+            && ix
+               .image
+               .read(test.at, usize::from(test.len))
+               .is_some_and(|cmp| {
+                  cmp.get(..2).is_some_and(|head| head.contains(&0x83)) && cmp.last() == Some(&1)
+               }) =>
+      {
+         CodePatch::at(ix, site - 1, &[0x80])
+      },
       _ => {
          Err(format!(
             "the inlined forward switch branch at {site:#x} is no patchable jne"

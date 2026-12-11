@@ -226,7 +226,9 @@ main() {
       [ "$channel" = stable ] && builds=https://update.sunbird.tools/discord.json &&
          pins=$(curl -fsSL "$builds")
    } || pins=
-   pin=$(printf '%s' "$pins" | tr -d '\n' | sed -n "s/.*\"$os-$arch\": *{\([^}]*\)}.*/\1/p")
+   # Each pin nests the build it replaced, whose fields would otherwise win.
+   pin=$(printf '%s' "$pins" | tr -d '\n' | sed 's/"previous": *{[^}]*}//g' |
+      sed -n "s/.*\"$os-$arch\": *{\([^}]*\)}.*/\1/p")
    pinned=
    if [ -n "$pin" ]; then
       url=$(echo "$pin" | field url)

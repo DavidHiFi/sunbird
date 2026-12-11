@@ -506,6 +506,8 @@ struct RawArcStr {
 type ArcDropSlowFn = unsafe extern "C" fn(*mut RawArcStr);
 /// `FieldState::set_value(&mut self, value: &String, window, cx)`.
 type SetValueFn = unsafe extern "C" fn(*mut c_void, *const RawString, *mut c_void, *mut RawContext);
+/// `FieldState::set_value(&mut self, value, cx)`, from 101056.
+type SetValueWindowlessFn = unsafe extern "C" fn(*mut c_void, *const RawString, *mut RawContext);
 /// `FieldState::set_value(&mut self, data, len, window, cx)`, where the build
 /// passes the `&String`'s data and length instead.
 type SetValuePromotedFn =
@@ -515,6 +517,7 @@ type SetValuePromotedFn =
 #[derive(Clone, Copy)]
 enum SetValue {
    Borrowed(SetValueFn),
+   Windowless(SetValueWindowlessFn),
    Promoted(SetValuePromotedFn),
 }
 /// `App::update_entity` behind `dyn FnMut(&mut dyn Any, &mut App)`: the
@@ -2270,6 +2273,11 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
                      ValueArg::Borrowed => {
                         SetValue::Borrowed(std::mem::transmute::<usize, SetValueFn>(tf.set_value))
                      },
+                     ValueArg::Windowless => {
+                        SetValue::Windowless(std::mem::transmute::<usize, SetValueWindowlessFn>(
+                           tf.set_value,
+                        ))
+                     },
                      ValueArg::Promoted => {
                         SetValue::Promoted(std::mem::transmute::<usize, SetValuePromotedFn>(
                            tf.set_value,
@@ -2523,6 +2531,7 @@ unsafe extern "C" fn set_value_trampoline(
             SetValue::Borrowed(set_value) => {
                set_value(field, env.value, env.window, &raw mut ctx);
             },
+            SetValue::Windowless(set_value) => set_value(field, env.value, &raw mut ctx),
             SetValue::Promoted(set_value) => {
                let value = &*env.value;
                set_value(field, value.ptr, value.len, env.window, &raw mut ctx);

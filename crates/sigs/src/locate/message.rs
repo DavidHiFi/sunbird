@@ -270,7 +270,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let head = &flat[..flat.len().min(HEAD)];
 
    let mut message_id = None;
-   flow::follow(ix.isa, head, message, |step, holds| {
+   flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
       if let Op::Load {
          base,
          offset,
@@ -287,6 +287,9 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let message_id = message_id.ok_or("message body id load not found")?;
 
    let mut row_colors = None;
+   // arm64 101056 steps a copy of the config with `ldr x8, [x11, #0xc0]!` and
+   // takes the colors off the stepped copy.
+   let mut stepped = [0_isize; 32];
    flow::follow(
       ix.isa,
       &without_restores(ix.isa, &flat[..flat.len().min(BLOCK)]),
@@ -296,10 +299,20 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
             && row_colors.is_none()
             && holds(base)
          {
-            row_colors = u64::try_from(offset)
+            row_colors = u64::try_from(offset + stepped[usize::from(base)])
                .ok()
                .filter(|offset| COLORS.contains(offset))
                .and_then(|offset| usize::try_from(offset).ok());
+         }
+         for (reg, by) in stepped.iter_mut().enumerate() {
+            if step.writes & 1 << reg != 0 {
+               *by = 0;
+            }
+         }
+         if let Some((base, by)) = step.writeback
+            && holds(base)
+         {
+            stepped[usize::from(base)] += by;
          }
       },
    );
@@ -310,10 +323,11 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    })
 }
 
-/// `steps` without the loads that put a register back from the slot the
-/// prologue saved it in. macOS 100825 returns early before taking the colors'
-/// address, and its epilogue would otherwise end the copy the body keeps of
-/// an argument in a callee-saved register.
+/// `steps` without the loads and pops that put a register back from the slot
+/// the prologue saved it in. macOS 100825 and every 101056 return early before
+/// reading the id or taking the colors' address, and their epilogue would
+/// otherwise end the copy the body keeps of an argument in a callee-saved
+/// register.
 fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
    const PROLOGUE: usize = 16;
    let sp = isa.sp();
@@ -336,6 +350,10 @@ fn without_restores(isa: Isa, steps: &[Step]) -> Vec<Step> {
       }
    }
    let restores = |step: &Step| {
+      // `push imm; pop reg` lowers to `Op::Imm`, which sets a value.
+      if matches!(step.writeback, Some((base, 8)) if base == sp) && matches!(step.op, Op::Other) {
+         return true;
+      }
       match step.op {
          Op::Load {
             reg,

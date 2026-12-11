@@ -281,9 +281,10 @@ fn field_gate(ix: &Index<'_>, steps: &[Step], publish_at: usize) -> Option<Found
       .unwrap_or(sp);
    let in_frame = |base: Reg| base == sp || base == frame;
    let after = steps.iter().position(|step| step.at == publish_at)? + 1;
-   // Builds with a `covered` call make it before any branch.
+   // Builds with a `covered` call make it before any branch. macOS
+   // 2.0.101056 spills three registers between the test's load and branch.
    let window = steps
-      .get(after..after + 4)?
+      .get(after..after + 6)?
       .iter()
       .take_while(|step| !flow::calls(step))
       .collect::<Vec<_>>();

@@ -228,6 +228,19 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
       }
       if crate::config::load().developer_mode {
+         card = b.push_div(
+            b.push_div(card, b.divider()),
+            b.switch_row(
+               "sunbird-hold-discord-pin",
+               "Keep Discord on Sunbird's build",
+               Some(
+                  "Don't install a Discord build newer than the one Sunbird is checked against. \
+                   Newer builds can break Sunbird's patches until it supports them.",
+               ),
+               crate::config::load().hold_discord_at_pin,
+               Action::SetStartupSetting(|config, on| config.hold_discord_at_pin = on),
+            ),
+         );
          card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
       }
    }
@@ -484,7 +497,7 @@ fn discord_manifest_row(b: &Builder) -> RawDiv {
 
 #[cfg(any(windows, target_os = "linux"))]
 fn discord_manifest_actions(b: &Builder, has_entries: bool, busy: bool) -> RawDiv {
-   let mut actions = b.h_row(8.0, true);
+   let mut actions = b.h_row(8.0, false);
    if has_entries {
       let install_label = if busy { "Working..." } else { "Install" };
       actions = b.push_button(
@@ -530,7 +543,8 @@ fn discord_manifest_picker(
          .collect(),
    ));
 
-   let mut controls = b.h_row(12.0, true);
+   // The picker gets its own full-width line and the buttons sit under it, so a long
+   // build name can never push Refresh past the card's edge.
    if b.sym.div_push_any.is_some()
       && let Some(mut select) = native_select(
          "sunbird-discord-manifest-select",
@@ -541,11 +555,10 @@ fn discord_manifest_picker(
       )
    {
       let mut wrap = b.raw_div();
-      b.style_div(&mut wrap, |s| s.length(s.at.size[0], fraction(0.55)));
+      b.style_div(&mut wrap, |s| s.length(s.at.size[0], fraction(1.0)));
       if b.push_any(&mut wrap, &mut select) {
-         controls = b.push_div(controls, wrap);
-         controls = b.push_div(controls, actions);
-         return b.push_div(stack, controls);
+         stack = b.push_div(stack, wrap);
+         return b.push_div(stack, actions);
       }
    }
 
@@ -566,13 +579,11 @@ fn discord_manifest_picker(
       );
       b.clickable(div, action)
    });
-   controls = b.push_div(controls, picker);
-   controls = b.push_div(controls, actions);
-   stack = b.push_div(stack, controls);
+   stack = b.push_div(stack, picker);
    if let Some(menu) = menu {
       stack = b.push_div(stack, menu);
    }
-   stack
+   b.push_div(stack, actions)
 }
 
 #[cfg(any(windows, target_os = "linux"))]

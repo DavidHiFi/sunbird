@@ -347,6 +347,9 @@ impl<'a> Favorite<'a> {
       out.put(layout.width, self.width);
       out.put(layout.height, self.height);
       out.put(layout.video, u8::from(self.video));
+      if let Some(extra) = layout.extra {
+         out.put(extra.offset(), extra.empty());
+      }
       out
    }
 
@@ -370,6 +373,11 @@ impl<'a> Favorite<'a> {
             .cast::<u32>()
             .write_unaligned(self.height);
          at.add(layout.video).write(u8::from(self.video));
+         if let Some(extra) = layout.extra {
+            at.add(extra.offset())
+               .cast::<[usize; 3]>()
+               .write_unaligned(extra.empty());
+         }
       }
    }
 }
@@ -953,7 +961,10 @@ unsafe extern "C" fn call_star(
 
 #[cfg(test)]
 mod tests {
-   use phoenix_sigs::locate::favorite_media::GifLayout;
+   use phoenix_sigs::locate::favorite_media::{
+      GifExtra,
+      GifLayout,
+   };
 
    use super::{
       Favorite,
@@ -999,6 +1010,7 @@ mod tests {
          height: 52,
          video:  56,
          size:   64,
+         extra:  None,
       };
       let src = b"https://media.discordapp.net/attachments/1/2/a.png";
       let favorite = Favorite::of_src(src, 640, 480, true);
@@ -1007,5 +1019,41 @@ mod tests {
       let read = unsafe { Favorite::read(borrowed.as_ptr(), &layout) }.unwrap();
       assert_eq!((&*read.key, &*read.src), (&*favorite.key, &src[..]));
       assert_eq!((read.width, read.height, read.video), (640, 480, true));
+   }
+
+   #[test]
+   fn a_later_field_gets_an_empty_value() {
+      for (extra, words) in [
+         (GifExtra::String(0x30), [0, 1, 0]),
+         (GifExtra::OptionString(0x30), [1 << (usize::BITS - 1), 0, 0]),
+      ] {
+         let layout = GifLayout {
+            url: 0,
+            src: 0x18,
+            width: 0x48,
+            height: 0x4c,
+            video: 0x50,
+            size: 0x58,
+            extra: Some(extra),
+         };
+         let favorite = Favorite::of_src(b"https://cdn.discordapp.com/attachments/1/2/a.png", 1, 1, false);
+         let borrowed = favorite.borrowed(&layout);
+         // SAFETY: `borrowed` holds `layout.size` bytes.
+         let read = unsafe { borrowed.as_ptr().add(0x30).cast::<[usize; 3]>().read_unaligned() };
+         assert_eq!(read, words);
+         let mut built = [0xaa_u8; 0x58];
+         // SAFETY: `built` holds `layout.size` writable bytes; the stand-in
+         // clone writes an empty String.
+         unsafe { favorite.write(built.as_mut_ptr(), &layout, empty_string) };
+         // SAFETY: as above.
+         let read = unsafe { built.as_ptr().add(0x30).cast::<[usize; 3]>().read_unaligned() };
+         assert_eq!(read, words);
+      }
+   }
+
+   unsafe extern "C" fn empty_string(out: *mut u8, _: *const u8, _: usize) -> *mut u8 {
+      // SAFETY: `out` is a String slot the test owns.
+      unsafe { out.cast::<[usize; 3]>().write_unaligned([0, 1, 0]) };
+      out
    }
 }

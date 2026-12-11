@@ -155,12 +155,9 @@ fn reaches(ix: &Index<'_>, func: usize, targets: &Funcs<'_>, depth: usize) -> bo
 /// loads another), tracked from the first argument through moves.
 fn on_dismiss_vtable(ix: &Index<'_>, build: usize) -> Option<usize> {
    let build = ix.function(build)?;
-   // arm64 ELF builds move the config aside in an outlined stub.
-   let steps = if ix.image.function_starts.is_none() {
-      build.flat_steps()
-   } else {
-      build.steps()
-   };
+   // arm64 ELF builds and macOS from 2.0.101056 move the config aside in an
+   // outlined stub.
+   let steps = build.flat_steps();
    let caller_saved = ix.isa.caller_saved();
    let mut config = 1u32 << ix.isa.slot()?;
    let mut vtables = Vec::new();

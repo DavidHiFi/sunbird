@@ -661,19 +661,6 @@ fn x86_insn(image: &Image<'_>, step: &Step) -> Option<iced_x86::Instruction> {
    (!insn.is_invalid()).then_some(insn)
 }
 
-/// Whether `next` is Win64's `sub rsp, rax` after a `__chkstk` call, which
-/// keeps every register: 2.0.100825's `send` probes its frame and spills the
-/// request after.
-fn stack_probe(image: &Image<'_>, next: Option<&Step>) -> bool {
-   next.is_some_and(|next| {
-      matches!(next.native, Native::X86(iced_x86::Mnemonic::Sub))
-         && x86_insn(image, next).is_some_and(|insn| {
-            insn.op0_register() == iced_x86::Register::RSP
-               && insn.op1_register() == iced_x86::Register::RAX
-         })
-   })
-}
-
 /// The register holding the index of a jump-table load in `step`: x86
 /// `movsxd r, [table + index * 4]` or an arm64 register-offset load.
 fn table_index(image: &Image<'_>, step: &Step) -> Option<[Reg; 2]> {
@@ -734,7 +721,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       }
       if flow::calls(step) {
          last_call = Some((walk.stands_for(method_arg), walk.stands_for(url_arg)));
-         if !stack_probe(ix.image, steps.get(at + 1)) {
+         if !flow::probes_stack(isa, steps, at) {
             walk.call(isa);
          }
          continue;

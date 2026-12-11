@@ -178,21 +178,35 @@ fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
          Some((at, mid, high))
       })
       .collect();
-   let (_, mid, high) = crate::one("stream quality check", &meets)?;
+   let (check, mid, high) = crate::one("stream quality check", &meets)?;
+   // 2.0.101056 no longer inlines the check into the perks builder's caller,
+   // and has a second function holding both limits with one caller where the
+   // builder has dozens.
    let builders: BTreeSet<usize> = users
       .iter()
-      .filter_map(|&at| ix.func(at).ok())
+      .copied()
+      .chain(
+         ix.call_sites(check)
+            .into_iter()
+            .filter_map(|site| Some(ix.function(site)?.start)),
+      )
+      .filter_map(|at| ix.func(at).ok())
       .flat_map(|func| func.calls())
       .filter(|&at| {
          ix.func(at)
             .is_ok_and(|func| has_imms(func, &[0x00A0_0000, 0x4000_0000]))
       })
       .collect();
-   Ok((
-      crate::one("perks builder", &builders.into_iter().collect::<Vec<_>>())?,
-      mid,
-      high,
-   ))
+   let mut ranked = builders
+      .into_iter()
+      .map(|at| (ix.call_sites(at).len(), at))
+      .collect::<Vec<_>>();
+   ranked.sort_unstable_by(|a, b| b.cmp(a));
+   match ranked[..] {
+      [(_, perks)] => Ok((perks, mid, high)),
+      [(most, perks), (next, _), ..] if most > next => Ok((perks, mid, high)),
+      _ => Err(format!("perks builder matched {} times", ranked.len())),
+   }
 }
 
 /// The two byte offsets `func` reads off its first argument in its opening

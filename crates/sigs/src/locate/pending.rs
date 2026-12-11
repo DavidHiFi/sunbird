@@ -45,8 +45,9 @@ pub struct PendingDelete {
 /// storage key, directly or through a stored `&str` (Windows), the save also
 /// naming the list in its log. `record` is the one function calling both that
 /// calls no other such function (the others resolve actions by id through a
-/// shared helper) and whose callers all build a request from
-/// `http/src/endpoints.rs`. `remove` is the one function that can panic in
+/// shared helper), whose callers build a request from `http/src/endpoints.rs`
+/// (all but one async body on macOS from 2.0.101056) and none of which is
+/// such a function. `remove` is the one function that can panic in
 /// `client/src/ops/messages.rs` and has two callers, the startup replay and a
 /// function a caller of `record` calls.
 pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
@@ -79,8 +80,8 @@ pub fn pending_delete(ix: &Index<'_>) -> Found<PendingDelete> {
       .filter(|func| {
          let callers = func.flat_callers();
          !func.calls().iter().any(|callee| starts.contains(callee))
-            && !callers.is_empty()
-            && callers.iter().all(|caller| routed.contains(&caller.start))
+            && callers.iter().any(|caller| routed.contains(&caller.start))
+            && !callers.iter().any(|caller| starts.contains(&caller.start))
       })
       .one("pending action record")?;
 

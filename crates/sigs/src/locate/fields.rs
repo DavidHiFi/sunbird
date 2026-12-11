@@ -65,6 +65,8 @@ pub struct TextFields {
 pub enum ValueArg {
    /// `(field, value: &String, window, cx)`.
    Borrowed,
+   /// `(field, value: &String, cx)`: 101056 dropped the window.
+   Windowless,
    /// `(field, data, len, window, cx)`: Windows arm64 2498 passes the
    /// string's data and length in place of the reference.
    Promoted,
@@ -140,8 +142,8 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
    let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
    let set_value_arg = value_arg(ix, &ix.func(set_value.func)?).ok_or_else(|| {
       format!(
-         "FieldState::set_value {:#x} takes neither (field, &String, window, cx) nor (field, \
-          data, len, window, cx)",
+         "FieldState::set_value {:#x} takes none of (field, &String, window, cx), (field, \
+          &String, cx) and (field, data, len, window, cx)",
          set_value.func
       )
    })?;
@@ -718,31 +720,36 @@ fn value_arg(ix: &Index<'_>, func: &Func<'_>) -> Option<ValueArg> {
    };
 
    // The value and `cx`.
-   let borrowed = [ix.isa.arg(1)?, ix.isa.arg(3)?];
-   let (mut data, mut len, mut app) = (false, false, false);
-   track_args(ix, steps, borrowed, |step, [values, contexts]| {
-      match step.op {
-         Op::Load {
-            base,
-            offset,
-            size: 8,
-            ..
-         } if holds(values, base) => {
-            data |= offset == 8;
-            len |= offset == 16;
-         },
-         Op::LoadPair {
-            base,
-            offset: 8,
-            size: 8,
-            ..
-         } if holds(values, base) => (data, len) = (true, true),
-         _ => {},
-      }
-      app |= app_read(contexts, step);
-   });
-   if data && len && app {
+   let reads_string = |cx: Reg| {
+      let (mut data, mut len, mut app) = (false, false, false);
+      track_args(ix, steps, [ix.isa.arg(1)?, cx], |step, [values, contexts]| {
+         match step.op {
+            Op::Load {
+               base,
+               offset,
+               size: 8,
+               ..
+            } if holds(values, base) => {
+               data |= offset == 8;
+               len |= offset == 16;
+            },
+            Op::LoadPair {
+               base,
+               offset: 8,
+               size: 8,
+               ..
+            } if holds(values, base) => (data, len) = (true, true),
+            _ => {},
+         }
+         app |= app_read(contexts, step);
+      });
+      Some(data && len && app)
+   };
+   if reads_string(ix.isa.arg(3)?)? {
       return Some(ValueArg::Borrowed);
+   }
+   if reads_string(ix.isa.arg(2)?)? {
+      return Some(ValueArg::Windowless);
    }
 
    // The data, the length and `cx`.

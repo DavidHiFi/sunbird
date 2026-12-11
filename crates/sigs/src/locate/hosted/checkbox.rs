@@ -1,8 +1,8 @@
 //! Discord's `hosted::Checkbox`, the box with its label beside it.
 //!
-//! Read off the leave group DM dialog, which builds one by `new(id, label,
-//! checked)`, sets a flag byte in place, then `on_change`, and hands it to a
-//! `div.child` wrapper that calls `into_any_element`.
+//! Read off a dialog that builds one by `new(id, label, checked)`, sets a
+//! flag byte in place, then `on_change`, and hands it to a `div.child`
+//! wrapper that calls `into_any_element`.
 
 use crate::{
    Found,
@@ -31,7 +31,13 @@ use crate::{
    },
 };
 
-const ANCHOR: &[u8] = b"leave-group-dm-silently";
+/// Dialogs building a checked `Checkbox`. 101056 inlines the leave group DM
+/// one.
+const ANCHORS: [&[u8]; 3] = [
+   b"leave-group-dm-silently",
+   b"suppressed-dont-show-again",
+   b"ptt-permission-dont-show-again",
+];
 /// The type names `into_any_element` gives the component.
 const NAMES: [&[u8]; 2] = [b"leyline::hosted::Checkbox", b"mana_html::hosted::Checkbox"];
 
@@ -56,7 +62,23 @@ pub struct Checkbox {
 /// The builders, or `None` on a build that inlines `new`, which then has
 /// none to call.
 pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
-   let (page, _, hit) = anchored(ix, ANCHOR)?;
+   let mut misses = Vec::new();
+   let mut inlines = false;
+   for anchor in ANCHORS {
+      match read(ix, anchor) {
+         Ok(Some(found)) => return Ok(Some(found)),
+         Ok(None) => inlines = true,
+         Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
+      }
+   }
+   if inlines {
+      return Ok(None);
+   }
+   Err(misses.join("; "))
+}
+
+fn read(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<Checkbox>> {
+   let (page, _, hit) = anchored(ix, anchor)?;
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
@@ -68,7 +90,7 @@ pub fn checkbox(ix: &Index<'_>) -> Found<Option<Checkbox>> {
       .ok_or_else(|| format!("{page:?} doesn't load {hit:#x}"))?;
    let calls = slotted(ix, &steps, &regs, from);
 
-   let len = u64::try_from(ANCHOR.len()).map_err(|err| err.to_string())?;
+   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
    let made = calls
       .iter()
       .position(|at| is_addr(at.call.args[0], hit) && at.call.args[1] == Val::Imm(len))

@@ -699,42 +699,55 @@ fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize
          _ => None,
       }
    };
-   let (_, user) = steps
-      .get(anchor..)?
-      .iter()
-      .take(8)
-      .find_map(|step| frame_slot(load(step)))?;
-   let at = steps
-      .iter()
-      .position(|step| frame_slot(store(step)).is_some_and(|(_, at)| at == user))?;
-   let (user_reg, _) = frame_slot(store(&steps[at]))?;
-   let (id, from, 8) = load(steps.get(at.checked_sub(1)?)?)? else {
-      return None;
+   // macOS x86-64 2.0.101056 reloads the id into a register well before the
+   // load and stores that register, after an unrelated frame load. A byte
+   // load into it in between sits on another branch.
+   let held = |reg: Reg| {
+      steps[..anchor]
+         .iter()
+         .rfind(|step| step.writes & 1 << reg != 0 && !matches!(step.op, Op::Load { size: 1, .. }))
+         .and_then(|step| frame_slot(load(step)))
    };
-   if id != user_reg {
-      return None;
-   }
-   // The tag's load from the props sits just above the id's; 2.0.3 keeps it
-   // in a callee-saved register and spills it to the frame later.
-   let tag_at = (at.saturating_sub(NEAR)..at - 1)
-      .rev()
-      .find(|&before| matches!(load(&steps[before]), Some((_, base, 0)) if base == from))?;
-   let (tag, props, _) = load(&steps[tag_at])?;
-   let some = steps[tag_at + 1..]
-      .iter()
-      .take_while(|step| step.writes & 1 << tag == 0)
-      .find_map(|step| frame_slot(store(step)).filter(|&(reg, _)| reg == tag))
-      .map(|(_, some)| some)?;
-   let tested = steps.iter().any(|step| {
-      step.op
-         == Op::CmpMem {
-            base,
-            offset: some,
-            size: 8,
-            value: 0,
-         }
+   let after = steps.get(anchor..)?.iter().take(8);
+   let loaded = after.clone().find_map(|step| frame_slot(load(step)));
+   let stored = after.clone().filter_map(|step| {
+      let (value, from, _) = store(step)?;
+      (from != base).then(|| held(value)).flatten()
    });
-   (props == from && tested).then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
+   loaded.into_iter().chain(stored).find_map(|(_, user)| {
+      let at = steps
+         .iter()
+         .position(|step| frame_slot(store(step)).is_some_and(|(_, at)| at == user))?;
+      let (user_reg, _) = frame_slot(store(&steps[at]))?;
+      let (id, from, 8) = load(steps.get(at.checked_sub(1)?)?)? else {
+         return None;
+      };
+      if id != user_reg {
+         return None;
+      }
+      // The tag's load from the props sits just above the id's; 2.0.3 keeps
+      // it in a callee-saved register and spills it to the frame later.
+      let tag_at = (at.saturating_sub(NEAR)..at - 1)
+         .rev()
+         .find(|&before| matches!(load(&steps[before]), Some((_, base, 0)) if base == from))?;
+      let (tag, props, _) = load(&steps[tag_at])?;
+      let some = steps[tag_at + 1..]
+         .iter()
+         .take_while(|step| step.writes & 1 << tag == 0)
+         .find_map(|step| frame_slot(store(step)).filter(|&(reg, _)| reg == tag))
+         .map(|(_, some)| some)?;
+      let tested = steps.iter().any(|step| {
+         step.op
+            == Op::CmpMem {
+               base,
+               offset: some,
+               size: 8,
+               value: 0,
+            }
+      });
+      (props == from && tested)
+         .then_some((usize::try_from(some).ok()?, usize::try_from(user).ok()?))
+   })
 }
 
 /// The recipient's `Option<UserId>` in the props the row takes in `x1`: the

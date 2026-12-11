@@ -68,6 +68,14 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
       .flat_map(callees)
       .collect::<Vec<_>>();
    near.extend(near.iter().flat_map(callees).collect::<Vec<_>>());
+   // 101056 calls the state only beside its in-register twin, from functions
+   // that no longer panic in `build_expiry.rs`.
+   let beside = near
+      .iter()
+      .filter(|func| holds(&func.steps(), EXPIRY) && holds(&func.steps(), NAG))
+      .flat_map(|func| func.callers().iter().flat_map(callees).collect::<Vec<_>>())
+      .collect::<Vec<_>>();
+   near.extend(beside);
    near.sort_unstable_by_key(|func| func.start);
    near.dedup_by_key(|func| func.start);
    let found = near
@@ -96,20 +104,21 @@ fn opens(head: &[Step]) -> bool {
       .any(|step| matches!(step.op, Op::Cmp { .. }))
 }
 
+/// Whether `steps` hold `want`. x86 adds the 14 days to a register and
+/// compares with the 7; arm64 builds both with `mov` and `movk`.
+fn holds(steps: &[Step], want: u64) -> bool {
+   steps.iter().any(|step| {
+      match step.op {
+         Op::Imm { value, .. } | Op::Cmp { value, .. } => value == want,
+         Op::Offset { offset, .. } => u64::try_from(offset).is_ok_and(|offset| offset == want),
+         _ => false,
+      }
+   })
+}
+
 fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
    let steps = func.steps();
-   // x86 adds the 14 days to a register and compares with the 7; arm64 builds
-   // both with `mov` and `movk`.
-   let holds = |want: u64| {
-      steps.iter().any(|step| {
-         match step.op {
-            Op::Imm { value, .. } | Op::Cmp { value, .. } => value == want,
-            Op::Offset { offset, .. } => u64::try_from(offset).is_ok_and(|offset| offset == want),
-            _ => false,
-         }
-      })
-   };
-   if !holds(EXPIRY) || !holds(NAG) {
+   if !holds(&steps, EXPIRY) || !holds(&steps, NAG) {
       return None;
    }
    let slot = ix.isa.slot()?;
