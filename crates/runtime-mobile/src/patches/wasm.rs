@@ -278,7 +278,8 @@ pub fn mount_button(
    let target = match slot {
       MountSlot::ComposerActions => Target::Composer,
       MountSlot::HeaderActions => Target::Header,
-      MountSlot::ServerList | MountSlot::AccountActions | MountSlot::GifPicker => {
+      MountSlot::GifPicker => Target::GifPicker,
+      MountSlot::ServerList | MountSlot::AccountActions => {
          return Err(UiRefusal::NotOnThisPlatform);
       },
    };

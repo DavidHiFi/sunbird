@@ -122,7 +122,7 @@ pub enum UiRefusal {
 }
 
 /// A switch that stays on while any plugin holds it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tweak {
    HideFriendRequestCount,
    HideMessageRequestCount,
@@ -750,6 +750,12 @@ pub trait Platform: Sync {
    /// what the platform already holds and never calls into Discord.
    fn front_account(&self) -> FrontAccount {
       FrontAccount::Untracked
+   }
+
+   /// The OS and CPU plugins are matched against, as `std::env::consts`
+   /// names them.
+   fn host(&self) -> (&'static str, &'static str) {
+      (std::env::consts::OS, std::env::consts::ARCH)
    }
 
    /// Keeps the platform's own JS state in `ctx`'s userdata.

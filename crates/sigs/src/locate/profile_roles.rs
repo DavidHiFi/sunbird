@@ -9,6 +9,7 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Native,
@@ -30,15 +31,20 @@ use crate::{
 /// and Linux arm64 moves the offset 4 steps before its read.
 const NEAR: usize = 6;
 
-/// Two patches that draw every role and leave out the toggle under them.
-///
-/// The builder reads the popout's expanded byte twice. The first read flips
-/// it into a collapsed flag, which the first patch holds at the byte itself,
-/// 0 while no toggle can set it. The second read sits past a branch that
-/// skips the "View All Roles" button when every role fits, which the second
-/// patch always takes.
-pub fn expand_roles(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
+/// The patches that draw every role and leave out the toggle under them.
+pub fn expand_roles(ix: &Index<'_>) -> Found<Vec<CodePatch>> {
    let func = ix.literal(b"Collapse Roles").one("profile roles")?;
+   inline_toggle(ix, &func).map(Vec::from).or_else(|inline| {
+      split_toggle(ix, &func).map_err(|split| format!("{inline}; {split}"))
+   })
+}
+
+/// Up to 2.0.100825 the builder reads the popout's expanded byte twice. The
+/// first read flips it into a collapsed flag, which the first patch holds at
+/// the byte itself, 0 while no toggle can set it. The second read sits past a
+/// branch that skips the "View All Roles" button when every role fits, which
+/// the second patch always takes.
+fn inline_toggle(ix: &Index<'_>, func: &Func<'_>) -> Found<[CodePatch; 2]> {
    // macOS 2.0.100825 saves registers and probes the stack through outlined
    // stubs, which a plain call would clobber the first argument across.
    let steps = func.flat_steps();
@@ -319,3 +325,145 @@ fn always_skip(ix: &Index<'_>, guard: &Step) -> Found<CodePatch> {
       _ => Err(format!("the roles button branch at {site:#x} is no patchable je")),
    }
 }
+
+/// 2.0.101056 and later build the toggle in its own helper, the function
+/// loading "Collapse Roles", two calls below the role section. The section's
+/// caller hands the expanded byte to a small helper that flips it into the
+/// collapsed flag and selects how many roles show, then selects it as the
+/// toggle's state, or 2 for no toggle once every role fits. The patches hold
+/// the flag at the byte, select every role, and always select 2.
+fn split_toggle(ix: &Index<'_>, label: &Func<'_>) -> Found<Vec<CodePatch>> {
+   let list = label.callers().one("profile roles list")?;
+   let section = list.callers().one("profile roles section")?;
+   let mut found = Vec::new();
+   for caller in section.callers().iter() {
+      let steps = caller.flat_steps();
+      let mut helper = None;
+      for (at, step) in steps.iter().enumerate() {
+         let Op::Call(target) = step.op else {
+            continue;
+         };
+         if target == section.start {
+            if let Some((from, shown)) = helper.take() {
+               found.push((shown, no_toggle(ix, &steps[from..at])));
+            }
+         } else if let Some(shown) = ix.function(target).and_then(|func| shown_roles(ix, &func)) {
+            helper = Some((at, shown));
+         }
+      }
+   }
+   let [(shown, toggle)] = found
+      .try_into()
+      .map_err(|found: Vec<_>| format!("{} role count helpers, not 1", found.len()))?;
+   let [flag, every] = shown?;
+   Ok(vec![flag, every, toggle?])
+}
+
+/// The most bytes the role count helper takes.
+const HELPER: usize = 0x200;
+
+/// The helper's flip of the expanded byte into the collapsed flag, held at
+/// the byte as [`collapsed_off`] does, and its select of how many roles show,
+/// turned into one that always takes every role, the last select since
+/// arm64 selects the flag first. `None` when `func` is no such helper.
+fn shown_roles(ix: &Index<'_>, func: &Func<'_>) -> Option<Found<[CodePatch; 2]>> {
+   if func.size() > HELPER {
+      return None;
+   }
+   let steps = func.steps();
+   let flip = steps.iter().position(|step| flips(ix, step))?;
+   let select = steps.iter().rposition(|step| conditional_select(ix, step).is_some())?;
+   Some(collapsed_off(ix, &steps, flip.checked_sub(1)?).and_then(|flag| {
+      Ok([flag, always_select(ix, &steps, select, true)?])
+   }))
+}
+
+/// Whether `step` is an x86 `xor` with 1 or an arm64 `eor` with 1.
+fn flips(ix: &Index<'_>, step: &Step) -> bool {
+   match step.native {
+      Native::X86(Mnemonic::Xor) => {
+         ix.image.read(step.at + usize::from(step.len) - 1, 1) == Some(&[1][..])
+      },
+      native => flips_one(native).is_some(),
+   }
+}
+
+/// How many steps before the toggle state select set the 2. Windows arm64
+/// sets it 8 before.
+const TWO_REACH: usize = 12;
+
+/// The select in `steps` after the role count helper's call that picks the
+/// toggle's state or 2, turned into one that always takes the 2.
+fn no_toggle(ix: &Index<'_>, steps: &[Step]) -> Found<CodePatch> {
+   let twos = |at: usize| {
+      steps[at.saturating_sub(TWO_REACH)..at]
+         .iter()
+         .filter_map(|step| match step.op {
+            Op::Imm { reg, value: 2 } => Some(reg),
+            _ => None,
+         })
+         .collect::<Vec<_>>()
+   };
+   let sites = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let (dst, picked) = conditional_select(ix, step)?;
+         let twos = twos(at);
+         let keeps = if ix.isa == Isa::Aarch64 {
+            twos.contains(&picked)
+         } else {
+            twos.contains(&dst)
+         };
+         keeps.then_some(at)
+      })
+      .collect::<Vec<_>>();
+   let [at] = sites[..] else {
+      return Err(format!("{} toggle state selects, not 1", sites.len()));
+   };
+   always_select(ix, steps, at, false)
+}
+
+/// The destination and the register a select takes when its condition holds:
+/// an x86 `cmovne`, or an arm64 `csel` and its first source.
+fn conditional_select(ix: &Index<'_>, step: &Step) -> Option<(Reg, Reg)> {
+   match step.native {
+      Native::X86(Mnemonic::Cmovne) => {
+         let dst = (0..16).find(|reg| step.writes & 1 << reg != 0)?;
+         Some((dst, dst))
+      },
+      Native::Arm64(_) => {
+         let word = u32::from_le_bytes(ix.image.read(step.at, 4)?.try_into().ok()?);
+         (word & 0x7FE0_0C00 == 0x1A80_0000)
+            .then_some(((word & 0x1F) as Reg, (word >> 5 & 0x1F) as Reg))
+      },
+      _ => None,
+   }
+}
+
+/// Patches the select at `at` to always take its first source (arm64, by
+/// condition AL), or on x86 to always move (`cmovae`) or never (`cmovo`) when
+/// `moves` says so, both of which hold after the `test` that sets its flags.
+fn always_select(ix: &Index<'_>, steps: &[Step], at: usize, moves: bool) -> Found<CodePatch> {
+   let select = &steps[at];
+   if ix.isa == Isa::Aarch64 {
+      let word = u32::from_le_bytes(
+         ix.image
+            .read(select.at, 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| format!("{:#x} is unmapped", select.at))?,
+      );
+      return CodePatch::at(ix, select.at, &(word & !0xF000 | 0xE000).to_le_bytes());
+   }
+   let flags = steps[..at]
+      .iter()
+      .rev()
+      .take(NEAR)
+      .find(|step| matches!(step.native, Native::X86(Mnemonic::Test | Mnemonic::Cmp)));
+   if !matches!(flags.map(|step| step.native), Some(Native::X86(Mnemonic::Test))) {
+      return Err(format!("no test sets the flags of the cmovne at {:#x}", select.at));
+   }
+   let opcode = select.at + usize::from(select.len) - 2;
+   CodePatch::at(ix, opcode, &[if moves { 0x43 } else { 0x40 }])
+}
+

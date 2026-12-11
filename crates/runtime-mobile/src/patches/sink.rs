@@ -42,6 +42,7 @@ use crate::{
       PAGE,
       Patches,
       ROOT_ID,
+      SlotKind,
       aids,
       patches,
       profile::profile_user,
@@ -437,7 +438,19 @@ impl Patches {
             matches!(op, Op::Create { id, props, .. } | Op::Update { id, props }
                if self.patched_lists.contains_key(id) && get_prop(props, Prop::ON).is_some())
          });
-      unhides_hidden || updates_list_on || rewrites_children || recolors || tabbed
+      let switches_expressions = ops.iter().any(|op| {
+         matches!(op, Op::Update { props, .. }
+            if get_prop(props, prop!("accessibilitySelected")).is_some())
+      }) && self
+         .slots
+         .iter()
+         .any(|slot| slot.kind == SlotKind::Target(Target::GifPicker));
+      unhides_hidden
+         || updates_list_on
+         || rewrites_children
+         || recolors
+         || tabbed
+         || switches_expressions
    }
 
    fn splice(&self, op: Op, splice: &mut Splice, out: &mut Vec<Op>) {

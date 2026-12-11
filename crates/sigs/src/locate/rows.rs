@@ -168,21 +168,27 @@ fn name_builder(ix: &Index<'_>, anchors: &[usize]) -> Found<MemberRow> {
       .flat_map(|row| handed_id(ix, row, anchors, &starts, first))
       .collect::<Vec<_>>();
    builders.sort_unstable();
-   let mut counts = builders
+   let counts = builders
       .chunk_by(|a, b| a == b)
       .map(|run| (run.len(), run[0]))
       .collect::<Vec<_>>();
-   counts.sort_unstable_by(|a, b| b.cmp(a));
-   let builder = match counts[..] {
-      [(rows, builder), ..] if rows >= 2 && counts.get(1).is_none_or(|&(next, _)| next < rows) => {
-         builder
-      },
-      _ => {
-         return Err(format!(
-            "member name builder matched {} times",
-            counts.len()
-         ));
-      },
+   let most = counts.iter().map(|&(rows, _)| rows).max().unwrap_or(0);
+   let mut leaders = counts
+      .into_iter()
+      .filter(|&(rows, _)| rows == most && rows >= 2)
+      .collect::<Vec<_>>();
+   // A style setter on 2.0.101321's Linux build takes the same slot in as many
+   // rows, and is called from many other places too.
+   if leaders.len() > 1 {
+      leaders.retain(|&(rows, builder)| {
+         ix.func(builder).is_ok_and(|func| func.flat_call_sites().len() == rows)
+      });
+   }
+   let &[(_, builder)] = &leaders[..] else {
+      return Err(format!(
+         "member name builder matched {} times",
+         leaders.len()
+      ));
    };
    let func = ix.func(builder)?;
    let sites = func.flat_call_sites();

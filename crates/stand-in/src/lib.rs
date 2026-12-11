@@ -9,6 +9,7 @@
 //! gateway frame `{"t": EVENT, "d": {...}}` and dispatching it.
 
 use std::{
+   collections::VecDeque,
    ffi::c_void,
    hint::black_box,
    slice,
@@ -195,6 +196,80 @@ extern "C" fn message_delete(
    OK
 }
 
+/// The payloads [`accept`] took, oldest first, as the hooks before it left
+/// them.
+static TAKEN: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Accepts any payload, for the events [`stand_in_gateway_events`] adds.
+extern "C" fn accept(_store: *mut Store, event: *const Event, _ctx: *mut c_void) -> HandlerResult {
+   // SAFETY: dispatch passes a live event.
+   let Some(data) = (unsafe { (*event).data.as_str() }).filter(|data| !data.is_empty()) else {
+      return bad_payload();
+   };
+   TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push_back(data.to_owned());
+   OK
+}
+
+/// Moves the oldest payload an added event's handler took into `out` and
+/// returns its length, 0 when none is left or it is longer than `cap`.
+///
+/// # Safety
+///
+/// `out` points at `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stand_in_gateway_taken(out: *mut u8, cap: usize) -> usize {
+   let taken = TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .pop_front()
+      .unwrap_or_default();
+   if taken.len() > cap {
+      return 0;
+   }
+   // SAFETY: the caller gives `cap` writable bytes, and `taken` fits.
+   unsafe { out.copy_from_nonoverlapping(taken.as_ptr(), taken.len()) };
+   taken.len()
+}
+
+/// The table [`stand_in_gateway_events`] built, which replaces [`REGISTRY`].
+static EVENTS: Mutex<&'static [Entry]> = Mutex::new(&[]);
+
+// SAFETY: every pointer in an entry names leaked, immutable data or code.
+unsafe impl Send for Entry {}
+// SAFETY: as above.
+unsafe impl Sync for Entry {}
+
+/// Replaces the registry with one `{name, handler}` record per line of
+/// `names`, the way a build with those events lays its table out, and returns
+/// the first record. Call it before anything hooks the registry.
+///
+/// # Safety
+///
+/// `names` points at `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stand_in_gateway_events(names: *const u8, len: usize) -> *const c_void {
+   // SAFETY: forwarded from the caller.
+   let bytes = unsafe { slice::from_raw_parts(names, len) };
+   let entries = String::from_utf8_lossy(bytes)
+      .lines()
+      .filter(|name| !name.is_empty())
+      .map(|name| {
+         Entry {
+            name:    Str::new(name.to_owned().leak()),
+            handler: black_box(accept),
+         }
+      })
+      .collect::<Vec<Entry>>()
+      .leak();
+   *EVENTS
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner) = entries;
+   entries.as_ptr().cast()
+}
+
 #[derive(Deserialize)]
 struct Frame<'a> {
    t: &'a str,
@@ -219,7 +294,15 @@ pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize) 
    // black_box keeps LTO from folding the table into a switch with the handlers
    // inlined, which would leave nothing for the registry anchor to find.
    let registry = black_box(&REGISTRY);
-   let Some(entry) = registry.0.iter().find(|entry| {
+   let added = *EVENTS
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
+   let entries = if added.is_empty() {
+      &registry.0[..]
+   } else {
+      added
+   };
+   let Some(entry) = entries.iter().find(|entry| {
       // SAFETY: registry names are static strings.
       (unsafe { entry.name.as_str() }) == Some(frame.t)
    }) else {

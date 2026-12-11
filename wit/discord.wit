@@ -60,6 +60,27 @@ interface discord {
    resource interceptor;
 
    get: async func(path: string) -> result<response, request-error>;
+
+   /// A GIF in the signed-in account's favorites.
+   record favorite-gif {
+      /// What a message sends to show it.
+      url: string,
+      /// The media file the picker plays.
+      src: string,
+      width: u32,
+      height: u32,
+   }
+
+   enum favorites-error {
+      no-session-yet,
+      network,
+      /// Discord's settings answered without favorites that decode.
+      unreadable,
+   }
+
+   /// The signed-in account's favorite GIFs, in the order its GIF picker shows them.
+   favorite-gifs: async func() -> result<list<favorite-gif>, favorites-error>;
+
    /// Sees the client's own requests and their responses without changing them.
    observe: func(tag: u32, route: route) -> interceptor;
 }
