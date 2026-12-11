@@ -75,14 +75,55 @@ pub struct GifLayout {
    pub height: usize,
    pub video:  usize,
    pub size:   usize,
+   /// A field past the five the star knows (`gif_src` on 2.0.101368), which
+   /// a favorite the runtime builds must still hold a valid value in.
+   #[serde(default)]
+   pub extra:  Option<GifExtra>,
+}
+
+/// A later `GifFavorite` field and the empty value the runtime writes there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GifExtra {
+   /// A `String`, written as `String::new()`.
+   String(usize),
+   /// An `Option<String>`, written as `None`.
+   OptionString(usize),
+}
+
+impl GifExtra {
+   #[must_use]
+   pub const fn offset(self) -> usize {
+      match self {
+         Self::String(at) | Self::OptionString(at) => at,
+      }
+   }
+
+   /// The field's three words, capacity first as the runtime lays Strings
+   /// out: an empty `String` or `None`, whose niche is the capacity
+   /// `isize::MIN`.
+   #[must_use]
+   pub const fn empty(self) -> [usize; 3] {
+      match self {
+         Self::String(_) => [0, 1, 0],
+         Self::OptionString(_) => [1 << (usize::BITS - 1), 0, 0],
+      }
+   }
 }
 
 /// Room the runtime reserves for a `GifFavorite` it builds.
 pub const GIF_CAP: usize = 0x80;
 
 impl GifLayout {
-   fn new([url, src, width, height, video]: [usize; 5]) -> Found<Self> {
-      let mut fields = [(url, 24), (src, 24), (width, 4), (height, 4), (video, 1)];
+   fn new(offsets: [usize; 5]) -> Found<Self> {
+      Self::with_extra(offsets, None)
+   }
+
+   fn with_extra(
+      [url, src, width, height, video]: [usize; 5],
+      extra: Option<GifExtra>,
+   ) -> Found<Self> {
+      let mut fields = vec![(url, 24), (src, 24), (width, 4), (height, 4), (video, 1)];
+      fields.extend(extra.map(|extra| (extra.offset(), 24)));
       let size = fields
          .iter()
          .map(|&(at, len)| at + len)
@@ -100,6 +141,7 @@ impl GifLayout {
          height,
          video,
          size,
+         extra,
       })
    }
 }
@@ -227,15 +269,16 @@ fn serde_item_layout(ix: &Index<'_>) -> Found<ItemLayout> {
 fn debug_item_layout(ix: &Index<'_>) -> Found<ItemLayout> {
    let item = debug::struct_fields(ix, b"MediaItem")?;
    let gif_fields = debug::struct_fields(ix, b"GifFavorite")?;
+   let names = ["url", "src", "width", "height", "video"];
    let mut offsets = [0; 5];
-   for (offset, name) in offsets.iter_mut().zip(["url", "src", "width", "height", "video"]) {
+   for (offset, name) in offsets.iter_mut().zip(names) {
       *offset = gif_fields.offset(name)?;
    }
-   let gif = GifLayout::new(offsets)?;
    let string = item.vtable("url")?;
    if gif_fields.vtable("url")? != string || gif_fields.vtable("src")? != string {
       return Err("MediaItem and GifFavorite URLs are not one String layout".to_owned());
    }
+   let gif = GifLayout::with_extra(offsets, gif_extra(ix, &gif_fields, &names, string)?)?;
    if !debug::none_is_max(ix, debug::vtable_fmt(ix, item.vtable("gif_favorite")?)?) {
       return Err("MediaItem optional String niche changed".to_owned());
    }
@@ -248,6 +291,31 @@ fn debug_item_layout(ix: &Index<'_>) -> Found<ItemLayout> {
       height: item.offset("height")?,
       gif,
    })
+}
+
+/// The one `GifFavorite` field past `known`, typed by its `Debug` vtable so
+/// the runtime can fill it; more than one, or another type, is a layout the
+/// runtime cannot build favorites in.
+fn gif_extra(
+   ix: &Index<'_>,
+   fields: &debug::DebugStruct,
+   known: &[&str],
+   string: usize,
+) -> Found<Option<GifExtra>> {
+   let mut extra = fields.fields.iter().filter(|field| !known.contains(&field.name.as_str()));
+   let Some(field) = extra.next() else {
+      return Ok(None);
+   };
+   if let Some(more) = extra.next() {
+      return Err(format!("GifFavorite has fields {} and {} past the five the star knows", field.name, more.name));
+   }
+   if field.vtable == string {
+      return Ok(Some(GifExtra::String(field.offset)));
+   }
+   if debug::none_is_min_cap(ix, debug::vtable_fmt(ix, field.vtable)?) {
+      return Ok(Some(GifExtra::OptionString(field.offset)));
+   }
+   Err(format!("GifFavorite.{} is neither a String nor an Option<String>", field.name))
 }
 
 /// `MediaKind`'s discriminant for `name`, from the `Debug` `fmt` `MediaItem`
@@ -1296,6 +1364,7 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
 #[cfg(test)]
 mod tests {
    use super::{
+      GifExtra,
       GifLayout,
       validate_ranges,
    };
@@ -1312,5 +1381,14 @@ mod tests {
    fn gif_favorite_size_covers_its_last_field() {
       assert_eq!(GifLayout::new([0, 24, 48, 52, 56]).unwrap().size, 64);
       assert!(GifLayout::new([0, 16, 48, 52, 56]).is_err());
+   }
+
+   #[test]
+   fn gif_favorite_size_covers_a_later_field() {
+      // 2.0.101368: gif_src at 0x30, after url and src, before the numbers.
+      let extra = Some(GifExtra::OptionString(0x30));
+      assert_eq!(GifLayout::with_extra([0, 0x18, 0x48, 0x4c, 0x50], extra).unwrap().size, 0x58);
+      assert_eq!(GifLayout::with_extra([0, 24, 48, 52, 56], Some(GifExtra::String(64))).unwrap().size, 88);
+      assert!(GifLayout::with_extra([0, 0x18, 0x48, 0x4c, 0x50], Some(GifExtra::String(0x40))).is_err());
    }
 }

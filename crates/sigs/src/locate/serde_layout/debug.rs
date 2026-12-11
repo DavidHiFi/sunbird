@@ -403,6 +403,17 @@ pub fn none_is_max(ix: &Index<'_>, fmt: usize) -> bool {
    })
 }
 
+/// Whether the `Debug` `fmt` at `fmt` is `Option<String>`'s, which tells
+/// `None` by the capacity niche `isize::MIN`: a `movabs` of it, or a compare
+/// against it.
+pub fn none_is_min_cap(ix: &Index<'_>, fmt: usize) -> bool {
+   const NICHE: u64 = 1 << 63;
+   head_at(ix, fmt, 16).iter().any(|step| {
+      matches!(step.op,
+         Op::Imm { value: NICHE, .. } | Op::Cmp { value: NICHE, .. } | Op::CmpMem { value: NICHE, .. })
+   })
+}
+
 #[cfg(test)]
 mod tests {
    use super::words;
