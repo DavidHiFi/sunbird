@@ -862,7 +862,7 @@ fn presence(json: &Json) -> Option<gateway::Presence> {
    let activities = json
       .get("activities")
       .and_then(Json::as_array)
-      .map(|list| {
+      .map_or_default(|list| {
          list
             .iter()
             .take(PRESENCE_ACTIVITIES)
@@ -880,8 +880,7 @@ fn presence(json: &Json) -> Option<gateway::Presence> {
                }
             })
             .collect()
-      })
-      .unwrap_or_default();
+      });
    Some(gateway::Presence {
       user:       snowflake(json.get("user")?.get("id"))?,
       guild:      snowflake(json.get("guild_id")),
