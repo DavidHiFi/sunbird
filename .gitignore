@@ -37,6 +37,7 @@
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
+!crates/runtime-desktop/src/window/*.ico
 !crates/inject/testdata/
 !crates/inject/testdata/*.bin
 !crates/runtime/phoenix.d.ts
