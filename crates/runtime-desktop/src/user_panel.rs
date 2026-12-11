@@ -39,6 +39,7 @@ use crate::{
       W_FULL,
       gpui_px,
       gpui_rems,
+      zoomed,
       h_row,
       image_any,
       push_any,
@@ -87,6 +88,8 @@ pub struct Panel {
 }
 
 static PANELS: Mutex<Vec<Panel>> = Mutex::new(Vec::new());
+/// The first draw with something of ours in it is logged once.
+static TOLD: std::sync::Once = std::sync::Once::new();
 
 type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize;
 
@@ -121,8 +124,10 @@ const OVERFLOW_HIDDEN: u8 = 2;
 const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
 /// A panel's padding and line, its title over its subtitle, and the gap before
-/// each part after them. Spacers hold this much room, so the parts have fixed
-/// heights.
+/// each part after them, in px at Discord's 100% zoom. Spacers hold this much
+/// room, so the parts have fixed heights, all in rems ([`zoomed`]): Mana's text
+/// follows the rem size, and at a larger text size a px room clipped its
+/// second line.
 const FRAME_PX: f32 = 17.0;
 const TEXT_PX: f32 = 38.0;
 /// What each line after the first adds to the title and to the subtitle (a
@@ -137,6 +142,10 @@ const BUTTONS_PX: f32 = 28.0;
 /// rounding.
 const IMAGE_GAP_PX: f32 = 8.0;
 const IMAGE_RADIUS_PX: f32 = 4.0;
+const PAD_PX: f32 = 8.0;
+/// The row the account buttons take above the account row: its padding
+/// (twice [`PAD_PX`]) and 1 px line around one 2rem (32 px) button box.
+const ACCOUNT_ROW_PX: f32 = 49.0;
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
@@ -320,10 +329,19 @@ pub fn join(stack: *mut RawDiv) {
             top += px;
          }
       }
+      let count = cards.len();
       drop(panels);
+      let above = crate::composer::buttons::above();
+      if above && let Some(card) = account_card(top) {
+         room.push(ACCOUNT_ROW_PX);
+         cards.push(card);
+      }
       if cards.is_empty() {
          return;
       }
+      TOLD.call_once(|| {
+         log::info!("user panel: drew {count} panels, account buttons above: {above}");
+      });
       // SAFETY: `stack` holds the div `Div::id` just returned, and gets back
       // the div it becomes.
       let mut div = unsafe { ptr::read(stack) };
@@ -343,10 +361,31 @@ fn spacer(px: f32) -> Option<RawDiv> {
    let mut spacer = raw_div()?;
    style_div(&mut spacer, |s| {
       s.length(s.at.size[0], W_FULL);
-      s.length(s.at.size[1], gpui_px(px));
+      s.length(s.at.size[1], zoomed(px));
       s.float(s.at.flex_shrink, 0.0);
    });
    Some(spacer)
+}
+
+/// The account buttons' row, laid over the last spacer, right above the
+/// account row, set off by a line like the panels.
+fn account_card(top: f32) -> Option<RawDiv> {
+   let row = crate::composer::buttons::account_row()?;
+   let line = mana_theme::color_to_hsla(mana_theme::sunbird_palette().border, None);
+   let mut card = h_row(0.0, false)?;
+   style_div(&mut card, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], zoomed(top));
+      s.length(s.at.inset[1], gpui_px(0.0));
+      s.length(s.at.inset[3], gpui_px(0.0));
+      s.length(s.at.size[1], zoomed(ACCOUNT_ROW_PX));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      s.lengths(&s.at.padding, zoomed(PAD_PX));
+      s.length(s.at.border_widths[2], gpui_px(1.0));
+      s.hsla(s.at.border_color, line);
+   });
+   Some(push_div(card, row))
 }
 
 /// Panel `index`: its title over its subtitle, then its buttons spread across
@@ -361,13 +400,13 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let mut card = v_stack(GAP_PX)?;
    style_div(&mut card, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(top));
+      s.length(s.at.inset[0], zoomed(top));
       s.length(s.at.inset[1], gpui_px(0.0));
       s.length(s.at.inset[3], gpui_px(0.0));
-      s.length(s.at.size[1], gpui_px(px));
+      s.length(s.at.size[1], zoomed(px));
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-      s.lengths(&s.at.padding, gpui_px(8.0));
+      s.lengths(&s.at.padding, zoomed(PAD_PX));
       s.length(s.at.border_widths[2], gpui_px(1.0));
       s.hsla(s.at.border_color, line);
    });
@@ -403,8 +442,8 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
    if let Some(mut image) = image_any(url, TEXT_PX, TEXT_PX, 0.0) {
       let mut frame = raw_div()?;
       style_div(&mut frame, |s| {
-         s.length(s.at.size[0], gpui_px(TEXT_PX));
-         s.length(s.at.size[1], gpui_px(TEXT_PX));
+         s.length(s.at.size[0], zoomed(TEXT_PX));
+         s.length(s.at.size[1], zoomed(TEXT_PX));
          s.float(s.at.flex_shrink, 0.0);
          s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
          s.lengths(&s.at.corner_radii, gpui_px(IMAGE_RADIUS_PX));
@@ -426,7 +465,7 @@ fn progress_bar(
    let mut part = v_stack(4.0)?;
    style_div(&mut part, |s| {
       s.length(s.at.size[0], W_FULL);
-      s.length(s.at.size[1], gpui_px(PROGRESS_PX));
+      s.length(s.at.size[1], zoomed(PROGRESS_PX));
    });
    let mut bar = raw_div()?;
    style_div(&mut bar, |s| {
@@ -452,8 +491,8 @@ fn progress_bar(
    for text in [&progress.start, &progress.end] {
       let mut label = raw_div()?;
       style_div(&mut label, |s| {
-         s.length(s.at.font_size, gpui_px(12.0));
-         s.length(s.at.line_height, gpui_px(16.0));
+         s.length(s.at.font_size, zoomed(12.0));
+         s.length(s.at.line_height, zoomed(16.0));
          s.hsla(s.at.text_color, muted);
       });
       let mut text = str_to_any(text)?;
@@ -469,7 +508,7 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
    let mut cell = h_row(0.0, false)?;
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.lengths(&s.at.padding, gpui_px(4.0));
+      s.lengths(&s.at.padding, zoomed(4.0));
    });
    if let Some(mut icon) = button
       .icon
@@ -479,8 +518,8 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
    } else {
       let mut label = raw_div()?;
       style_div(&mut label, |s| {
-         s.length(s.at.font_size, gpui_px(13.0));
-         s.length(s.at.line_height, gpui_px(18.0));
+         s.length(s.at.font_size, zoomed(13.0));
+         s.length(s.at.line_height, zoomed(18.0));
          s.hsla(s.at.text_color, color);
       });
       let mut text = str_to_any(&button.label)?;
