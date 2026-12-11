@@ -21,8 +21,14 @@ unless this is given. With it, the pinned build is staged in the launcher's manu
 the launcher swaps in over the newer one on the next start. The newer app folder is copied to
 -WorkDir first.
 
+.PARAMETER StageFrom
+A saved Discord app folder to install instead of the pin, for a build newer than Sunbird's pin
+once the fork's hooks are checked against it. The current app folder is copied to -WorkDir first,
+and a build newer than the pin turns hold_discord_at_pin off in launcher.conf.
+
 .EXAMPLE
 .\scripts\halocord-update.ps1 -ToPin -Restart -WorkDir "D:\Agent Work\sunbird-rollback"
+.\scripts\halocord-update.ps1 -StageFrom "D:\Agent Work\sunbird-rollback\discord-app-2.0.101368" -Restart
 .\scripts\halocord-update.ps1 -Restart   # the whole update: Discord, rebase, build, install, restart
 .\scripts\halocord-update.ps1            # same, but the change waits for the next Discord start
 .\scripts\halocord-update.ps1 -NoRebase  # build and install the branch as it is
@@ -37,6 +43,7 @@ param(
    [switch]$DebugShell,
    [switch]$Rollback,
    [switch]$ToPin,
+   [string]$StageFrom = "",
    [string]$Upstream = "upstream",
    [string]$Base = "main",
    [string]$TargetDir = $(if ($env:HALOCORD_TARGET) { $env:HALOCORD_TARGET } else { "" }),
@@ -85,18 +92,43 @@ function Set-Dll([string]$from) {
    Copy-Item -LiteralPath $from $dll -Force
 }
 
-function Disable-AutoUpdate {
+function Set-ConfValue([string]$key, [string]$value) {
    if (-not (Test-Path -LiteralPath $conf)) { return }
    $text = [IO.File]::ReadAllText($conf, [Text.UTF8Encoding]::new($false))
-   if ($text -match "(?m)^auto_update=false\s*$") { return }
+   if ($text -match "(?m)^$key=$value\s*$") { return }
    Save-Backup $conf
-   if ($text -match "(?m)^auto_update=") {
-      $text = $text -replace "(?m)^auto_update=.*$", "auto_update=false"
+   if ($text -match "(?m)^$key=") {
+      $text = $text -replace "(?m)^$key=.*$", "$key=$value"
    } else {
-      $text = $text.TrimEnd() + "`nauto_update=false`n"
+      $text = $text.TrimEnd() + "`n$key=$value`n"
    }
    [IO.File]::WriteAllText($conf, $text, [Text.UTF8Encoding]::new($false))
-   Write-Host "launcher.conf: auto_update=false"
+   Write-Host "launcher.conf: $key=$value"
+}
+
+function Disable-AutoUpdate { Set-ConfValue "auto_update" "false" }
+
+# Stages a saved Discord app folder (such as one Save-AppCopy made) in the launcher's manual slot,
+# which the launcher swaps in on the next start whatever its version. A build newer than the pin
+# also turns "Keep Discord on Sunbird's build" off, or the Updater would hold it back again.
+function Save-StagedApp([string]$from) {
+   $exe = Find-Client $from
+   if (-not $exe) { throw "$from has no Discord program" }
+   $version = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+   $staging = Join-Path $env:LOCALAPPDATA "Sunbird\discord"
+   $ready = Join-Path $staging "manual"
+   $size = (Get-ChildItem -LiteralPath $from -Recurse -File | Measure-Object Length -Sum).Sum
+   $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($staging))
+   if ($drive.AvailableFreeSpace - $size -lt 20GB) { throw "$($drive.Name) is too full to stage Discord $version." }
+   New-Item -ItemType Directory -Force $staging | Out-Null
+   Remove-Item -LiteralPath $ready -Recurse -Force -ErrorAction SilentlyContinue
+   Copy-Item -LiteralPath $from $ready -Recurse -Force
+   [IO.File]::WriteAllText((Join-Path $staging "manual.label"), "Discord $version", [Text.UTF8Encoding]::new($false))
+   $pins = Get-Content -LiteralPath (Join-Path $repo "web\discord.json") -Raw | ConvertFrom-Json
+   if ([version]$version -gt [version]$pins.distros.'windows-x86_64'.version) {
+      Set-ConfValue "hold_discord_at_pin" "false"
+   }
+   Write-Host "Staged Discord $version from $from; the next start installs it."
 }
 
 # Local steps to re-apply after an update (shortcut icons, plugin choices). One command per
@@ -241,7 +273,10 @@ if ($Rollback) {
 Push-Location $repo
 try {
    New-Item -ItemType Directory -Force $WorkDir | Out-Null
-   if (-not $NoDiscord -and (Save-DiscordPin)) { [void](Save-AppCopy) }
+   if ($StageFrom) {
+      [void](Save-AppCopy)
+      Save-StagedApp $StageFrom
+   } elseif (-not $NoDiscord -and (Save-DiscordPin)) { [void](Save-AppCopy) }
 
    if (-not $NoRebase) {
       if (git status --porcelain --untracked-files=no) { throw "The working tree has changes; commit or stash them first." }
