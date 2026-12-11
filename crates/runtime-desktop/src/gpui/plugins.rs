@@ -10,12 +10,15 @@ use super::{
    Builder,
    DesktopCompat,
    PluginFilter,
+   PluginSource,
    RawDiv,
    UiState,
+   authors_of,
    chain,
    chrome::Theme,
    fraction,
    gpui_px,
+   has_author,
    matches_query,
 };
 
@@ -43,40 +46,82 @@ pub(super) fn render_tab(
    ui: &UiState,
    search: Option<crate::modal::PageField>,
 ) -> RawDiv {
-   const FILTERS: [PluginFilter; 3] = [
-      PluginFilter::All,
-      PluginFilter::Enabled,
-      PluginFilter::Disabled,
-   ];
-   let dropdown = super::page::Dropdown {
-      label:   ui.filter.label(),
+   const ANY_AUTHOR: &str = "Any author";
+   let authors = authors_of(plugins);
+   // A saved author whose plugins are all gone filters nothing.
+   let chosen = ui.author.as_ref().filter(|author| authors.contains(author));
+   let enabled = super::page::Dropdown {
+      id:      "sunbird-plugin-filter",
+      label:   ui.filter.label().to_owned(),
       open:    ui.filter_open,
       toggle:  Action::ToggleFilterMenu,
-      options: FILTERS
+      options: PluginFilter::ALL
          .into_iter()
          .map(|filter| {
             (
-               filter.label(),
+               filter.label().to_owned(),
                filter == ui.filter,
                Action::SetFilter(filter),
             )
          })
          .collect(),
    };
-   let (root, query) = super::page::toolbar(b, root, search, &dropdown, toolbar_actions(b));
+   let source = super::page::Dropdown {
+      id:      "sunbird-plugin-source",
+      label:   ui.source.label().to_owned(),
+      open:    ui.source_open,
+      toggle:  Action::ToggleSourceMenu,
+      options: PluginSource::ALL
+         .into_iter()
+         .map(|source| {
+            (
+               source.label().to_owned(),
+               source == ui.source,
+               Action::SetSourceFilter(source),
+            )
+         })
+         .collect(),
+   };
+   let author = super::page::Dropdown {
+      id:      "sunbird-plugin-author",
+      label:   chosen.cloned().unwrap_or_else(|| ANY_AUTHOR.to_owned()),
+      open:    ui.author_open,
+      toggle:  Action::ToggleAuthorMenu,
+      options: std::iter::once((None, ANY_AUTHOR.to_owned()))
+         .chain(
+            authors
+               .iter()
+               .map(|author| (Some(author.clone()), author.clone())),
+         )
+         .map(|(author, label)| {
+            let picked = author.as_ref() == chosen;
+            (label, picked, Action::SetAuthorFilter(author))
+         })
+         .collect(),
+   };
+   let (root, query) = super::page::toolbar(
+      b,
+      root,
+      search,
+      &[enabled, source, author],
+      toolbar_actions(b),
+   );
 
    let cards = plugins
       .iter()
       .filter(|plugin| {
+         let searchable = format!("{} {}", plugin.name, plugin.display_name());
          ui.filter.keeps(plugin)
-            && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
+            && ui.source.keeps(plugin)
+            && chosen.is_none_or(|author| has_author(plugin, author))
+            && matches_query(&searchable, plugin.header.description.as_deref(), &query)
       })
       .map(|plugin| card(b, plugin))
       .collect();
    let empty = if plugins.is_empty() {
-      "Open Plugin Catalog to install plugins."
+      "Open the Plugin Catalog to add plugins."
    } else {
-      "No plugins match the current filters."
+      "No plugins match these filters."
    };
    b.push_div(root, grid(b, "Plugins", cards, empty))
 }
@@ -97,7 +142,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions = b.push_button(
       actions,
       "sunbird-toolbar-install-url",
-      "+ URL",
+      "Add from link",
       BtnVariant::Primary,
       BtnSize::Small,
       Action::OpenInstallUrl,
@@ -105,7 +150,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions = b.push_button(
       actions,
       "sunbird-toolbar-install-file",
-      "+ File",
+      "Add from file",
       BtnVariant::Secondary,
       BtnSize::Small,
       Action::InstallFromFile,
@@ -113,7 +158,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions = b.push_button(
       actions,
       "sunbird-plugins-folder",
-      "Open Folder",
+      "Open folder",
       BtnVariant::Secondary,
       BtnSize::Small,
       Action::OpenPluginsFolder,
@@ -122,7 +167,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions = b.push_button(
       actions,
       "sunbird-bulk-enable",
-      "Enable All",
+      "Turn all on",
       BtnVariant::Secondary,
       BtnSize::Small,
       Action::SetAllPlugins(true),
@@ -130,7 +175,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
    actions = b.push_button(
       actions,
       "sunbird-bulk-disable",
-      "Disable All",
+      "Turn all off",
       BtnVariant::Secondary,
       BtnSize::Small,
       Action::SetAllPlugins(false),
@@ -159,10 +204,10 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    } else {
       b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
    };
-   let text = card_text(b, &plugin.name, &desc, badge);
+   let text = card_text(b, &plugin.display_name(), &desc, badge);
 
    let mut controls = b.h_row(8.0, false);
-   let (svg, fallback) = if plugin.settings.is_empty() {
+   let (svg, fallback) = if plugin.settings.is_empty() && !plugin.header.has_settings {
       (INFO_SVG, "i")
    } else {
       (GEAR_SVG, "\u{2699}")

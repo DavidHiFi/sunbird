@@ -79,6 +79,8 @@ enum Build {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct Manifest {
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   name:        Option<String>,
    description: String,
    version:     String,
    author:      String,
@@ -88,6 +90,8 @@ struct Manifest {
    platform:    Option<Vec<String>>,
    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
    unlisted:    bool,
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   settings:    bool,
 }
 
 /// One line of output per plugin.

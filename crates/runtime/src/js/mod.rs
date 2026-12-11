@@ -502,6 +502,7 @@ impl Engine {
                   name: name.clone(),
                   state: loaded.state.clone(),
                   installed: !matches!(loaded.origin, Origin::Bundled),
+                  bundled: !matches!(loaded.origin, Origin::Installed),
                   header: loaded.header.clone(),
                   settings,
                   permissions: loaded
