@@ -178,6 +178,15 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
       LIST_DRAWN.get(),
    );
+   {
+      static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+      let id = unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() };
+      let app = unsafe { ptr::with_exposed_provenance::<*mut c_void>(cx).read() };
+      let state = unsafe { crate::modal::entity_state(app, id) } as usize;
+      if LAST.swap(state, Ordering::Relaxed) != state {
+         log::info!("H-DEBUG composer state @ {state:#x} id {id:#x} pane {:#x}", pane as usize);
+      }
+   }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
    if !pending.iter().any(|edit| edit.channel == channel as u64) {
       return;
