@@ -85,7 +85,21 @@ interface discord-write {
       body: option<string>,
    }
 
+   /// A file `send-multipart` attaches.
+   record upload {
+      /// The name Discord shows, without folders, quotes or line breaks.
+      filename: string,
+      /// Like `image/png`.
+      content-type: string,
+      bytes: list<u8>,
+   }
+
    send: async func(request: write) -> result<response, request-error>;
+   /// `send` as `multipart/form-data`, the way Discord's message endpoints take
+   /// attachments: `request.body` as the `payload_json` part, then each upload as
+   /// `files[0]`, `files[1]` and on. At most 10 uploads and 256 MiB in all; a bad
+   /// name or type is `bad-path`.
+   send-multipart: async func(request: write, files: list<upload>) -> result<response, request-error>;
    /// Runs one of the client's own named commands, like `list_guilds`, with a JSON object of
    /// arguments, and returns its JSON result. Desktop only. Many act as the account.
    command: async func(name: string, args: string) -> result<string, string>;
