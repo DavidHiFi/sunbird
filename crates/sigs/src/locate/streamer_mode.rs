@@ -39,7 +39,10 @@ use crate::{
    Found,
    index::{
       Index,
-      flow::jumps_away,
+      flow::{
+         calls,
+         jumps_away,
+      },
       op::{
          Op,
          Step,
@@ -173,8 +176,12 @@ fn copy64(ix: &Index<'_>, step: &Step) -> Option<(Register, Register)> {
    .then(|| (insn.op0_register(), insn.op1_register()))
 }
 
+/// A call (direct or through a register or memory, which may change any
+/// caller-saved register), jump, branch or return.
 const fn transfers(step: &Step) -> bool {
    matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret)
+      || calls(step)
+      || jumps_away(step)
 }
 
 /// Where the branches and jumps in `steps` land.
