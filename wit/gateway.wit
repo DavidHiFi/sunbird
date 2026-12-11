@@ -107,6 +107,19 @@ interface stores {
    /// Message `id` as Discord last drew it in chat, which holds messages the cache never stored,
    /// else as the cache holds it. Desktop keeps drawn messages while a plugin decorates them.
    find-message: async func(id: snowflake) -> option<message>;
+
+   /// What a decorator needs of a message Discord drew.
+   record drawn {
+      channel: snowflake,
+      guild: option<snowflake>,
+      author: option<snowflake>,
+      content: string,
+   }
+
+   /// Message `id` as Discord last drew it in chat, answered at once from memory and never from
+   /// the cache, so a decorator's `render` may call it. Desktop keeps drawn messages while a
+   /// plugin decorates them.
+   drawn-message: func(id: snowflake) -> option<drawn>;
 }
 
 interface gateway-handler {
@@ -143,6 +156,17 @@ interface rewrite {
       -> result<local-override, string>;
    /// Shows channel or thread `channel` as `name`.
    rename-channel: async func(channel: snowflake, name: string) -> result<local-override, string>;
+
+   /// Marks message `id` in `channel` as one this plugin made on this device only, which
+   /// Discord's server never held. Until `unmark-local` or Discord quits, Sunbird drops every
+   /// request other than a read that acts on it (a reaction, edit, delete, read mark or pin of it
+   /// in `channel`, a reply or forward naming it in `message_id`), whether or not the plugin is
+   /// busy or on, after the plugin's own request hooks see it. Also needs the `discord-write`
+   /// grant. False without it, for id or channel 0, an id another plugin or channel holds, or past
+   /// 2000 marks.
+   mark-local: func(channel: snowflake, id: snowflake) -> bool;
+   /// Lets requests acting on message `id` leave again. Only this plugin's own mark.
+   unmark-local: func(id: snowflake);
 }
 
 interface rewrite-handler {

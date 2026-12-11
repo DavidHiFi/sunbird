@@ -54,6 +54,7 @@ pub mod initial_plugins;
 pub mod installer;
 pub mod js;
 pub mod local;
+mod local_marks;
 pub mod located;
 pub mod markup;
 pub mod native;

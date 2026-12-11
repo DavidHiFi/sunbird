@@ -709,6 +709,29 @@ impl rewrite::Host for Guest {
          .ok_or(gateway::GatewayError::TooLate)?;
       self.enqueue("MESSAGE_UPDATE".to_owned(), json)
    }
+
+   fn mark_local(&mut self, channel: u64, id: u64) -> bool {
+      // Dropping the user's own requests is a change to what goes out, which
+      // `discord-write` governs.
+      if !self.plugin.permissions.allows(Permission::DiscordWrite) {
+         log::warn!("[{}] mark-local needs the discord-write grant", self.plugin.name);
+         return false;
+      }
+      let marked = crate::local_marks::mark(&self.plugin.name, channel, id);
+      if !marked {
+         log::warn!(
+            "[{}] mark-local refused (id 0, another plugin's or another channel's, or {} marks \
+             held)",
+            self.plugin.name,
+            crate::local_marks::MOST
+         );
+      }
+      marked
+   }
+
+   fn unmark_local(&mut self, id: u64) {
+      crate::local_marks::unmark(&self.plugin.name, id);
+   }
 }
 
 pub struct Payload {
@@ -2008,7 +2031,32 @@ impl From<crate::store::Cell> for stores::Cell {
    }
 }
 
-impl stores::Host for Guest {}
+impl stores::Host for Guest {
+   fn drawn_message(&mut self, id: u64) -> Option<stores::Drawn> {
+      drawn_of(&crate::platform()?.drawn_message(id)?)
+   }
+}
+
+/// A snowflake Discord wrote as a string or a number, never 0.
+fn any_snowflake(value: Option<&Json>) -> Option<u64> {
+   match value? {
+      Json::String(text) => text.parse().ok(),
+      Json::Number(number) => number.as_u64(),
+      _ => None,
+   }
+   .filter(|&id| id != 0)
+}
+
+/// What a decorator needs of a drawn message's JSON.
+fn drawn_of(json: &str) -> Option<stores::Drawn> {
+   let message: Json = serde_json::from_str(json).ok()?;
+   Some(stores::Drawn {
+      channel: any_snowflake(message.get("channel_id"))?,
+      guild:   any_snowflake(message.get("guild_id")),
+      author:  any_snowflake(message.get("author").and_then(|author| author.get("id"))),
+      content: message.get("content").and_then(Json::as_str).unwrap_or_default().to_owned(),
+   })
+}
 
 impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
    async fn sql(
@@ -3196,10 +3244,25 @@ mod tests {
       WasmSend,
       Weak,
       button_ids,
+      drawn_of,
       remember,
       thread_send,
       written,
    };
+
+   #[test]
+   fn drawn_messages_give_their_place_and_text() {
+      let drawn = drawn_of(
+         r#"{"id":"5","channel_id":"7","guild_id":"9","author":{"id":"11"},"content":"hi"}"#,
+      )
+      .unwrap();
+      assert_eq!((drawn.channel, drawn.guild, drawn.author), (7, Some(9), Some(11)));
+      assert_eq!(drawn.content, "hi");
+      let dm = drawn_of(r#"{"channel_id":7,"content":null}"#).unwrap();
+      assert_eq!((dm.guild, dm.author, dm.content.as_str()), (None, None, ""));
+      assert!(drawn_of(r#"{"content":"no channel"}"#).is_none());
+      assert!(drawn_of("not json").is_none());
+   }
 
    #[test]
    fn multipart_bodies_carry_payload_then_files_and_refuse_header_breaks() {
