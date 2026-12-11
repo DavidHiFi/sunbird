@@ -92,6 +92,18 @@ pub struct Settings {
    pub stereo_guard:     bool,
    pub raw_pcm:          bool,
    pub verbose:          bool,
+   /// Whether Sunbird sets Discord's own voice filters below at each start.
+   pub manage_filters:   bool,
+   /// Discord's echo cancelling.
+   pub echo:             bool,
+   /// Discord's standard noise suppression.
+   pub noise:            bool,
+   /// Krisp noise removal.
+   pub krisp:            bool,
+   /// Discord's automatic gain control.
+   pub agc:              bool,
+   /// Krisp deciding when you speak, instead of the level alone.
+   pub krisp_vad:        bool,
 }
 
 impl Settings {
@@ -112,6 +124,12 @@ impl Settings {
       stereo_guard:     true,
       raw_pcm:          true,
       verbose:          false,
+      manage_filters:   true,
+      echo:             false,
+      noise:            false,
+      krisp:            false,
+      agc:              false,
+      krisp_vad:        false,
    };
 
    /// Each value pulled into its range.
@@ -149,6 +167,12 @@ impl Settings {
             "stereo_guard" => out.stereo_guard = flag,
             "raw_pcm" => out.raw_pcm = flag,
             "verbose" => out.verbose = flag,
+            "manage_filters" => out.manage_filters = flag,
+            "echo" => out.echo = flag,
+            "noise" => out.noise = flag,
+            "krisp" => out.krisp = flag,
+            "agc" => out.agc = flag,
+            "krisp_vad" => out.krisp_vad = flag,
             _ => {},
          }
       }
@@ -157,7 +181,7 @@ impl Settings {
 
    fn render(&self) -> String {
       let b = |flag: bool| i32::from(flag);
-      let fields: [(&str, i32); 15] = [
+      let fields: [(&str, i32); 21] = [
          ("enabled", b(self.enabled)),
          ("stereo", b(self.stereo)),
          ("capture_channels", i32::from(self.capture_channels)),
@@ -173,6 +197,12 @@ impl Settings {
          ("stereo_guard", b(self.stereo_guard)),
          ("raw_pcm", b(self.raw_pcm)),
          ("verbose", b(self.verbose)),
+         ("manage_filters", b(self.manage_filters)),
+         ("echo", b(self.echo)),
+         ("noise", b(self.noise)),
+         ("krisp", b(self.krisp)),
+         ("agc", b(self.agc)),
+         ("krisp_vad", b(self.krisp_vad)),
       ];
       let mut out = String::new();
       for (key, value) in fields {
@@ -613,6 +643,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded;
    publish(&loaded);
+   if loaded.manage_filters {
+      filters::apply(home, &loaded);
+   }
    match crate::located::get("opus::encoder", || phoenix_sigs::locate::opus::encoder(ix)) {
       Ok(enc) => hook_encoder(image, &enc, loaded.enabled),
       Err(err) => media_library(home, &err, loaded.enabled),
@@ -818,6 +851,158 @@ fn save_media_offsets(
    }
 }
 
+/// Discord's own voice filters. Discord 2.0 has no switch for them, reads them
+/// from `device_prefs.json` once at start and writes its copy back while it
+/// runs, so they are set in that file before Discord reads it.
+pub mod filters {
+   use std::path::Path;
+
+   use serde_json::{
+      Map,
+      Value,
+   };
+
+   use super::Settings;
+
+   const PREFS: &str = "device_prefs.json";
+   /// Discord 2.0's voice settings, a JSON object stored as a string.
+   const PREFERENCES: &str = "libdiscord.voice.preferences";
+   const INPUT_MODE: &str = "libdiscord.voice.input_mode";
+   /// The older desktop copy, kept in step so either reader agrees.
+   const DESKTOP: &str = "desktop.voice";
+
+   /// `prefs` with the filters `s` picks, and whether anything changed.
+   #[must_use]
+   pub fn rewrite(prefs: &mut Map<String, Value>, s: &Settings) -> bool {
+      let processing = [
+         ("echo_cancellation", s.echo),
+         ("noise_suppression", s.noise),
+         ("noise_cancellation", s.krisp),
+         ("automatic_gain_control", s.agc),
+      ];
+      let mut changed = false;
+      edit_inner(prefs, PREFERENCES, |voice| {
+         if let Some(block) = voice.get_mut("processing").and_then(Value::as_object_mut) {
+            for (key, on) in processing {
+               changed |= set_bool(block, key, on);
+            }
+         }
+         if let Some(mode) = voice.get_mut("input_mode").and_then(Value::as_object_mut) {
+            changed |= set_bool(mode, "vad_use_krisp", s.krisp_vad);
+         }
+      });
+      edit_inner(prefs, INPUT_MODE, |mode| {
+         changed |= set_bool(mode, "vad_use_krisp", s.krisp_vad);
+      });
+      edit_inner(prefs, DESKTOP, |voice| {
+         for (key, on) in processing {
+            if voice.contains_key(key) {
+               changed |= set_bool(voice, key, on);
+            }
+         }
+      });
+      changed
+   }
+
+   fn set_bool(map: &mut Map<String, Value>, key: &str, on: bool) -> bool {
+      if map.get(key).and_then(Value::as_bool) == Some(on) {
+         return false;
+      }
+      map.insert(key.to_owned(), Value::Bool(on));
+      true
+   }
+
+   /// Runs `edit` on the object stored as a JSON string under `key`.
+   fn edit_inner(prefs: &mut Map<String, Value>, key: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
+      let Some(Value::String(text)) = prefs.get(key) else {
+         return;
+      };
+      let Ok(Value::Object(mut inner)) = serde_json::from_str::<Value>(text) else {
+         return;
+      };
+      edit(&mut inner);
+      if let Ok(text) = serde_json::to_string(&Value::Object(inner)) {
+         prefs.insert(key.to_owned(), Value::String(text));
+      }
+   }
+
+   /// Sets the filters in Discord's file next to Sunbird's home, keeping one
+   /// copy of the file as it was before Sunbird last changed it.
+   pub fn apply(home: &Path, s: &Settings) {
+      let Some(dir) = home.parent() else { return };
+      let path = dir.join(PREFS);
+      let Ok(bytes) = std::fs::read(&path) else {
+         log::info!("stereo: no {PREFS} yet, Discord's voice filters stay as they are");
+         return;
+      };
+      let Ok(Value::Object(mut prefs)) = serde_json::from_slice::<Value>(&bytes) else {
+         log::warn!("stereo: could not read {PREFS}, Discord's voice filters stay as they are");
+         return;
+      };
+      if !rewrite(&mut prefs, s) {
+         log::info!("stereo: Discord's voice filters already as picked");
+         return;
+      }
+      let Ok(text) = serde_json::to_string_pretty(&Value::Object(prefs)) else {
+         return;
+      };
+      let backup = dir.join(format!("{PREFS}.sunbird-bak"));
+      let tmp = dir.join(format!("{PREFS}.sunbird-tmp"));
+      let written = std::fs::write(&backup, &bytes)
+         .and_then(|()| std::fs::write(&tmp, text))
+         .and_then(|()| std::fs::rename(&tmp, &path));
+      match written {
+         Ok(()) => log::info!(
+            "stereo: Discord's voice filters set: echo {}, noise {}, krisp {}, gain {}, krisp voice detect {}",
+            s.echo,
+            s.noise,
+            s.krisp,
+            s.agc,
+            s.krisp_vad
+         ),
+         Err(err) => log::warn!("stereo: could not set Discord's voice filters: {err}"),
+      }
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use super::*;
+
+      #[test]
+      fn turns_the_filters_off_and_keeps_the_rest() {
+         let voice = r#"{"input_profile":"custom","input_mode":{"vad_use_krisp":true,"ptt_release_delay_ms":20},"processing":{"echo_cancellation":true,"noise_suppression":false,"noise_cancellation":true,"automatic_gain_control":true},"qos":false}"#;
+         let mut prefs = Map::new();
+         prefs.insert(PREFERENCES.into(), Value::String(voice.into()));
+         prefs.insert(INPUT_MODE.into(), Value::String(r#"{"vad_use_krisp":true}"#.into()));
+         prefs.insert("other".into(), Value::String("kept".into()));
+         assert!(rewrite(&mut prefs, &Settings::DEFAULT));
+         let Some(Value::String(text)) = prefs.get(PREFERENCES) else { panic!() };
+         let inner: Value = serde_json::from_str(text).unwrap_or_default();
+         for key in ["echo_cancellation", "noise_suppression", "noise_cancellation", "automatic_gain_control"] {
+            assert_eq!(inner["processing"][key], Value::Bool(false), "{key}");
+         }
+         assert_eq!(inner["input_mode"]["vad_use_krisp"], Value::Bool(false));
+         assert_eq!(inner["input_mode"]["ptt_release_delay_ms"], 20);
+         assert_eq!(inner["input_profile"], "custom");
+         assert_eq!(prefs["other"], "kept");
+         assert!(!rewrite(&mut prefs, &Settings::DEFAULT), "a second pass changes nothing");
+      }
+
+      #[test]
+      fn keeps_a_filter_the_user_wants() {
+         let mut prefs = Map::new();
+         prefs.insert(
+            PREFERENCES.into(),
+            Value::String(r#"{"processing":{"echo_cancellation":false}}"#.into()),
+         );
+         let s = Settings { echo: true, ..Settings::DEFAULT };
+         assert!(rewrite(&mut prefs, &s));
+         let Some(Value::String(text)) = prefs.get(PREFERENCES) else { panic!() };
+         assert!(text.contains(r#""echo_cancellation":true"#));
+      }
+   }
+}
+
 /// The section in Voice & Video, above Discord's Mic Test.
 pub mod ui {
    use std::{
@@ -865,6 +1050,12 @@ pub mod ui {
       Fullband,
       NoDtx,
       Verbose,
+      ManageFilters,
+      Echo,
+      Noise,
+      Krisp,
+      Agc,
+      KrispVad,
       Bitrate,
       Complexity,
       Lsb,
@@ -923,6 +1114,46 @@ pub mod ui {
       ),
    ];
 
+   /// Discord's own filters, set in its saved settings at each start.
+   const FILTERS: [(Control, &str, &str, &str); 6] = [
+      (
+         Control::ManageFilters,
+         "sunbird-voice-filters",
+         "Set Discord's voice filters",
+         "Sunbird sets the five below each time Discord starts. Off leaves Discord's own.",
+      ),
+      (
+         Control::Echo,
+         "sunbird-voice-echo",
+         "Echo cancelling",
+         "Off sends your mic untouched. Applies when Discord next starts.",
+      ),
+      (
+         Control::Noise,
+         "sunbird-voice-noise",
+         "Noise suppression",
+         "Discord's standard noise filter. Applies when Discord next starts.",
+      ),
+      (
+         Control::Krisp,
+         "sunbird-voice-krisp",
+         "Krisp noise removal",
+         "Krisp strips music and background sound. Applies when Discord next starts.",
+      ),
+      (
+         Control::Agc,
+         "sunbird-voice-agc",
+         "Automatic gain",
+         "Discord evens out your volume. Applies when Discord next starts.",
+      ),
+      (
+         Control::KrispVad,
+         "sunbird-voice-krisp-vad",
+         "Krisp voice detection",
+         "Off opens your mic on level alone, so music is never cut. Applies when Discord next starts.",
+      ),
+   ];
+
    const DOWN: u64 = 0;
    const UP: u64 = 1;
    const RESET: u64 = 2;
@@ -941,6 +1172,12 @@ pub mod ui {
          Control::Fullband => &mut s.fullband,
          Control::NoDtx => &mut s.no_dtx,
          Control::Verbose => &mut s.verbose,
+         Control::ManageFilters => &mut s.manage_filters,
+         Control::Echo => &mut s.echo,
+         Control::Noise => &mut s.noise,
+         Control::Krisp => &mut s.krisp,
+         Control::Agc => &mut s.agc,
+         Control::KrispVad => &mut s.krisp_vad,
          _ => return None,
       })
    }
@@ -955,6 +1192,12 @@ pub mod ui {
          Control::Fullband,
          Control::NoDtx,
          Control::Verbose,
+         Control::ManageFilters,
+         Control::Echo,
+         Control::Noise,
+         Control::Krisp,
+         Control::Agc,
+         Control::KrispVad,
          Control::Bitrate,
          Control::Complexity,
          Control::Lsb,
@@ -1100,11 +1343,25 @@ pub mod ui {
          "Stereo voice",
          "From Phoenix Stereo by Zak (99f9). Changes apply live unless they say next call.",
       );
+      for (control, id, label, desc) in FILTERS {
+         let mut probe = s;
+         let checked = flag(&mut probe, control).is_some_and(|v| *v);
+         if let Some(row) = build_raw_switch(
+            id,
+            label,
+            Some(desc),
+            checked,
+            &raw const SWITCH_VTBL,
+            action(control, 0),
+         ) {
+            section = push_div(section, row);
+         }
+      }
       if !super::ready() {
          return Some(note(
             section,
             "Not available",
-            "This Discord build's voice encoder was not found, so voice stays as Discord sends it.",
+            "This Discord build's voice encoder was not found, so the encoder settings stay as Discord sends them. The filter switches above still work.",
          ));
       }
       for (control, id, label, desc) in SWITCHES {
@@ -1225,6 +1482,13 @@ pub mod ui {
          assert!(stepped(s, Control::Cbr, RESET).cbr);
          assert_eq!(stepped(s, Control::All, RESET), Settings::DEFAULT);
       }
+
+      #[test]
+      fn filter_switches_reset_to_off() {
+         let s = Settings { krisp: true, manage_filters: false, ..Settings::DEFAULT };
+         assert!(!stepped(s, Control::Krisp, RESET).krisp);
+         assert!(stepped(s, Control::ManageFilters, RESET).manage_filters);
+      }
    }
 }
 
@@ -1238,6 +1502,8 @@ mod tests {
       s.bitrate_kbps = 128;
       s.gain_db = -6;
       s.cbr = false;
+      s.echo = true;
+      s.manage_filters = false;
       assert_eq!(Settings::parse(&s.render()), s);
       assert_eq!(
          Settings::parse("bitrate_kbps=999\ngain_db=90\n").bitrate_kbps,
