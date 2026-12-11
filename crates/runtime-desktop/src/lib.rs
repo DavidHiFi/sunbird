@@ -106,6 +106,7 @@ mod channel;
 mod version_info;
 mod views;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+mod window;
 
 use std::{
    collections::HashMap,
@@ -521,6 +522,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("super_reactions", || super_reactions::install(&image, &ix));
    #[cfg(target_os = "linux")]
    feature("titlebar", || titlebar::install(&image, &ix));
+   #[cfg(windows)]
+   feature("window", || {
+      if X86_CODE {
+         window::install(&image, &ix);
+      }
+   });
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
@@ -1304,6 +1311,7 @@ impl Platform for Desktop {
       let Some(state) = phoenix_runtime::state() else {
          return;
       };
+      window::start();
       let _ = std::fs::create_dir_all(state.plugins_dir());
       // Any local process could reach the shell's `/eval` and the session, so
       // it only listens once DevTools is opened, and only for holders of this
