@@ -62,6 +62,7 @@ pub enum Hold {
    NoTypingDots,
    CtrlEnterSend,
    GifPaste,
+   CommandsInRuntime,
 }
 
 struct Held {
@@ -97,6 +98,7 @@ impl Hold {
          Self::NoTypingDots => "typing dots",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
+         Self::CommandsInRuntime => "command runner",
       }
    }
 }
@@ -163,6 +165,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifPaste => crate::gif_paste::ready(),
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       Hold::GifPaste => false,
+      Hold::CommandsInRuntime => crate::client_commands::in_runtime(),
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -240,6 +243,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
+         | Hold::CommandsInRuntime
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls

@@ -1102,6 +1102,7 @@ impl Platform for Desktop {
          Tweak::NoAnimationTypingDots if cfg!(all(windows, x86_desktop)) => Hold::NoTypingDots,
          Tweak::CtrlEnterSend if cfg!(any(x86_desktop, target_os = "macos")) => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
+         Tweak::CommandsInRuntime => Hold::CommandsInRuntime,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },

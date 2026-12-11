@@ -205,6 +205,12 @@ fn client() -> Option<usize> {
       .or_else(|| kept.last().copied())
 }
 
+/// Whether commands run here inside Discord's runtime: the runner is located
+/// and this build hands them to its command thread.
+pub fn in_runtime() -> bool {
+   RUNNER.get().is_some()
+}
+
 /// Whose session a plugin's Discord request goes out with.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Front {
