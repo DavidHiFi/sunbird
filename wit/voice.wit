@@ -87,6 +87,9 @@ interface voice {
    leave: async func() -> result<_, voice-error>;
    set-self-mute: async func(muted: bool) -> result<_, voice-error>;
    set-self-deaf: async func(deafened: bool) -> result<_, voice-error>;
+   /// Turns the camera on or off, which everyone in the channel sees.
+   set-self-video: async func(on: bool) -> result<_, voice-error>;
+   /// Turns the camera off.
    camera-off: async func() -> result<_, voice-error>;
 
    /// Calls `voice-handler.on-levels` with `tag` up to `fps` times a second (1 to 30) with

@@ -1029,12 +1029,26 @@ impl<T: Send> voice::HostWithStore<T> for HasSelf<Guest> {
       .await
    }
 
-   async fn camera_off(accessor: &Accessor<T, Self>) -> Result<(), voice::VoiceError> {
-      engine(owner(accessor), |engine, _| {
-         command(engine, "stop_camera", json!({}))
-      })
-      .await
+   async fn set_self_video(
+      accessor: &Accessor<T, Self>,
+      on: bool,
+   ) -> Result<(), voice::VoiceError> {
+      engine(owner(accessor), move |engine, _| set_self_video(engine, on)).await
    }
+
+   async fn camera_off(accessor: &Accessor<T, Self>) -> Result<(), voice::VoiceError> {
+      engine(owner(accessor), |engine, _| set_self_video(engine, false)).await
+   }
+}
+
+/// Turns the camera on or off.
+fn set_self_video(engine: &impl Engine, on: bool) -> Result<(), Fault> {
+   let name = if on {
+      "start_camera"
+   } else {
+      "stop_camera"
+   };
+   command(engine, name, json!({}))
 }
 
 /// `join_voice`'s arguments.
@@ -1088,6 +1102,7 @@ mod tests {
       parse_participants,
       parse_state,
       percent,
+      set_self_video,
       solo,
       solo_plan,
       subtitle_user,
@@ -1508,6 +1523,17 @@ mod tests {
          join_args(Some(GUILD), ROOM),
          json!({ "channel_id": ROOM.to_string(), "guild_id": GUILD.to_string() })
       );
+   }
+
+   #[test]
+   fn video_starts_and_stops_the_camera() {
+      let engine = Fake::default();
+      engine.reply("start_camera", Json::Null);
+      engine.reply("stop_camera", Json::Null);
+      set_self_video(&engine, true).unwrap();
+      set_self_video(&engine, false).unwrap();
+      assert_eq!(engine.called("start_camera"), vec![json!({})]);
+      assert_eq!(engine.called("stop_camera"), vec![json!({})]);
    }
 
    #[test]

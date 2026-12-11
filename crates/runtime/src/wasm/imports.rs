@@ -765,6 +765,24 @@ impl gateway::HostPayload for Guest {
       presence(&lock(payload.lease.doc()).parsed)
    }
 
+   fn voice_state(&mut self, payload: Resource<Payload>) -> Option<gateway::VoiceState> {
+      let payload = self.table.get(&payload).ok()?;
+      if payload.name != "VOICE_STATE_UPDATE" {
+         return None;
+      }
+      voice_state(&lock(payload.lease.doc()).parsed)
+   }
+
+   fn voice_states(&mut self, payload: Resource<Payload>) -> Vec<gateway::VoiceState> {
+      let Ok(payload) = self.table.get(&payload) else {
+         return Vec::new();
+      };
+      if payload.name != "VOICE_STATE_UPDATE_BATCH" {
+         return Vec::new();
+      }
+      voice_states(&lock(payload.lease.doc()).parsed)
+   }
+
    fn message(&mut self, payload: Resource<Payload>) -> Option<Resource<Entity>> {
       let message = self.table.get(&payload).ok().and_then(|payload| {
          matches!(payload.name.as_str(), "MESSAGE_CREATE" | "MESSAGE_UPDATE")
@@ -866,6 +884,34 @@ fn plugin_name(name: &str) -> bool {
 
 /// Discord sends a presence's activities uncapped; plugins get this many.
 const PRESENCE_ACTIVITIES: usize = 16;
+
+/// The most voice states one batch hands a plugin.
+const VOICE_STATES_MOST: usize = 1000;
+
+fn voice_states(json: &Json) -> Vec<gateway::VoiceState> {
+   ["updated_voice_states", "removed_voice_states"]
+      .iter()
+      .flat_map(|key| json.get(key).and_then(Json::as_array).into_iter().flatten())
+      .filter_map(voice_state)
+      .take(VOICE_STATES_MOST)
+      .collect()
+}
+
+fn voice_state(json: &Json) -> Option<gateway::VoiceState> {
+   let flag = |key: &str| json.get(key).and_then(Json::as_bool).unwrap_or(false);
+   Some(gateway::VoiceState {
+      user:        snowflake(json.get("user_id"))?,
+      guild:       snowflake(json.get("guild_id")),
+      channel:     snowflake(json.get("channel_id")),
+      self_mute:   flag("self_mute"),
+      self_deaf:   flag("self_deaf"),
+      mute:        flag("mute"),
+      deaf:        flag("deaf"),
+      self_video:  flag("self_video"),
+      self_stream: flag("self_stream"),
+      suppress:    flag("suppress"),
+   })
+}
 
 fn presence(json: &Json) -> Option<gateway::Presence> {
    let status = |value: Option<&Json>| {
@@ -3477,6 +3523,37 @@ mod tests {
       assert_eq!((bare.status, bare.activities.len()), (Status::Offline, 0));
       assert!(super::presence(&serde_json::json!({"status": "online"})).is_none());
       assert!(super::presence(&serde_json::json!({"user": {"id": 1}})).is_none());
+   }
+
+   #[test]
+   fn voice_state_reads_flags_and_needs_a_user() {
+      let json = serde_json::json!({
+         "user_id": "42", "guild_id": "7", "channel_id": "9",
+         "self_mute": true, "self_deaf": false, "mute": true, "deaf": false,
+         "self_video": true, "self_stream": false, "suppress": true,
+      });
+      let state = super::voice_state(&json).expect("a user");
+      assert_eq!(state.user, 42);
+      assert_eq!((state.guild, state.channel), (Some(7), Some(9)));
+      assert!(state.self_mute && state.mute && state.self_video && state.suppress);
+      assert!(!state.self_deaf && !state.deaf && !state.self_stream);
+      let left = super::voice_state(&serde_json::json!({"user_id": "1", "channel_id": null}))
+         .expect("a user");
+      assert_eq!(left.channel, None);
+      assert!(super::voice_state(&serde_json::json!({"channel_id": "9"})).is_none());
+   }
+
+   #[test]
+   fn a_voice_batch_lists_updates_then_departures() {
+      let json = serde_json::json!({
+         "updated_voice_states": [{"user_id": "1", "channel_id": "5"}],
+         "removed_voice_states": [{"user_id": "2", "channel_id": null}],
+      });
+      let states = super::voice_states(&json);
+      assert_eq!(states.len(), 2);
+      assert_eq!((states[0].user, states[0].channel), (1, Some(5)));
+      assert_eq!((states[1].user, states[1].channel), (2, None));
+      assert!(super::voice_states(&serde_json::json!({})).is_empty());
    }
 
    #[test]
