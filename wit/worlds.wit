@@ -89,6 +89,7 @@ world plugin {
    export discord-handler;
    export discord-write-handler;
    export messages-handler;
+   export composer-handler;
    export gif-handler;
    export account-handler;
    export gateway-send-handler;
