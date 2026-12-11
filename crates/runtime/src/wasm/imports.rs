@@ -27,6 +27,7 @@ use std::{
    },
    time::{
       Duration,
+      Instant,
       SystemTime,
       UNIX_EPOCH,
    },
@@ -1466,6 +1467,17 @@ impl discord_write::HostActivity for Guest {
    }
 }
 
+/// How long a command may take from a blocking hook, which one of Discord's
+/// own threads waits out, counted from the call: answers from the cache come
+/// in well under it.
+const HOOK_COMMAND_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether `accessor`'s plugin is in a blocking hook, which one of Discord's
+/// own threads waits on.
+fn blocking<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> bool {
+   accessor.with(|mut access| access.get().blocking)
+}
+
 /// The plugin whose store `accessor` reaches.
 pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
    accessor.with(|mut access| Arc::clone(&access.get().plugin))
@@ -1633,8 +1645,10 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       name: String,
       args: String,
    ) -> Result<String, String> {
+      let deadline = blocking(accessor).then(|| Instant::now() + HOOK_COMMAND_WAIT);
       off_thread(&owner(accessor), move || {
-         crate::discord::command(&name, &args).map_err(|err| err.to_string())
+         let run = || crate::discord::command(&name, &args).map_err(|err| err.to_string());
+         deadline.map_or_else(run, |deadline| crate::discord::with_command_deadline(deadline, run))
       })
       .await
       .ok_or("no thread")?
