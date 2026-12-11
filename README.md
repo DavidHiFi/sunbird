@@ -224,6 +224,7 @@ Declare only what a plugin uses. Settings, storage, logging, commands, and high-
 - `http`: `fetch` to any host, and images and links from any host
 - `messages`: reading and rewriting message and composer text through `messages`
 - `gateway-send`: changing or dropping the gateway frames the client sends, like presence and voice state, through `gateway.onSend`
+- `voice` (Rust plugins only, Desktop): your own calls through the `voice` import: who is talking and how loud, volume and mute per person on this device, and joining, leaving, muting and deafening
 - `hooks`: host modules through `bridge` and the raw view tree. It includes everything above.
 
 Each plugin page in Settings lists what the plugin can reach. An update that asks for more than the copy you have is refused until you remove the plugin and install it again.

@@ -12,6 +12,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/discord.observe": trappable,
       "sunbird:plugin/discord-write.intercept-requests": trappable,
       "sunbird:plugin/discord-write.intercept-responses": trappable,
+      "sunbird:plugin/voice.watch-levels": trappable,
    },
    with: {
       "sunbird:plugin/appearance.look": crate::wasm::appearance::Look,
@@ -42,5 +43,6 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/ui.node": crate::wasm::imports::Node,
       "sunbird:plugin/ui.profile-tab": crate::wasm::tabs::ProfileTab,
       "sunbird:plugin/ui.user-panel": crate::wasm::imports::UserPanel,
+      "sunbird:plugin/voice.level-watch": crate::wasm::voice::LevelWatch,
    },
 });
