@@ -163,7 +163,7 @@ const NOTIFY_FLAGS: usize = 20;
 const NOTIFY_ICON: usize = 32;
 
 const RRF_RT_REG_DWORD: u32 = 0x10;
-/// `HKEY_CURRENT_USER`, 0x8000_0001 sign-extended as Windows defines it.
+/// `HKEY_CURRENT_USER`, `0x8000_0001` sign-extended as Windows defines it.
 const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF;
 /// `SYSTEM_POWER_STATUS::SystemStatusFlag` with battery saver on.
 const BATTERY_SAVER_ON: u8 = 1;
