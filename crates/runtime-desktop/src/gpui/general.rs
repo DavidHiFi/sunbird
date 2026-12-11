@@ -94,6 +94,20 @@ fn developer_card(b: &Builder) -> RawDiv {
       ),
    );
    dev_card = b.push_div(dev_card, b.divider());
+   dev_card = b.push_div(
+      dev_card,
+      b.switch_row(
+         "sunbird-debug-shell",
+         "Debug shell at launch",
+         Some(
+            "Start the local debug shell when Discord starts, without opening DevTools. Only \
+             tools that can read its token file reach it. Takes effect on the next start.",
+         ),
+         crate::config::load().debug_shell,
+         Action::SetStartupSetting(|config, on| config.debug_shell = on),
+      ),
+   );
+   dev_card = b.push_div(dev_card, b.divider());
    let (desc, button, action) = if crate::safe_mode::reason().is_some() {
       (
          "Plugins are off for this start. Restart to load them again.",

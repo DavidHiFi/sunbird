@@ -667,13 +667,21 @@ impl gateway::HostPayload for Guest {
    }
 
    fn author(&mut self, payload: Resource<Payload>) -> Option<u64> {
-      self.field(&payload, |json| snowflake(json.get("author")?.get("id")))
+      self.field(&payload, subject)
    }
 
    fn content(&mut self, payload: Resource<Payload>) -> Option<String> {
       self.field(&payload, |json| {
          json.get("content")?.as_str().map(str::to_owned)
       })
+   }
+
+   fn presence(&mut self, payload: Resource<Payload>) -> Option<gateway::Presence> {
+      let payload = self.table.get(&payload).ok()?;
+      if payload.name != "PRESENCE_UPDATE" {
+         return None;
+      }
+      presence(&lock(payload.lease.doc()).parsed)
    }
 
    fn message(&mut self, payload: Resource<Payload>) -> Option<Resource<Entity>> {
@@ -718,10 +726,76 @@ fn matches(filter: &gateway::Filter, json: &Json) -> bool {
    let wants = |want: Option<u64>, got: Option<u64>| want.is_none_or(|want| Some(want) == got);
    wants(filter.channel, snowflake(json.get("channel_id")))
       && wants(filter.guild, snowflake(json.get("guild_id")))
-      && wants(
-         filter.author,
-         snowflake(json.get("author").and_then(|author| author.get("id"))),
-      )
+      && wants(filter.author, subject(json))
+}
+
+/// The user an event is about: a message's author, else the `user` of a
+/// presence or member event, else the `user_id` of a typing or voice event.
+fn subject(json: &Json) -> Option<u64> {
+   snowflake(json.get("author").and_then(|author| author.get("id")))
+      .or_else(|| snowflake(json.get("user").and_then(|user| user.get("id"))))
+      .or_else(|| snowflake(json.get("user_id")))
+}
+
+/// The largest app icon a plugin may hand over, in bytes.
+const APP_ICON_MOST: usize = 1 << 20;
+
+/// Whether `png` is small enough and starts like a PNG, which is all Windows
+/// takes in place of an icon resource.
+fn app_icon_png(png: &[u8]) -> bool {
+   png.len() <= APP_ICON_MOST && png.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// Discord sends a presence's activities uncapped; plugins get this many.
+const PRESENCE_ACTIVITIES: usize = 16;
+
+fn presence(json: &Json) -> Option<gateway::Presence> {
+   let status = |value: Option<&Json>| {
+      match value?.as_str()? {
+         "online" => Some(gateway::Status::Online),
+         "idle" => Some(gateway::Status::Idle),
+         "dnd" => Some(gateway::Status::Dnd),
+         "invisible" => Some(gateway::Status::Invisible),
+         "offline" => Some(gateway::Status::Offline),
+         _ => None,
+      }
+   };
+   let text = |activity: &Json, key: &str| activity.get(key)?.as_str().map(str::to_owned);
+   let clients = json.get("client_status");
+   let client = |key: &str| status(clients.and_then(|clients| clients.get(key)));
+   let activities = json
+      .get("activities")
+      .and_then(Json::as_array)
+      .map(|list| {
+         list
+            .iter()
+            .take(PRESENCE_ACTIVITIES)
+            .map(|activity| {
+               gateway::Activity {
+                  kind:    activity
+                     .get("type")
+                     .and_then(Json::as_u64)
+                     .and_then(|kind| u8::try_from(kind).ok())
+                     .unwrap_or_default(),
+                  name:    text(activity, "name").unwrap_or_default(),
+                  state:   text(activity, "state"),
+                  details: text(activity, "details"),
+                  url:     text(activity, "url"),
+               }
+            })
+            .collect()
+      })
+      .unwrap_or_default();
+   Some(gateway::Presence {
+      user:       snowflake(json.get("user")?.get("id"))?,
+      guild:      snowflake(json.get("guild_id")),
+      // Discord omits it for offline users in some guild payloads.
+      status:     status(json.get("status")).unwrap_or(gateway::Status::Offline),
+      desktop:    client("desktop"),
+      mobile:     client("mobile"),
+      web:        client("web"),
+      activities,
+   })
 }
 
 /// Whether any plugin hooks `event` on that side, checked before parsing it.
@@ -2537,6 +2611,31 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn navigate(
+      &mut self,
+      guild: Option<u64>,
+      channel: u64,
+      message: Option<u64>,
+   ) -> Result<(), ui::UiError> {
+      if channel == 0 || guild == Some(0) || message == Some(0) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .navigate(guild, channel, message)
+         .map_err(refusal)
+   }
+
+   fn set_app_icon(&mut self, png: Option<Vec<u8>>) -> Result<(), ui::UiError> {
+      if png.as_deref().is_some_and(|png| !app_icon_png(png)) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .set_app_icon(png.as_deref())
+         .map_err(refusal)
+   }
+
    fn toast(&mut self, text: String) {
       crate::toast(&text);
    }
@@ -2644,6 +2743,65 @@ mod tests {
       remember,
       written,
    };
+
+   #[test]
+   fn app_icons_are_capped_pngs() {
+      use super::{
+         APP_ICON_MOST,
+         app_icon_png,
+      };
+      let png = |len: usize| {
+         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+         png.resize(len, 0);
+         png
+      };
+      assert!(app_icon_png(&png(64)));
+      assert!(app_icon_png(&png(APP_ICON_MOST)));
+      assert!(!app_icon_png(&png(APP_ICON_MOST + 1)));
+      assert!(!app_icon_png(b"GIF89a"));
+      assert!(!app_icon_png(&[]));
+   }
+
+   #[test]
+   fn presence_reads_status_clients_and_capped_activities() {
+      use super::gateway::Status;
+      let mut activities = vec![serde_json::json!({
+         "type": 4, "name": "Custom Status", "state": "see https://example.com"
+      })];
+      activities.extend((0..20).map(|n| serde_json::json!({"type": 0, "name": n.to_string()})));
+      let json = serde_json::json!({
+         "user": {"id": "42"},
+         "guild_id": "7",
+         "status": "dnd",
+         "client_status": {"desktop": "dnd", "mobile": "idle"},
+         "activities": activities,
+      });
+      let presence = super::presence(&json).expect("a user");
+      assert_eq!(presence.user, 42);
+      assert_eq!(presence.guild, Some(7));
+      assert_eq!(presence.status, Status::Dnd);
+      assert_eq!(
+         (presence.desktop, presence.mobile, presence.web),
+         (Some(Status::Dnd), Some(Status::Idle), None)
+      );
+      assert_eq!(presence.activities.len(), super::PRESENCE_ACTIVITIES);
+      assert_eq!(presence.activities[0].kind, 4);
+      assert_eq!(presence.activities[0].state.as_deref(), Some("see https://example.com"));
+      let bare = super::presence(&serde_json::json!({"user": {"id": "1"}, "status": 5}))
+         .expect("a user");
+      assert_eq!((bare.status, bare.activities.len()), (Status::Offline, 0));
+      assert!(super::presence(&serde_json::json!({"status": "online"})).is_none());
+      assert!(super::presence(&serde_json::json!({"user": {"id": 1}})).is_none());
+   }
+
+   #[test]
+   fn subject_is_the_author_else_the_user() {
+      let author = serde_json::json!({"author": {"id": "1"}, "user": {"id": "2"}});
+      assert_eq!(super::subject(&author), Some(1));
+      assert_eq!(super::subject(&serde_json::json!({"user": {"id": "2"}})), Some(2));
+      assert_eq!(super::subject(&serde_json::json!({"user_id": "3"})), Some(3));
+      assert_eq!(super::subject(&serde_json::json!({"id": "4"})), None);
+   }
 
    #[test]
    fn a_response_writer_never_edits_the_tree_an_observer_reads() {
