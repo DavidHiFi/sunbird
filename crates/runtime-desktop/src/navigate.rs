@@ -3,6 +3,8 @@
 //! `--url -- discord://...` hands the link to the running app and exits, and
 //! the app opens it like a clicked message link.
 
+#![cfg_attr(target_os = "linux", allow(dead_code, reason = "Linux opens places with `select`"))]
+
 use std::{
    process::{
       Command,
@@ -88,6 +90,69 @@ fn hand_off(link: &str) {
       Ok(status) if status.success() => {},
       Ok(status) => log::warn!("navigate: hand-off exited with {status}"),
       Err(err) => log::warn!("navigate: {err}"),
+   }
+}
+
+/// A place to show: its server (none for a DM), channel and message.
+#[cfg(target_os = "linux")]
+type Place = (Option<u64>, u64, Option<u64>);
+
+/// Where [`select`] queues places for its thread.
+#[cfg(target_os = "linux")]
+static PLACES: OnceLock<Option<SyncSender<Place>>> = OnceLock::new();
+
+/// Shows `channel` (in `guild`, or among the DMs) with libdiscord's
+/// `select_channel`, then scrolls to `message` with `jump_to_message`, on a
+/// thread of its own: the commands may wait on Discord, and plugins call this
+/// from threads Discord may itself wait on. False when the place is invalid or
+/// too many are already waiting.
+#[cfg(target_os = "linux")]
+pub fn select(guild: Option<u64>, channel: u64, message: Option<u64>) -> bool {
+   if channel == 0 || guild == Some(0) || message == Some(0) {
+      return false;
+   }
+   let places = PLACES.get_or_init(|| {
+      let (send, receive) = mpsc::sync_channel::<Place>(QUEUED);
+      std::thread::Builder::new()
+         .name("sunbird-navigate".into())
+         .spawn(move || {
+            for (guild, channel, message) in receive {
+               show(guild, channel, message);
+            }
+         })
+         .map_err(|err| log::warn!("navigate: {err}"))
+         .ok()
+         .map(|_| send)
+   });
+   let Some(places) = places else {
+      return false;
+   };
+   match places.try_send((guild, channel, message)) {
+      Ok(()) => true,
+      Err(TrySendError::Full(_)) => {
+         log::warn!("navigate: {QUEUED} places already waiting");
+         false
+      },
+      Err(TrySendError::Disconnected(_)) => false,
+   }
+}
+
+#[cfg(target_os = "linux")]
+fn show(guild: Option<u64>, channel: u64, message: Option<u64>) {
+   let mut args = serde_json::json!({ "channel_id": channel.to_string() });
+   if let Some(guild) = guild {
+      args["guild_id"] = guild.to_string().into();
+   }
+   if let Err(err) = phoenix_runtime::discord::command("select_channel", &args.to_string()) {
+      log::warn!("navigate: select_channel: {err}");
+      return;
+   }
+   let Some(message) = message else {
+      return;
+   };
+   args["message_id"] = message.to_string().into();
+   if let Err(err) = phoenix_runtime::discord::command("jump_to_message", &args.to_string()) {
+      log::warn!("navigate: jump_to_message: {err}");
    }
 }
 
