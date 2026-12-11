@@ -41,6 +41,7 @@ use phoenix_sigs::{
 use crate::permissions::Permissions;
 
 pub mod account;
+pub mod activity;
 pub mod arguments;
 mod atomic_file;
 pub mod console;
@@ -56,6 +57,7 @@ pub mod local;
 pub mod located;
 pub mod markup;
 pub mod native;
+pub mod overrides;
 pub mod permissions;
 mod platform;
 mod plugin_platform;
@@ -65,6 +67,7 @@ pub mod store;
 pub mod traffic;
 pub mod update;
 pub mod wasm;
+pub mod wav;
 
 pub use platform::{
    Align,

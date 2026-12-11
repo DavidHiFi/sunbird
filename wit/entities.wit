@@ -39,6 +39,26 @@ interface entities {
       is-guild-official,
    }
 
+   /// Discord's public user flags, resources/user#user-object-user-flags: the badges and tags
+   /// a profile shows.
+   flags user-flags {
+      staff,
+      partner,
+      hypesquad,
+      bug-hunter-level-1,
+      hypesquad-online-house-1,
+      hypesquad-online-house-2,
+      hypesquad-online-house-3,
+      premium-early-supporter,
+      team-pseudo-user,
+      bug-hunter-level-2,
+      verified-bot,
+      verified-developer,
+      certified-moderator,
+      bot-http-interactions,
+      active-developer,
+   }
+
    /// Discord's attachment flags, resources/message#attachment-flags.
    flags attachment-flags {
       is-clip,
@@ -55,6 +75,8 @@ interface entities {
       id: func() -> option<snowflake>;
       username: func() -> option<string>;
       bot: func() -> bool;
+      /// From `public_flags`, else `flags`, else none.
+      %flags: func() -> user-flags;
    }
 
    resource channel {

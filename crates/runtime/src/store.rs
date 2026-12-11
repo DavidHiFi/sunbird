@@ -219,6 +219,18 @@ pub fn channel_type(files: &Path, channel: u64) -> Option<u16> {
       .map(|channel| channel.kind)
 }
 
+/// Message `id`, from the `<channel>:<message>` key Phoenix keeps it under.
+#[must_use]
+pub fn message(files: &Path, id: u64) -> Option<serde_json::Value> {
+   let rows = query(
+      &database(files).ok()?,
+      "SELECT v FROM messages WHERE k LIKE ? LIMIT 1",
+      &[format!("%:{id:020}")],
+   )
+   .ok()?;
+   serde_json::from_str(rows.first("v")?.text()?).ok()
+}
+
 /// Runs `sql` with `args` bound to its `?`s.
 pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
    crate::platform()

@@ -56,6 +56,8 @@ mod page;
 mod plugin_page;
 mod plugins;
 mod themes;
+#[cfg(windows)]
+mod window_card;
 
 use crate::sret_wrap;
 
@@ -499,6 +501,15 @@ fn set_all_plugins(on: bool) {
    crate::modal::force_redraw();
 }
 
+/// Opens `plugin`'s settings page, or the list of every plugin without one,
+/// for a plugin's `open-sunbird-settings`. A name no plugin has opens nothing.
+pub fn open_sunbird_settings(plugin: Option<&str>) {
+   match plugin {
+      Some(name) => plugin_page::open(name, ptr::null_mut(), ptr::null_mut()),
+      None => plugin_page::open_list(),
+   }
+}
+
 #[derive(Clone)]
 enum Action {
    SetTab(Tab),
@@ -510,6 +521,12 @@ enum Action {
    ToggleStaff,
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
+   /// A Window card switch.
+   #[cfg(windows)]
+   SetWindowSwitch(fn(&mut crate::window::WindowConfig, bool)),
+   /// A Window card button or picker.
+   #[cfg(windows)]
+   Window(window_card::WindowStep),
    /// The Prerelease Channel switch, which `channel_gate` may hold back.
    SetPrerelease,
    ChannelStep(ChannelStep),
@@ -621,6 +638,11 @@ unsafe fn switch_callback(
             // Discord's UI thread.
             std::thread::spawn(crate::config::save_or_report);
             // The channel switch shows a restart row once it differs.
+            crate::settings::refresh();
+         },
+         #[cfg(windows)]
+         Action::SetWindowSwitch(set) => {
+            crate::window::update(|config| set(config, on));
             crate::settings::refresh();
          },
          Action::SetPrerelease => {
@@ -775,6 +797,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             }
          },
          Action::ImportThemeFile => themes::import_file(),
+         #[cfg(windows)]
+         Action::Window(step) => window_card::run(step),
          Action::ImportThemeUrl => themes::import_url(),
          Action::DeleteTheme(file) => themes::delete(file),
          Action::ThemeSettings(file) => themes::open_settings(file),

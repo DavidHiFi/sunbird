@@ -223,7 +223,8 @@ Declare only what a plugin uses. Settings, storage, logging, commands, and high-
 - `discord`: Discord API requests made as you, and request and response interceptors
 - `http`: `fetch` to any host, and images and links from any host
 - `messages`: reading and rewriting message and composer text through `messages`
-- `hooks`: host modules through `bridge`, the raw view tree, and outgoing gateway frames through `gateway.onSend`. It includes everything above.
+- `gateway-send`: changing or dropping the gateway frames the client sends, like presence and voice state, through `gateway.onSend`
+- `hooks`: host modules through `bridge` and the raw view tree. It includes everything above.
 
 Each plugin page in Settings lists what the plugin can reach. An update that asks for more than the copy you have is refused until you remove the plugin and install it again.
 

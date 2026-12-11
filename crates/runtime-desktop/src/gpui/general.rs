@@ -38,6 +38,11 @@ pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = b.push_div(root, developer_card(b));
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
+   #[cfg(windows)]
+   {
+      root = heading(b, root, "Window");
+      root = b.push_div(root, super::window_card::card(b));
+   }
    root
 }
 
@@ -91,6 +96,20 @@ fn developer_card(b: &Builder) -> RawDiv {
          BtnVariant::Secondary,
          BtnSize::Medium,
          Action::OpenDevTools,
+      ),
+   );
+   dev_card = b.push_div(dev_card, b.divider());
+   dev_card = b.push_div(
+      dev_card,
+      b.switch_row(
+         "sunbird-debug-shell",
+         "Debug shell at launch",
+         Some(
+            "Start the local debug shell when Discord starts, without opening DevTools. Only \
+             tools that can read its token file reach it. Takes effect on the next start.",
+         ),
+         crate::config::load().debug_shell,
+         Action::SetStartupSetting(|config, on| config.debug_shell = on),
       ),
    );
    dev_card = b.push_div(dev_card, b.divider());

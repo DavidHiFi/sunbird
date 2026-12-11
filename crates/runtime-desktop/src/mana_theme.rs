@@ -1819,29 +1819,51 @@ fn build_active_colors(
    spec: Option<&CachedSpec>,
 ) -> (AlignedBuf, ThemeMode, usize, Option<f32>) {
    let mut table = base.clone();
-   let Some(spec) = spec else {
-      return (table, base_mode, 0, None);
-   };
-   let mut resolved = spec.for_mode(base_mode);
-   // Its surfaces are translucent for the shader under them, and with none
-   // drawing the window behind Discord would show through instead.
-   let opaque;
-   if spec.shader && !crate::backdrop::drawn() {
-      let lowest = lookup_token_mut(hooks.get_mut, &mut table, LOWEST_BACKGROUND)
-         // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
-         .map_or(Color::rgb(0, 0, 0), |ptr| Color::from_rgba_u32(unsafe { ptr.read() }));
-      opaque = resolved.opaque(lowest);
-      resolved = &opaque;
-   }
+   let glass = crate::window::glass_shade();
    let mut hits = 0usize;
-   for (name, color) in &resolved.tokens {
-      if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
-         // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
-         unsafe { ptr.write(color.to_rgba_u32()) };
-         hits += 1;
+   let (mut mode, mut radius) = (base_mode, None);
+   if let Some(spec) = spec {
+      let mut resolved = spec.for_mode(base_mode);
+      // Its surfaces are translucent for the shader under them, and with none
+      // drawing the window behind Discord would show through instead. Windows'
+      // glass is drawn behind them when it shows.
+      let opaque;
+      if spec.shader && !crate::backdrop::drawn() && glass.is_none() {
+         let lowest = lookup_token_mut(hooks.get_mut, &mut table, LOWEST_BACKGROUND)
+            // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+            .map_or(Color::rgb(0, 0, 0), |ptr| Color::from_rgba_u32(unsafe { ptr.read() }));
+         opaque = resolved.opaque(lowest);
+         resolved = &opaque;
+      }
+      for (name, color) in &resolved.tokens {
+         if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
+            // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+            unsafe { ptr.write(color.to_rgba_u32()) };
+            hits += 1;
+         }
+      }
+      (mode, radius) = (resolved.mode, resolved.radius_scale);
+   }
+   // The window's own surfaces take the glass's shade, so the titlebar and
+   // body read as one sheet; floating ones stay opaque.
+   if let Some(shade) = glass {
+      for name in phoenix_themes::glass::tokens() {
+         if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
+            // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+            unsafe {
+               let color = Color::from_rgba_u32(ptr.read());
+               ptr.write(phoenix_themes::glass::glaze(name, color, shade).to_rgba_u32());
+            }
+            hits += 1;
+         }
       }
    }
-   (table, resolved.mode, hits, resolved.radius_scale)
+   (table, mode, hits, radius)
+}
+
+/// The window's glass came or went, so the surfaces over it change.
+pub fn glass_changed() {
+   request_apply();
 }
 
 fn read_u64(buf: &[u8], at: usize) -> u64 {

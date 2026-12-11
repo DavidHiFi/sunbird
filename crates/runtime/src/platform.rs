@@ -925,6 +925,36 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// Shows `channel` in `guild`, or in the DM list without one, at `message`
+   /// when given.
+   fn navigate(
+      &self,
+      _guild: Option<u64>,
+      _channel: u64,
+      _message: Option<u64>,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Shows `png` as the icon of the client's windows, or the client's own
+   /// without one. Callers have checked it is a PNG.
+   fn set_app_icon(&self, _png: Option<&[u8]>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Opens `plugin`'s settings page, or the list of every plugin without
+   /// one. Callers have checked the name is one a plugin could have.
+   fn open_sunbird_settings(&self, _plugin: Option<&str>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Plays `wav` through the default output device in place of the last
+   /// sound, or stops that sound without one. Returns once playback starts.
+   /// Callers have checked it is a WAV of at most [`crate::wav::MOST`] bytes.
+   fn play_sound(&self, _wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Holds `tweak` for plugin `plugin`.
    fn take(&self, _plugin: &str, _tweak: Tweak) -> Result<Holding, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -985,6 +1015,12 @@ pub trait Platform: Sync {
       None
    }
 
+   /// Message `id` as JSON, as the client last drew it, for messages its
+   /// cache never stored. `None` sends `stores.find-message` to the cache.
+   fn drawn_message(&self, _id: u64) -> Option<Arc<str>> {
+      None
+   }
+
    /// Asks every visible window for a frame, for a native library drawing
    /// something that moves.
    fn request_frames(&self) {}
@@ -1017,6 +1053,13 @@ pub trait Platform: Sync {
       _message: Option<&str>,
       _options: &[ChoiceSpec],
    ) -> Result<Option<u32>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Asks where to save `bytes`, suggesting the file name `name`, and
+   /// writes them there. `Ok(false)` when the user cancels. Blocks, so call
+   /// it off Discord's UI threads.
+   fn save_file(&self, _name: &str, _bytes: &[u8]) -> Result<bool, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

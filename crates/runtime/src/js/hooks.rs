@@ -387,19 +387,19 @@ pub fn add_gateway_send_api<'js>(
             reason = "checked finite, integral, and within 0..=u32::MAX above"
          )]
          let op = op as u32;
-         if gateway::BLOCKED_SEND_OPS.contains(&op) {
+         if !granted.allows(Permission::GatewaySend) {
             return Err(Exception::throw_type(
                &ctx,
-               "Identify (2) and Resume (6) carry credentials and cannot be hooked",
+               "add gateway-send to the plugin's // @permissions line",
             ));
          }
-         if !granted.allows(Permission::Hooks) {
-            return Err(Exception::throw_type(
-               &ctx,
-               "add hooks to the plugin's // @permissions line",
-            ));
-         }
-         let id = gateway::register_send_hook(&name, op);
+         let id =
+            gateway::register_send_hook(&name, op, gateway::SendHandler::Js).map_err(|_| {
+               Exception::throw_type(
+                  &ctx,
+                  "Identify (2) and Resume (6) carry credentials and cannot be hooked",
+               )
+            })?;
          ctx.userdata::<Registry<'js>>()
             .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
             .gateway_send_hooks
@@ -452,7 +452,7 @@ mod tests {
    }
 
    fn dispatch_send(engine: &Engine, op: u32, frame: &str) -> SendAction {
-      let matched = gateway::matching_send_hooks(op);
+      let matched = gateway::matching_send_hooks(op).js;
       if matched.is_empty() {
          return SendAction::Pass;
       }

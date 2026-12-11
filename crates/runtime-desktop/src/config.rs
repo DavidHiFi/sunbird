@@ -36,6 +36,9 @@ pub struct LauncherConfig {
    /// manifest picker won't install a newer build, which Sunbird's hooks
    /// aren't checked against yet. On by default.
    pub hold_discord_at_pin: bool,
+   /// Starts the debug shell at launch, for holders of the token file only,
+   /// so tools reach it without dev tools or `SUNBIRD_DEVTOOLS`.
+   pub debug_shell:        bool,
    /// Where the launcher fetches the loader from on its next start, which
    /// the runtime's update checks follow from then on.
    pub channel:            Channel,
@@ -51,6 +54,7 @@ impl Default for LauncherConfig {
          patch_build_expiry: true,
          developer_mode:     false,
          hold_discord_at_pin: true,
+         debug_shell:        false,
          channel:            Channel::Stable,
       }
    }
@@ -82,6 +86,7 @@ impl LauncherConfig {
             "patch_build_expiry" => config.patch_build_expiry = value,
             "developer_mode" => config.developer_mode = value,
             "hold_discord_at_pin" => config.hold_discord_at_pin = value,
+            "debug_shell" => config.debug_shell = value,
             _ => {},
          }
       }
@@ -91,14 +96,15 @@ impl LauncherConfig {
    #[must_use]
    pub fn render(self) -> String {
       let mut text = format!(
-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\nhold_discord_at_pin={}\n",
+         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\nhold_discord_at_pin={}\ndebug_shell={}\n",
          self.onboarded,
          self.auto_start,
          self.start_minimized,
          self.auto_update,
          self.patch_build_expiry,
          self.developer_mode,
-         self.hold_discord_at_pin
+         self.hold_discord_at_pin,
+         self.debug_shell
       );
       text.push_str("channel=");
       text.push_str(self.channel.name());
@@ -226,6 +232,7 @@ mod tests {
             && defaults.patch_build_expiry
             && !defaults.developer_mode
             && defaults.hold_discord_at_pin
+            && !defaults.debug_shell
             && defaults.channel == Channel::Stable
       );
    }
@@ -240,6 +247,7 @@ mod tests {
          patch_build_expiry: false,
          developer_mode:     true,
          hold_discord_at_pin: false,
+         debug_shell:        true,
          channel:            Channel::Prerelease,
       };
       assert_eq!(LauncherConfig::parse(&config.render()), config);
@@ -250,6 +258,8 @@ mod tests {
          auto_update: false,
          ..LauncherConfig::default()
       });
+      assert!(LauncherConfig::parse("debug_shell=true\n").debug_shell);
+      assert!(!LauncherConfig::parse("debug_shell=1\n").debug_shell);
       assert_eq!(
          LauncherConfig::parse("channel = prerelease\r\n").channel,
          Channel::Prerelease

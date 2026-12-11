@@ -64,6 +64,7 @@ mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
 mod modal;
+mod navigate;
 mod notices;
 mod observers;
 mod onboarding;
@@ -106,6 +107,7 @@ mod channel;
 mod version_info;
 mod views;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+mod window;
 
 use std::{
    collections::HashMap,
@@ -521,6 +523,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("super_reactions", || super_reactions::install(&image, &ix));
    #[cfg(target_os = "linux")]
    feature("titlebar", || titlebar::install(&image, &ix));
+   #[cfg(windows)]
+   feature("window", || {
+      if X86_CODE {
+         window::install(&image, &ix);
+      }
+   });
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
@@ -1224,6 +1232,10 @@ impl Platform for Desktop {
       recovery::restart().map_err(LookError::Failed)
    }
 
+   fn drawn_message(&self, id: u64) -> Option<Arc<str>> {
+      rows::json(id)
+   }
+
    fn native_query(&self, what: &str) -> Option<String> {
       #[cfg(target_os = "linux")]
       if let Some(target) = what.strip_prefix("window-input:") {
@@ -1260,6 +1272,46 @@ impl Platform for Desktop {
          log::warn!("open {url}: {err}");
          UiRefusal::Failed
       })
+   }
+
+   fn navigate(
+      &self,
+      guild: Option<u64>,
+      channel: u64,
+      message: Option<u64>,
+   ) -> Result<(), UiRefusal> {
+      let link = navigate::link(guild, channel, message).ok_or(UiRefusal::Failed)?;
+      if navigate::open(link) { Ok(()) } else { Err(UiRefusal::Failed) }
+   }
+
+   fn set_app_icon(&self, png: Option<&[u8]>) -> Result<(), UiRefusal> {
+      Os::set_app_icon(png)
+   }
+
+   fn open_sunbird_settings(&self, plugin: Option<&str>) -> Result<(), UiRefusal> {
+      if !modal::hooked() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      // Listing plugins waits on the plugin host, which the calling plugin
+      // holds until this returns.
+      let plugin = plugin.map(str::to_owned);
+      std::thread::spawn(move || gpui::open_sunbird_settings(plugin.as_deref()));
+      Ok(())
+   }
+
+   fn play_sound(&self, wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
+      Os::play_sound(wav)
+   }
+
+   fn save_file(&self, name: &str, bytes: &[u8]) -> Result<bool, UiRefusal> {
+      let Some(path) = Os::save_path(name)? else {
+         return Ok(false);
+      };
+      std::fs::write(&path, bytes).map_err(|err| {
+         log::warn!("save-file: {}", err.kind());
+         UiRefusal::Failed
+      })?;
+      Ok(true)
    }
 
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -1304,12 +1356,15 @@ impl Platform for Desktop {
       let Some(state) = phoenix_runtime::state() else {
          return;
       };
+      window::start();
       let _ = std::fs::create_dir_all(state.plugins_dir());
       // Any local process could reach the shell's `/eval` and the session, so
       // it only listens once DevTools is opened, and only for holders of this
-      // start's token. `SUNBIRD_DEVTOOLS` starts it at launch, for `dev.ps1`.
+      // start's token. `SUNBIRD_DEVTOOLS` starts it at launch, for `dev.ps1`,
+      // and so does `debug_shell` in launcher.conf, for tools that read the
+      // token file.
       remote::require_token(&state.plugins_dir().with_file_name("debug-shell-token"));
-      if std::env::var_os("SUNBIRD_DEVTOOLS").is_some() {
+      if std::env::var_os("SUNBIRD_DEVTOOLS").is_some() || config::load().debug_shell {
          start_shell();
       }
       phoenix_ui_desktop::start_tray(phoenix_ui_desktop::TrayConfig {

@@ -19,6 +19,7 @@ use std::{
       PoisonError,
       Weak,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -65,7 +66,12 @@ use crate::{
       Authorization,
       RequestAction,
    },
-   gateway::Owner,
+   gateway::{
+      Owner,
+      SendAction,
+      SendHandler,
+      WasmSend,
+   },
    permissions::{
       Links,
       Permission,
@@ -81,6 +87,7 @@ use crate::{
       actions,
       bindings::{
          exports::sunbird::plugin::{
+            gateway_send_handler::Verdict as FrameVerdict,
             messages_handler::Verdict as SendVerdict,
             rewrite_handler::Verdict,
             ui_handler::Event as UiEvent,
@@ -89,6 +96,7 @@ use crate::{
             discord,
             discord_write,
             gateway,
+            gateway_send,
             host,
             http,
             log as guest_log,
@@ -419,6 +427,33 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
    }
 }
 
+/// The most bytes a plugin may save in a text setting itself.
+const SETTING_TEXT_MOST: usize = 64 << 10;
+
+/// What `settings.set` saves for `value` in a setting of `kind`, or `None`
+/// when it doesn't fit.
+fn chosen_for(kind: &settings::Kind, value: settings::Value) -> Option<Chosen> {
+   match (kind, value) {
+      (settings::Kind::Switch(_), settings::Value::Switch(on)) => Some(Chosen::Switch(on)),
+      (
+         settings::Kind::Text(_) | settings::Kind::Multiline(_) | settings::Kind::Secret(_),
+         settings::Value::Text(text),
+      ) if text.len() <= SETTING_TEXT_MOST => Some(Chosen::Text(text)),
+      (settings::Kind::Select(select), settings::Value::Text(text))
+         if select.options.iter().any(|option| option.value == text) =>
+      {
+         Some(Chosen::Text(text))
+      },
+      (settings::Kind::Number(_), settings::Value::Number(number)) if number.is_finite() => {
+         Some(Chosen::Number(number))
+      },
+      _ => None,
+   }
+}
+
+/// Set while a thread is on its way to save settings a plugin set itself.
+static SAVING_SETTINGS: AtomicBool = AtomicBool::new(false);
+
 /// The setting as the platform's settings page shows it.
 #[must_use]
 pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
@@ -492,6 +527,41 @@ impl settings::Host for Guest {
          Control::Number(number) => settings::Value::Number(number),
          Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
       }
+   }
+
+   fn set(&mut self, key: String, value: settings::Value) -> bool {
+      let Some(kind) = lock(&self.plugin.specs)
+         .iter()
+         .find(|spec| spec.key == key)
+         .map(|spec| spec.kind.clone())
+      else {
+         return false;
+      };
+      if matches!(value, settings::Value::None) {
+         lock(&self.plugin.chosen).remove(&key);
+      } else {
+         let Some(chosen) = chosen_for(&kind, value) else {
+            return false;
+         };
+         lock(&self.plugin.chosen).insert(key, chosen);
+      }
+      self.sync_holds();
+      // Saving takes the JS engine, which may be waiting on this plugin, so
+      // it happens on its own thread, one at a time; one already on its way
+      // saves this change too.
+      if !SAVING_SETTINGS.swap(true, Ordering::AcqRel) {
+         let spawned = std::thread::Builder::new()
+            .name("sunbird-wasm-settings".to_owned())
+            .spawn(|| {
+               SAVING_SETTINGS.store(false, Ordering::Release);
+               crate::save_choices();
+               crate::refresh_settings();
+            });
+         if spawned.is_err() {
+            SAVING_SETTINGS.store(false, Ordering::Release);
+         }
+      }
+      true
    }
 }
 
@@ -667,13 +737,21 @@ impl gateway::HostPayload for Guest {
    }
 
    fn author(&mut self, payload: Resource<Payload>) -> Option<u64> {
-      self.field(&payload, |json| snowflake(json.get("author")?.get("id")))
+      self.field(&payload, subject)
    }
 
    fn content(&mut self, payload: Resource<Payload>) -> Option<String> {
       self.field(&payload, |json| {
          json.get("content")?.as_str().map(str::to_owned)
       })
+   }
+
+   fn presence(&mut self, payload: Resource<Payload>) -> Option<gateway::Presence> {
+      let payload = self.table.get(&payload).ok()?;
+      if payload.name != "PRESENCE_UPDATE" {
+         return None;
+      }
+      presence(&lock(payload.lease.doc()).parsed)
    }
 
    fn message(&mut self, payload: Resource<Payload>) -> Option<Resource<Entity>> {
@@ -718,10 +796,102 @@ fn matches(filter: &gateway::Filter, json: &Json) -> bool {
    let wants = |want: Option<u64>, got: Option<u64>| want.is_none_or(|want| Some(want) == got);
    wants(filter.channel, snowflake(json.get("channel_id")))
       && wants(filter.guild, snowflake(json.get("guild_id")))
-      && wants(
-         filter.author,
-         snowflake(json.get("author").and_then(|author| author.get("id"))),
-      )
+      && wants(filter.author, subject(json))
+}
+
+/// The user an event is about: a message's author, else the `user` of a
+/// presence or member event, else the `user_id` of a typing or voice event.
+fn subject(json: &Json) -> Option<u64> {
+   snowflake(json.get("author").and_then(|author| author.get("id")))
+      .or_else(|| snowflake(json.get("user").and_then(|user| user.get("id"))))
+      .or_else(|| snowflake(json.get("user_id")))
+}
+
+/// The most bytes a plugin may hand `save-file`.
+pub(crate) const SAVE_MOST: usize = 256 << 20;
+
+/// `name` as a file name to suggest: its last path part without characters
+/// Windows refuses or trailing dots and spaces, cut to 200 characters.
+/// `None` when nothing is left.
+pub(crate) fn save_name(name: &str) -> Option<String> {
+   let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+   let name: String = name
+      .chars()
+      .filter(|&c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+      .take(200)
+      .collect();
+   let name = name.trim_end_matches(['.', ' ']).trim_start();
+   (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The largest app icon a plugin may hand over, in bytes.
+const APP_ICON_MOST: usize = 1 << 20;
+
+/// Whether `png` is small enough and starts like a PNG, which is all Windows
+/// takes in place of an icon resource.
+fn app_icon_png(png: &[u8]) -> bool {
+   png.len() <= APP_ICON_MOST && png.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// The longest plugin name `open-sunbird-settings` takes, in bytes.
+const PLUGIN_NAME_MOST: usize = 128;
+
+/// Whether `name` could be a plugin's: not blank, not too long, and free of
+/// control characters.
+fn plugin_name(name: &str) -> bool {
+   !name.trim().is_empty() && name.len() <= PLUGIN_NAME_MOST && !name.chars().any(char::is_control)
+}
+
+/// Discord sends a presence's activities uncapped; plugins get this many.
+const PRESENCE_ACTIVITIES: usize = 16;
+
+fn presence(json: &Json) -> Option<gateway::Presence> {
+   let status = |value: Option<&Json>| {
+      match value?.as_str()? {
+         "online" => Some(gateway::Status::Online),
+         "idle" => Some(gateway::Status::Idle),
+         "dnd" => Some(gateway::Status::Dnd),
+         "invisible" => Some(gateway::Status::Invisible),
+         "offline" => Some(gateway::Status::Offline),
+         _ => None,
+      }
+   };
+   let text = |activity: &Json, key: &str| activity.get(key)?.as_str().map(str::to_owned);
+   let clients = json.get("client_status");
+   let client = |key: &str| status(clients.and_then(|clients| clients.get(key)));
+   let activities = json
+      .get("activities")
+      .and_then(Json::as_array)
+      .map(|list| {
+         list
+            .iter()
+            .take(PRESENCE_ACTIVITIES)
+            .map(|activity| {
+               gateway::Activity {
+                  kind:    activity
+                     .get("type")
+                     .and_then(Json::as_u64)
+                     .and_then(|kind| u8::try_from(kind).ok())
+                     .unwrap_or_default(),
+                  name:    text(activity, "name").unwrap_or_default(),
+                  state:   text(activity, "state"),
+                  details: text(activity, "details"),
+                  url:     text(activity, "url"),
+               }
+            })
+            .collect()
+      })
+      .unwrap_or_default();
+   Some(gateway::Presence {
+      user:       snowflake(json.get("user")?.get("id"))?,
+      guild:      snowflake(json.get("guild_id")),
+      // Discord omits it for offline users in some guild payloads.
+      status:     status(json.get("status")).unwrap_or(gateway::Status::Offline),
+      desktop:    client("desktop"),
+      mobile:     client("mobile"),
+      web:        client("web"),
+      activities,
+   })
 }
 
 /// Whether any plugin hooks `event` on that side, checked before parsing it.
@@ -1057,6 +1227,96 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
    Some(current)
 }
 
+pub struct GatewaySendHook {
+   id: u64,
+}
+
+impl Drop for GatewaySendHook {
+   fn drop(&mut self) {
+      crate::gateway::unregister_send_hook(self.id);
+   }
+}
+
+impl gateway_send::Host for Guest {
+   fn intercept(
+      &mut self,
+      tag: u32,
+      op: u32,
+   ) -> wasmtime::Result<Result<Resource<GatewaySendHook>, gateway_send::SendError>> {
+      let handler = SendHandler::Wasm {
+         session: self.session.clone(),
+         tag,
+      };
+      let Ok(id) = crate::gateway::register_send_hook(&self.plugin.name, op, handler) else {
+         return Ok(Err(gateway_send::SendError::Refused));
+      };
+      Ok(Ok(self.table.push(GatewaySendHook { id })?))
+   }
+}
+
+impl gateway_send::HostSendHook for Guest {
+   fn drop(&mut self, hook: Resource<GatewaySendHook>) -> wasmtime::Result<()> {
+      self.table.delete(hook)?;
+      Ok(())
+   }
+}
+
+/// Runs the wasm send hooks `hooks` on `frame`, a gateway frame with opcode
+/// `op` the client is about to send.
+#[must_use]
+pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -> SendAction {
+   thread_send(frame, hooks, |hook, d| {
+      if !crate::gateway::send_hook_registered(hook.id) {
+         return None;
+      }
+      let session = hook.session.upgrade()?;
+      session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.gateway_send.as_ref() else {
+            return Ok(FrameVerdict::Keep);
+         };
+         handler.call_on_send(accessor, hook.tag, op, d).await
+      })
+   })
+}
+
+/// `frame` after each of `hooks` in turn, where `call` runs one on the frame's
+/// `d` as the hooks before it left it, and `None` (a gone or trapped store)
+/// keeps the frame.
+fn thread_send(
+   frame: &str,
+   hooks: &[WasmSend],
+   mut call: impl FnMut(&WasmSend, String) -> Option<FrameVerdict>,
+) -> SendAction {
+   let Ok(mut fields) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(frame) else {
+      return SendAction::Pass;
+   };
+   let mut changed = false;
+   for hook in hooks {
+      let d = fields.get("d").map_or("null", |d| d.get()).to_owned();
+      match call(hook, d) {
+         Some(FrameVerdict::Drop) => return SendAction::Drop,
+         Some(FrameVerdict::Replace(d))
+            if fields.get("d").is_some_and(|current| current.get() == d) => {},
+         Some(FrameVerdict::Replace(d)) => {
+            if let Ok(d) = RawValue::from_string(d) {
+               fields.insert("d".to_owned(), d);
+               changed = true;
+            } else {
+               log::warn!(
+                  "[{}] a gateway send hook's `d` is not JSON, frame kept",
+                  hook.plugin
+               );
+            }
+         },
+         Some(FrameVerdict::Keep) | None => {},
+      }
+   }
+   if !changed {
+      return SendAction::Pass;
+   }
+   serde_json::to_string(&fields).map_or(SendAction::Pass, SendAction::Replace)
+}
+
 /// Paths whose bodies carry passwords, MFA codes and tokens.
 fn private(path: &str) -> bool {
    ["/auth/", "/oauth2/"]
@@ -1189,9 +1449,82 @@ impl discord_write::Host for Guest {
    }
 }
 
+impl discord_write::HostActivity for Guest {
+   fn drop(&mut self, activity: Resource<crate::activity::Holding>) -> wasmtime::Result<()> {
+      self.table.delete(activity)?;
+      Ok(())
+   }
+}
+
 /// The plugin whose store `accessor` reaches.
 pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
    accessor.with(|mut access| Arc::clone(&access.get().plugin))
+}
+
+/// The most uploads `send-multipart` takes.
+const UPLOADS_MOST: usize = 10;
+
+/// The most bytes `send-multipart`'s uploads hold in all.
+const UPLOAD_BYTES_MOST: usize = 256 << 20;
+
+/// A boundary that no upload's bytes are likely to hold.
+fn boundary() -> String {
+   use std::hash::{
+      BuildHasher,
+      RandomState,
+   };
+   let random = RandomState::new();
+   format!("sunbird-{:016x}{:016x}", random.hash_one(next_id()), random.hash_one(SystemTime::now()))
+}
+
+/// `payload` and `files` as a `multipart/form-data` body split by `boundary`,
+/// or `None` when there are too many files or bytes, or a name or type could
+/// break out of its header.
+fn multipart(
+   boundary: &str,
+   payload: Option<&str>,
+   files: &[discord_write::Upload],
+) -> Option<Vec<u8>> {
+   let header_safe =
+      |text: &str| !text.is_empty() && !text.chars().any(|c| c.is_control() || c == '"');
+   let total = files.iter().map(|file| file.bytes.len()).sum::<usize>();
+   let fits = files.len() <= UPLOADS_MOST
+      && total <= UPLOAD_BYTES_MOST
+      && files.iter().all(|file| {
+         header_safe(&file.filename)
+            && !file.filename.contains(['/', '\\'])
+            && header_safe(&file.content_type)
+            && !file.content_type.contains([';', ' '])
+      });
+   if !fits {
+      return None;
+   }
+   let mut body = Vec::with_capacity(total + 256 * (files.len() + 1));
+   if let Some(payload) = payload {
+      body.extend_from_slice(
+         format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\
+             Content-Type: application/json\r\n\r\n"
+         )
+         .as_bytes(),
+      );
+      body.extend_from_slice(payload.as_bytes());
+      body.extend_from_slice(b"\r\n");
+   }
+   for (index, file) in files.iter().enumerate() {
+      body.extend_from_slice(
+         format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[{index}]\"; \
+             filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            file.filename, file.content_type,
+         )
+         .as_bytes(),
+      );
+      body.extend_from_slice(&file.bytes);
+      body.extend_from_slice(b"\r\n");
+   }
+   body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+   Some(body)
 }
 
 async fn api(
@@ -1200,18 +1533,28 @@ async fn api(
    path: String,
    body: Option<String>,
 ) -> Result<discord::Response, discord::RequestError> {
+   let body = body.map(|body| ("application/json".to_owned(), body.into_bytes()));
+   api_bytes(plugin, method, path, body).await
+}
+
+/// `api` with a body of any content type.
+async fn api_bytes(
+   plugin: &Arc<Shared>,
+   method: &'static str,
+   path: String,
+   body: Option<(String, Vec<u8>)>,
+) -> Result<discord::Response, discord::RequestError> {
    if !path.starts_with('/') {
       return Err(discord::RequestError::BadPath);
    }
    let sent = off_thread(plugin, move || {
       let platform = crate::platform().ok_or(discord::RequestError::NoSessionYet)?;
-      let headers = body
-         .is_some()
-         .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
-         .into_iter()
-         .collect();
+      let (headers, body) = match body {
+         Some((kind, body)) => (vec![("Content-Type".to_owned(), kind)], body),
+         None => (Vec::new(), Vec::new()),
+      };
       platform
-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
+         .discord(method, &path, headers, body)
          .map_err(|err| {
             match err {
                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
@@ -1243,18 +1586,36 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
+const fn write_method(method: discord_write::WriteMethod) -> &'static str {
+   match method {
+      discord_write::WriteMethod::Post => "POST",
+      discord_write::WriteMethod::Put => "PUT",
+      discord_write::WriteMethod::Patch => "PATCH",
+      discord_write::WriteMethod::Delete => "DELETE",
+   }
+}
+
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn send(
       accessor: &Accessor<T, Self>,
       request: discord_write::Write,
    ) -> Result<discord::Response, discord::RequestError> {
-      let method = match request.method {
-         discord_write::WriteMethod::Post => "POST",
-         discord_write::WriteMethod::Put => "PUT",
-         discord_write::WriteMethod::Patch => "PATCH",
-         discord_write::WriteMethod::Delete => "DELETE",
-      };
+      let method = write_method(request.method);
       api(&owner(accessor), method, request.path, request.body).await
+   }
+
+   async fn send_multipart(
+      accessor: &Accessor<T, Self>,
+      request: discord_write::Write,
+      files: Vec<discord_write::Upload>,
+   ) -> Result<discord::Response, discord::RequestError> {
+      let method = write_method(request.method);
+      let boundary = boundary();
+      let body = multipart(&boundary, request.body.as_deref(), &files)
+         .ok_or(discord::RequestError::BadPath)?;
+      drop(files);
+      let kind = format!("multipart/form-data; boundary={boundary}");
+      api_bytes(&owner(accessor), method, request.path, Some((kind, body))).await
    }
 
    async fn command(
@@ -1286,6 +1647,81 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       })
       .await
       .ok_or("no thread")?
+   }
+
+   async fn show_activity(
+      accessor: &Accessor<T, Self>,
+      client_id: u64,
+      activity: String,
+   ) -> Result<Resource<crate::activity::Holding>, String> {
+      let plugin = owner(accessor);
+      let name = plugin.name.clone();
+      let holding =
+         off_thread(&plugin, move || crate::activity::show(&name, client_id, &activity))
+            .await
+            .ok_or("no thread")??;
+      accessor
+         .with(|mut access| access.get().table.push(holding))
+         .map_err(|err| err.to_string())
+   }
+}
+
+impl rewrite::HostLocalOverride for Guest {
+   fn drop(&mut self, held: Resource<crate::overrides::Holding>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
+   }
+}
+
+/// Puts `wanted` up off the plugin's thread, since it reads Phoenix's cache.
+async fn local_override<T: Send>(
+   accessor: &Accessor<T, HasSelf<Guest>>,
+   wanted: crate::overrides::Override,
+) -> Result<Resource<crate::overrides::Holding>, String> {
+   let plugin = owner(accessor);
+   let holding = off_thread(&plugin, move || crate::overrides::add(&wanted))
+      .await
+      .ok_or("no thread")??;
+   accessor
+      .with(|mut access| access.get().table.push(holding))
+      .map_err(|err| err.to_string())
+}
+
+impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
+   async fn hide_message(
+      accessor: &Accessor<T, Self>,
+      channel: u64,
+      id: u64,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::HideMessage {
+         channel,
+         message: id,
+      })
+      .await
+   }
+
+   async fn hide_user(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::HideUser { user }).await
+   }
+
+   async fn rename_user(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      guild: Option<u64>,
+      name: String,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::Name { user, guild, name }).await
+   }
+
+   async fn rename_channel(
+      accessor: &Accessor<T, Self>,
+      channel: u64,
+      name: String,
+   ) -> Result<Resource<crate::overrides::Holding>, String> {
+      local_override(accessor, crate::overrides::Override::ChannelName { channel, name }).await
    }
 }
 
@@ -1586,6 +2022,22 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
       })
       .await
       .ok_or("no thread")?
+   }
+
+   async fn find_message(accessor: &Accessor<T, Self>, id: u64) -> Option<Resource<Entity>> {
+      let drawn = crate::platform()
+         .and_then(|platform| platform.drawn_message(id))
+         .and_then(|json| serde_json::from_str::<Json>(&json).ok());
+      let message = if let Some(message) = drawn {
+         message
+      } else {
+         let files = crate::state()?.files_dir();
+         off_thread(&owner(accessor), move || crate::store::message(&files, id))
+            .await
+            .flatten()?
+      };
+      let root = Lease::new(&Doc::shared(message), false).root();
+      accessor.with(|mut access| access.get().table.push(root).ok())
    }
 }
 
@@ -2537,6 +2989,58 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn navigate(
+      &mut self,
+      guild: Option<u64>,
+      channel: u64,
+      message: Option<u64>,
+   ) -> Result<(), ui::UiError> {
+      if channel == 0 || guild == Some(0) || message == Some(0) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .navigate(guild, channel, message)
+         .map_err(refusal)
+   }
+
+   fn set_app_icon(&mut self, png: Option<Vec<u8>>) -> Result<(), ui::UiError> {
+      if png.as_deref().is_some_and(|png| !app_icon_png(png)) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .set_app_icon(png.as_deref())
+         .map_err(refusal)
+   }
+
+   fn open_sunbird_settings(&mut self, plugin: Option<String>) -> Result<(), ui::UiError> {
+      if plugin.as_deref().is_some_and(|name| !plugin_name(name)) {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_sunbird_settings(plugin.as_deref())
+         .map_err(refusal)
+   }
+
+   fn play_sound(&mut self, wav: Option<Vec<u8>>, volume: u8) -> Result<(), ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let wav = match wav {
+         Some(mut wav) => {
+            if volume > 100 || !crate::wav::check(&wav) {
+               return Err(ui::UiError::Invalid);
+            }
+            if volume < 100 && !crate::wav::scale(&mut wav, volume) {
+               return Err(ui::UiError::Invalid);
+            }
+            Some(wav)
+         },
+         None => None,
+      };
+      platform.play_sound(wav).map_err(refusal)
+   }
+
    fn toast(&mut self, text: String) {
       crate::toast(&text);
    }
@@ -2634,16 +3138,172 @@ mod tests {
 
    use super::{
       Draft,
+      FrameVerdict,
+      GatewaySendHook,
       Json,
       Lease,
       Links,
       PanelButtonId,
       Permissions,
+      SendAction,
+      SendHandler,
       Vouched,
+      WasmSend,
+      Weak,
       button_ids,
       remember,
+      thread_send,
       written,
    };
+
+   #[test]
+   fn multipart_bodies_carry_payload_then_files_and_refuse_header_breaks() {
+      use super::{
+         UPLOADS_MOST,
+         discord_write::Upload,
+         multipart,
+      };
+      let upload = |filename: &str, content_type: &str| {
+         Upload {
+            filename:     filename.to_owned(),
+            content_type: content_type.to_owned(),
+            bytes:        b"PNG".to_vec(),
+         }
+      };
+      let body = multipart("b", Some("{}"), &[upload("a.png", "image/png")]).unwrap();
+      assert_eq!(
+         String::from_utf8(body).unwrap(),
+         "--b\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\
+          Content-Type: application/json\r\n\r\n{}\r\n\
+          --b\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"a.png\"\r\n\
+          Content-Type: image/png\r\n\r\nPNG\r\n--b--\r\n"
+      );
+      assert!(multipart("b", None, &[upload("a\".png", "image/png")]).is_none());
+      assert!(multipart("b", None, &[upload("a.png\r\nX: y", "image/png")]).is_none());
+      assert!(multipart("b", None, &[upload("../a.png", "image/png")]).is_none());
+      assert!(multipart("b", None, &[upload("a.png", "image/png; x=\"")]).is_none());
+      assert!(multipart("b", None, &[upload("", "image/png")]).is_none());
+      let many = vec![upload("a.png", "image/png"); UPLOADS_MOST + 1];
+      assert!(multipart("b", None, &many).is_none());
+      assert!(multipart("b", None, &many[..UPLOADS_MOST]).is_some());
+   }
+
+   #[test]
+   fn plugins_set_only_values_that_fit_the_setting() {
+      use super::{
+         Chosen,
+         SETTING_TEXT_MOST,
+         chosen_for,
+         settings::{
+            Choice,
+            Kind,
+            Select,
+            SwitchSpec,
+            Value,
+         },
+      };
+      let switch = Kind::Switch(SwitchSpec { default: false, holds: None });
+      let select = Kind::Select(Select {
+         options: vec![Choice { value: "a".to_owned(), label: "A".to_owned() }],
+         default: "a".to_owned(),
+      });
+      let text = |len: usize| Value::Text("x".repeat(len));
+      assert!(matches!(chosen_for(&switch, Value::Switch(true)), Some(Chosen::Switch(true))));
+      assert!(chosen_for(&switch, Value::Number(1.0)).is_none());
+      assert!(matches!(chosen_for(&select, Value::Text("a".to_owned())), Some(Chosen::Text(_))));
+      assert!(chosen_for(&select, Value::Text("b".to_owned())).is_none());
+      assert!(chosen_for(&Kind::Multiline(String::new()), text(SETTING_TEXT_MOST)).is_some());
+      assert!(chosen_for(&Kind::Text(String::new()), text(SETTING_TEXT_MOST + 1)).is_none());
+      assert!(chosen_for(&Kind::Number(0.0), Value::Number(f64::NAN)).is_none());
+      assert!(chosen_for(&Kind::Button(None), Value::Text(String::new())).is_none());
+   }
+
+   #[test]
+   fn save_names_keep_only_a_windows_file_name() {
+      use super::save_name;
+      assert_eq!(save_name("export.json").as_deref(), Some("export.json"));
+      assert_eq!(save_name("../../Windows/evil.dll").as_deref(), Some("evil.dll"));
+      assert_eq!(save_name("C:\\Users\\x\\a<b>?.txt").as_deref(), Some("ab.txt"));
+      assert_eq!(save_name(" chat log. . ").as_deref(), Some("chat log"));
+      assert_eq!(save_name("nul\u{0}\u{7}x").as_deref(), Some("nulx"));
+      assert_eq!(save_name("folder/"), None);
+      assert_eq!(save_name("..."), None);
+      assert_eq!(save_name(&"a".repeat(500)).map(|name| name.len()), Some(200));
+   }
+
+   #[test]
+   fn settings_pages_take_plugin_names() {
+      use super::{
+         PLUGIN_NAME_MOST,
+         plugin_name,
+      };
+      assert!(plugin_name("hc-plugins-shortcut"));
+      assert!(plugin_name("Better Folders"));
+      assert!(plugin_name(&"a".repeat(PLUGIN_NAME_MOST)));
+      assert!(!plugin_name(&"a".repeat(PLUGIN_NAME_MOST + 1)));
+      assert!(!plugin_name(""));
+      assert!(!plugin_name("   "));
+      assert!(!plugin_name("bad\nname"));
+   }
+
+   #[test]
+   fn app_icons_are_capped_pngs() {
+      use super::{
+         APP_ICON_MOST,
+         app_icon_png,
+      };
+      let png = |len: usize| {
+         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+         png.resize(len, 0);
+         png
+      };
+      assert!(app_icon_png(&png(64)));
+      assert!(app_icon_png(&png(APP_ICON_MOST)));
+      assert!(!app_icon_png(&png(APP_ICON_MOST + 1)));
+      assert!(!app_icon_png(b"GIF89a"));
+      assert!(!app_icon_png(&[]));
+   }
+
+   #[test]
+   fn presence_reads_status_clients_and_capped_activities() {
+      use super::gateway::Status;
+      let mut activities = vec![serde_json::json!({
+         "type": 4, "name": "Custom Status", "state": "see https://example.com"
+      })];
+      activities.extend((0..20).map(|n| serde_json::json!({"type": 0, "name": n.to_string()})));
+      let json = serde_json::json!({
+         "user": {"id": "42"},
+         "guild_id": "7",
+         "status": "dnd",
+         "client_status": {"desktop": "dnd", "mobile": "idle"},
+         "activities": activities,
+      });
+      let presence = super::presence(&json).expect("a user");
+      assert_eq!(presence.user, 42);
+      assert_eq!(presence.guild, Some(7));
+      assert_eq!(presence.status, Status::Dnd);
+      assert_eq!(
+         (presence.desktop, presence.mobile, presence.web),
+         (Some(Status::Dnd), Some(Status::Idle), None)
+      );
+      assert_eq!(presence.activities.len(), super::PRESENCE_ACTIVITIES);
+      assert_eq!(presence.activities[0].kind, 4);
+      assert_eq!(presence.activities[0].state.as_deref(), Some("see https://example.com"));
+      let bare = super::presence(&serde_json::json!({"user": {"id": "1"}, "status": 5}))
+         .expect("a user");
+      assert_eq!((bare.status, bare.activities.len()), (Status::Offline, 0));
+      assert!(super::presence(&serde_json::json!({"status": "online"})).is_none());
+      assert!(super::presence(&serde_json::json!({"user": {"id": 1}})).is_none());
+   }
+
+   #[test]
+   fn subject_is_the_author_else_the_user() {
+      let author = serde_json::json!({"author": {"id": "1"}, "user": {"id": "2"}});
+      assert_eq!(super::subject(&author), Some(1));
+      assert_eq!(super::subject(&serde_json::json!({"user": {"id": "2"}})), Some(2));
+      assert_eq!(super::subject(&serde_json::json!({"user_id": "3"})), Some(3));
+      assert_eq!(super::subject(&serde_json::json!({"id": "4"})), None);
+   }
 
    #[test]
    fn a_response_writer_never_edits_the_tree_an_observer_reads() {
@@ -2798,5 +3458,114 @@ mod tests {
          button_ids(&[5, 0, 0], &ids(&[(0, 101), (0, 107)]), &mut fresh),
          ids(&[(5, 105), (0, 101), (0, 107)])
       );
+   }
+
+   fn hook(plugin: &str) -> WasmSend {
+      WasmSend {
+         id:      0,
+         plugin:  plugin.to_owned(),
+         session: Weak::new(),
+         tag:     0,
+      }
+   }
+
+   fn frame_d(action: &SendAction) -> Json {
+      let SendAction::Replace(frame) = action else {
+         panic!("expected a replaced frame, got {action:?}");
+      };
+      serde_json::from_str::<Json>(frame).unwrap()
+   }
+
+   #[test]
+   fn wasm_send_hooks_thread_the_frame_in_order() {
+      let frame = r#"{"op":3,"d":{"status":"online","afk":false},"s":null}"#;
+      let hooks = [hook("first"), hook("bad"), hook("last")];
+      let mut seen = Vec::new();
+      let action = thread_send(frame, &hooks, |hook, d| {
+         seen.push((hook.plugin.clone(), d));
+         Some(match hook.plugin.as_str() {
+            "first" => FrameVerdict::Replace(r#"{"status":"idle","afk":true}"#.to_owned()),
+            "bad" => FrameVerdict::Replace("{not json".to_owned()),
+            _ => FrameVerdict::Keep,
+         })
+      });
+      let after_first = r#"{"status":"idle","afk":true}"#;
+      assert_eq!(
+         seen,
+         [
+            (
+               "first".to_owned(),
+               r#"{"status":"online","afk":false}"#.to_owned()
+            ),
+            ("bad".to_owned(), after_first.to_owned()),
+            ("last".to_owned(), after_first.to_owned()),
+         ],
+         "each hook sees the `d` the hooks before it left, and bad JSON changes nothing"
+      );
+      let sent = frame_d(&action);
+      assert_eq!(sent["op"], 3, "other fields stay");
+      assert_eq!(sent["s"], Json::Null, "other fields stay");
+      assert_eq!(
+         sent["d"],
+         serde_json::from_str::<Json>(after_first).unwrap()
+      );
+   }
+
+   #[test]
+   fn a_dropping_wasm_send_hook_ends_the_frame() {
+      let mut called = Vec::new();
+      let hooks = [hook("rewrites"), hook("drops"), hook("never")];
+      let action = thread_send(r#"{"op":4,"d":{}}"#, &hooks, |hook, _| {
+         called.push(hook.plugin.clone());
+         Some(match hook.plugin.as_str() {
+            "rewrites" => FrameVerdict::Replace("{\"self_mute\":true}".to_owned()),
+            "drops" => FrameVerdict::Drop,
+            _ => FrameVerdict::Keep,
+         })
+      });
+      assert_eq!(action, SendAction::Drop);
+      assert_eq!(called, ["rewrites", "drops"]);
+   }
+
+   #[test]
+   fn kept_and_unreachable_wasm_send_hooks_pass_the_frame() {
+      let hooks = [hook("keeps"), hook("gone")];
+      let action = thread_send(r#"{"op":3,"d":null}"#, &hooks, |hook, d| {
+         assert_eq!(d, "null");
+         (hook.plugin == "keeps").then_some(FrameVerdict::Keep)
+      });
+      assert_eq!(action, SendAction::Pass);
+      let unchanged = thread_send(r#"{"op":3}"#, &hooks, |_, d| Some(FrameVerdict::Replace(d)));
+      assert_eq!(
+         frame_d(&unchanged)["d"],
+         Json::Null,
+         "a frame without `d` gets the one set"
+      );
+      let same = thread_send(r#"{"op":1,"d":42}"#, &hooks, |_, d| Some(FrameVerdict::Replace(d)));
+      assert_eq!(same, SendAction::Pass, "an identical `d` leaves the frame as it was");
+   }
+
+   #[test]
+   fn dropping_a_gateway_send_hook_unhooks_it() {
+      const OP: u32 = 9101;
+      let mut table = wasmtime::component::ResourceTable::new();
+      for _ in 0..2 {
+         let handler = SendHandler::Wasm {
+            session: Weak::new(),
+            tag:     7,
+         };
+         let id = crate::gateway::register_send_hook("dropper", OP, handler).unwrap();
+         table.push(GatewaySendHook { id }).unwrap();
+      }
+      let one = crate::gateway::matching_send_hooks(OP);
+      assert_eq!(one.wasm.len(), 2);
+      assert!(
+         one.wasm
+            .iter()
+            .all(|hook| hook.tag == 7 && hook.plugin == "dropper")
+      );
+      // A store dropped after a trap or a stop drops its table.
+      drop(table);
+      assert!(crate::gateway::matching_send_hooks(OP).wasm.is_empty());
    }
 }
