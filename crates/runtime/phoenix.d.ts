@@ -1849,7 +1849,10 @@ declare namespace Phoenix {
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
-    /// anything else. Links off Discord need `http`. Desktop only for now.
+    /// anything else. Links off Discord need `http`. A `https://discord.com/channels/...` link
+    /// opens its channel in Discord; `spotify:`, `music:`, `itms:`, `tidal:` and `deezer:` links
+    /// open the music app, and `steam://store/<app id>` and `steam://openurl/https://...` (which
+    /// needs the page's permission) open Steam. Desktop only for now.
     openUrl?(url: string): void;
     /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
     /// in the bottom right corner on desktop.

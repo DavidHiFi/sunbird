@@ -54,6 +54,7 @@ mod icons;
 mod js;
 #[cfg(target_os = "macos")]
 mod krisp;
+mod links;
 mod located;
 mod looks;
 pub mod mana_theme;
@@ -1308,8 +1309,10 @@ impl Platform for Desktop {
    }
 
    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
-      phoenix_ui_desktop::open_url(url).map_err(|err| {
-         log::warn!("open {url}: {err}");
+      links::open(url).map_err(|err| {
+         // Only the scheme: a link can carry a credential in its query.
+         let scheme = url.split_once(':').map_or("a", |(scheme, _)| scheme);
+         log::warn!("open a {scheme} link: {err}");
          UiRefusal::Failed
       })
    }
