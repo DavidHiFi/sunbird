@@ -31,7 +31,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, hooks, native"
+       discord-write, http, messages, voice, hooks, native"
    )]
    Unknown(String),
 }
@@ -55,6 +55,10 @@ pub enum Permission {
    Http,
    /// Reading and rewriting message and composer text.
    Messages,
+   /// Reading and driving the account's own voice connection: who is in the
+   /// channel and how loud, per-person volume and mute on this device, and
+   /// joining, leaving, muting and deafening.
+   Voice,
    /// Host modules and the raw view tree. Implies the rest but `Native`.
    Hooks,
    /// `phoenix.native` and the plugin's own native library, which reaches
@@ -73,6 +77,7 @@ impl Permission {
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
          Self::Messages => "Messages",
+         Self::Voice => "Voice",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
       }
@@ -88,6 +93,7 @@ impl Permission {
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
+         Self::Voice => "your calls: who talks, volumes, join, leave, mute",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
       }
@@ -104,6 +110,7 @@ impl fmt::Display for Permission {
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
          Self::Messages => "messages",
+         Self::Voice => "voice",
          Self::Hooks => "hooks",
          Self::Native => "native",
       })
@@ -122,6 +129,7 @@ impl FromStr for Permission {
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
+         "voice" => Ok(Self::Voice),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),
@@ -619,6 +627,23 @@ mod tests {
       assert!(!sends.allows(Permission::Hooks));
       let legacy: Permissions = "// @permissions gateway".parse().unwrap();
       assert!(!legacy.allows(Permission::GatewaySend));
+   }
+
+   #[test]
+   fn voice_comes_with_hooks_and_reaches_nothing_else() {
+      let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
+      assert!(hooks.allows(Permission::Voice));
+      let voice: Permissions = "// @permissions voice".parse().unwrap();
+      assert!(voice.allows(Permission::Voice));
+      assert!(!voice.allows(Permission::DiscordWrite));
+      assert!(!voice.allows(Permission::GatewaySend));
+      assert!(!voice.allows(Permission::Hooks));
+      assert_eq!(
+         Permission::Voice.to_string().parse::<Permission>().unwrap(),
+         Permission::Voice
+      );
+      let writes: Permissions = "// @permissions discord-write".parse().unwrap();
+      assert!(!writes.allows(Permission::Voice));
    }
 
    #[test]
