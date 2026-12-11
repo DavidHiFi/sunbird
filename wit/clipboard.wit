@@ -1,0 +1,11 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `clipboard` grant, which no other grant implies but `hooks`.
+interface clipboard {
+   use ui.{ui-error};
+
+   /// The clipboard's text. Desktop on Linux only for now (`not-on-this-platform` elsewhere); it
+   /// waits up to two seconds in all for the clipboard's owner, off the plugin's thread. Refused
+   /// (`failed`) from a hook that one of Discord's own threads waits on, such as `on-send`.
+   paste: async func() -> result<string, ui-error>;
+}
