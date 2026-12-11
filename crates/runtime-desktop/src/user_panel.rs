@@ -138,19 +138,30 @@ const BUTTONS_PX: f32 = 28.0;
 const IMAGE_GAP_PX: f32 = 8.0;
 const IMAGE_RADIUS_PX: f32 = 4.0;
 
+/// Whether `panel` draws its title and subtitle. One with neither is a row of
+/// buttons (or a bar) alone, so it takes no room for text.
+fn has_heading(panel: &Panel) -> bool {
+   !(panel.title.is_empty() && panel.subtitle.is_empty())
+}
+
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
    let extra =
       |text: &str| f32::from(u16::try_from(text.matches('\n').count()).unwrap_or(u16::MAX));
-   let mut px = extra(&panel.subtitle).mul_add(
-      SUBTITLE_LINE_PX,
-      extra(&panel.title).mul_add(TITLE_LINE_PX, FRAME_PX + TEXT_PX),
-   );
+   let mut px = FRAME_PX;
+   if has_heading(panel) {
+      px += extra(&panel.subtitle).mul_add(
+         SUBTITLE_LINE_PX,
+         extra(&panel.title).mul_add(TITLE_LINE_PX, TEXT_PX),
+      );
+   }
+   let mut below = has_heading(panel);
    if panel.progress.is_some() {
-      px += GAP_PX + PROGRESS_PX;
+      px += (if below { GAP_PX } else { 0.0 }) + PROGRESS_PX;
+      below = true;
    }
    if !panel.buttons.is_empty() {
-      px += GAP_PX + BUTTONS_PX;
+      px += (if below { GAP_PX } else { 0.0 }) + BUTTONS_PX;
    }
    px
 }
@@ -353,6 +364,9 @@ fn spacer(px: f32) -> Option<RawDiv> {
 /// the width, set off from what follows by a line in the theme's border color.
 /// It has no background of its own, so it shows the account area's.
 fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
+   if !has_heading(panel) && panel.progress.is_none() && panel.buttons.is_empty() {
+      return None;
+   }
    let palette = mana_theme::sunbird_palette();
    let line = mana_theme::color_to_hsla(palette.border, None);
    let icon = mana_theme::color_to_hsla(palette.icon, None);
@@ -371,7 +385,9 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       s.length(s.at.border_widths[2], gpui_px(1.0));
       s.hsla(s.at.border_color, line);
    });
-   card = push_div(card, heading(panel)?);
+   if has_heading(panel) {
+      card = push_div(card, heading(panel)?);
+   }
    if let Some(progress) = &panel.progress {
       card = push_div(card, progress_bar(progress, line, accent, muted)?);
    }
@@ -384,7 +400,9 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       for button in &panel.buttons {
          let color = if button.active { accent } else { icon };
          if let Some(cell) = button_cell(button, color) {
-            row = push_div(row, cell);
+            let mut cell =
+               crate::composer::buttons::tooltip(cell, button.id, &button.label, "sunbird-panel");
+            push_any(&mut row, &mut cell);
          }
       }
       card = push_div(card, row);

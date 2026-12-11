@@ -517,7 +517,7 @@ pub mod buttons {
    fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
       match CLICKABLE.get() {
          Some(found) => {
-            push_any(&mut row, &mut tooltipped(cell, button, found, prefix));
+            push_any(&mut row, &mut tooltipped(cell, button.id, &button.label, found, prefix));
             row
          },
          None => push_div(row, cell),
@@ -572,11 +572,22 @@ pub mod buttons {
       })
    }
 
-   /// `cell` inside a Mana `Clickable` labeled `button.label`, which shows the
-   /// label as its tooltip above the button.
+   /// `cell` inside a tooltip showing `label` above it, when Mana's
+   /// `Clickable` was found, else the cell as an element. `id` tells one
+   /// tooltip from another and `prefix` names its element.
+   pub(crate) fn tooltip(cell: RawDiv, id: u64, label: &str, prefix: &str) -> RawAnyElement {
+      match CLICKABLE.get() {
+         Some(found) => tooltipped(cell, id, label, found, prefix),
+         None => gpui::div_any(cell),
+      }
+   }
+
+   /// `cell` inside a Mana `Clickable` labeled `label`, which shows the label
+   /// as its tooltip above the button.
    fn tooltipped(
       cell: RawDiv,
-      button: &Button,
+      id: u64,
+      label: &str,
       found: &clickable::Clickable,
       prefix: &str,
    ) -> RawAnyElement {
@@ -585,8 +596,8 @@ pub mod buttons {
       type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
       let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       write_any(cell, inner.as_mut_ptr());
-      let id = gpui::intern_str(&format!("{prefix}-{}", button.id));
-      let mut label = gpui::SharedString::from_str(&button.label);
+      let id = gpui::intern_str(&format!("{prefix}-{id}"));
+      let mut label = gpui::SharedString::from_str(label);
       let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
       let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       // SAFETY: `found` was located and checked at install: `new` builds a
@@ -614,7 +625,7 @@ pub mod buttons {
    pub fn element(button: &Button) -> Option<RawAnyElement> {
       let cell = icon_button(button, 0.0)?;
       match CLICKABLE.get() {
-         Some(found) => Some(tooltipped(cell, button, found, "sunbird-gif")),
+         Some(found) => Some(tooltipped(cell, button.id, &button.label, found, "sunbird-gif")),
          None => gpui::div_any(cell),
       }
    }
