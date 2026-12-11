@@ -212,6 +212,9 @@ pub enum Decoration {
    MessageContent,
    /// After a message's timestamp, by message id.
    MessageHeader,
+   /// A message's body text, which a decorator's tint mixes into, by message
+   /// id.
+   MessageText,
    /// After a name in the member and DM lists, by user id.
    MemberName,
    /// After the author's name in message headers, by user id.
@@ -996,6 +999,12 @@ pub trait Platform: Sync {
    /// What a native library's `query` asks the platform, like a locator's
    /// result as JSON. `None` for what the platform doesn't know.
    fn native_query(&self, _what: &str) -> Option<String> {
+      None
+   }
+
+   /// Message `id` as JSON, as the client last drew it, for messages its
+   /// cache never stored. `None` sends `stores.find-message` to the cache.
+   fn drawn_message(&self, _id: u64) -> Option<Arc<str>> {
       None
    }
 

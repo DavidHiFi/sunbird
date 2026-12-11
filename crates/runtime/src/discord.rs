@@ -557,7 +557,7 @@ pub fn observe_request(
 pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
    let path = api_path(url)?;
    let hooks = matching_response_hooks(method, path);
-   (!hooks.is_empty()).then(|| {
+   (!hooks.is_empty() || crate::overrides::wants(method, path)).then(|| {
       InFlight {
          method: method.to_owned(),
          path: path.to_owned(),
@@ -640,6 +640,7 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
    if let Some(id) = in_flight.logged {
       crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
    }
+   let body = crate::overrides::response(&in_flight.method, &in_flight.path, body);
    if in_flight.hooks.is_empty() {
       return (status, body);
    }

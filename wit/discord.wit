@@ -93,6 +93,13 @@ interface discord-write {
    /// redirect URL (`redirect-uri?code=...`) once the user approves, within 10 minutes. The URL
    /// holds a credential.
    authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
+   /// Keeps an activity `show-activity` showed up while it lives.
+   resource activity;
+   /// Shows `activity`, an RPC `SET_ACTIVITY` activity object or null for none, as the account's
+   /// activity under OAuth2 application `client-id`, through the client's own local RPC socket.
+   /// It stays while any handle for that application lives, so drop the old handle after showing
+   /// the next. Desktop only. Everyone who can see the account's activity sees it.
+   show-activity: async func(client-id: snowflake, activity: string) -> result<activity, string>;
    intercept-requests: func(tag: u32, route: route) -> interceptor;
    intercept-responses: func(tag: u32, route: route) -> interceptor;
 }

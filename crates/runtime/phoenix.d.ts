@@ -918,7 +918,7 @@ declare namespace Phoenix {
     /// Receives the frame's `d` payload; return a replacement payload, `false` to
     /// drop the frame, or nothing to pass the (possibly mutated) payload on.
     /// Identify (2) and Resume (6) carry credentials and cannot be hooked. Other opcodes need
-    /// `hooks`.
+    /// `gateway-send` (or `hooks`).
     onSend<Op extends keyof GatewaySendPayloads>(
       op: Op,
       handler: (payload: GatewaySendPayloads[Op]) => GatewaySendPayloads[Op] | false | void
@@ -1157,10 +1157,11 @@ declare namespace Phoenix {
   /// - `discord` any `phoenix.discord` request or interceptor, made as the user.
   /// - `http` `fetch` to any host, and images and links Discord draws from any host.
   /// - `messages` `phoenix.messages`, which reads and rewrites message and composer text.
-  /// - `hooks` `bridge`, the raw view tree and `gateway.onSend`, plus everything above.
+  /// - `gateway-send` `gateway.onSend`, which changes or drops the frames the client sends.
+  /// - `hooks` `bridge` and the raw view tree, plus everything above.
   /// - `native` `phoenix.native`, which loads the plugin's own native library. Not implied by
   ///   `hooks`: the user accepts it in a warning dialog first, and until then `native` is missing.
-  type Permission = "gateway" | "discord" | "http" | "messages" | "hooks" | "native";
+  type Permission = "gateway" | "discord" | "http" | "messages" | "gateway-send" | "hooks" | "native";
 
   type Platform = "android" | "ios" | "windows" | "linux" | "macos";
   type PluginPlatform = "mobile" | "desktop" | Platform
@@ -1442,6 +1443,8 @@ declare namespace Phoenix {
 
   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
+  /// `textColor` (32-bit ARGB) mixes into the message's body text color alone, its alpha the
+  /// share, on Desktop Phoenix; `tint` wins over it.
   /// `icons` are drawn in place of `text` where the client can draw them (member and header
   /// decorations), and `text` shows everywhere else. With `markup`, a message accessory's `text`
   /// is Discord markup (mentions, emojis, `<t:...>` timestamps and markdown) drawn like a message
@@ -1449,7 +1452,14 @@ declare namespace Phoenix {
   /// and runtimes without it show the text as it is.
   type Rendered =
     | string
-    | { text?: string; color?: number; tint?: number; icons?: RenderedIcon[]; markup?: boolean }
+    | {
+        text?: string;
+        color?: number;
+        tint?: number;
+        textColor?: number;
+        icons?: RenderedIcon[];
+        markup?: boolean;
+      }
     | null
     | undefined
     | false;

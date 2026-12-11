@@ -85,6 +85,9 @@ interface gateway {
 
 /// Needs the `gateway` grant. Read-only SQL over the client's own cache, at most 10000 rows.
 interface stores {
+   use types.{snowflake};
+   use entities.{message};
+
    variant cell {
       null,
       integer(s64),
@@ -101,6 +104,9 @@ interface stores {
 
    /// `args` bind to `?` as text.
    sql: async func(query: string, args: list<string>) -> result<rows, string>;
+   /// Message `id` as Discord last drew it in chat, which holds messages the cache never stored,
+   /// else as the cache holds it. Desktop keeps drawn messages while a plugin decorates them.
+   find-message: async func(id: snowflake) -> option<message>;
 }
 
 interface gateway-handler {
@@ -113,6 +119,7 @@ interface gateway-handler {
 interface rewrite {
    use gateway.{filter, gateway-error, payload, subscription};
    use entities.{message};
+   use types.{snowflake};
 
    /// Runs before Discord's handler, for `event` by dispatch name as in `gateway.subscribe`.
    intercept: func(tag: u32, event: string, filter: filter) -> result<subscription, gateway-error>;
@@ -123,6 +130,19 @@ interface rewrite {
    enqueue: func(event: string, json: string) -> result<_, gateway-error>;
    /// Feeds Discord's handler a MESSAGE_UPDATE carrying `message` as it is now, edits included.
    enqueue-update: func(message: borrow<message>) -> result<_, gateway-error>;
+
+   /// Keeps a change only this device sees while it lives. Dropping it shows what was there.
+   resource local-override;
+   /// Hides message `id` in `channel`, shown or still to come, until the handle drops.
+   hide-message: async func(channel: snowflake, id: snowflake) -> result<local-override, string>;
+   /// Hides every message `user` sends, and their typing, until the handle drops.
+   hide-user: async func(user: snowflake) -> result<local-override, string>;
+   /// Shows `user` as `name` on their messages and as their server nickname, in server `guild`
+   /// or everywhere. A server's name wins there, and the newest name wins over an older one.
+   rename-user: async func(user: snowflake, guild: option<snowflake>, name: string)
+      -> result<local-override, string>;
+   /// Shows channel or thread `channel` as `name`.
+   rename-channel: async func(channel: snowflake, name: string) -> result<local-override, string>;
 }
 
 interface rewrite-handler {
@@ -131,4 +151,33 @@ interface rewrite-handler {
    enum verdict { keep, drop }
 
    on-event: func(tag: u32, payload: borrow<payload>) -> verdict;
+}
+
+/// Needs the `gateway-send` grant. Only Desktop runs these hooks; on phones `intercept` succeeds
+/// and the handler is never called.
+interface gateway-send {
+   enum send-error {
+      /// Identify (2) and Resume (6) carry the session's credentials and are never hooked.
+      refused,
+   }
+
+   /// Unhooks when dropped.
+   resource send-hook;
+
+   /// Hands each frame the client sends with opcode `op` to `gateway-send-handler.on-send`
+   /// before it goes out, after the `phoenix.gateway.onSend` hooks of JS plugins. A plugin that
+   /// is busy for more than 20 ms, or traps, lets the frame go out as the hooks before it left it.
+   intercept: func(tag: u32, op: u32) -> result<send-hook, send-error>;
+}
+
+interface gateway-send-handler {
+   variant verdict {
+      keep,
+      /// The frame's new `d`, as JSON. A value that is not JSON keeps the frame.
+      replace(string),
+      drop,
+   }
+
+   /// `d` is the frame's `d` as JSON, as the hooks before this one left it.
+   on-send: func(tag: u32, op: u32, d: string) -> verdict;
 }

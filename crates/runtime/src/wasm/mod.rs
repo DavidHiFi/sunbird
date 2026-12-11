@@ -157,7 +157,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 22] = [
+const GRANTED: [(&str, Option<Permission>); 23] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -178,6 +178,7 @@ const GRANTED: [(&str, Option<Permission>); 22] = [
    ("http", Some(Permission::Http)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
+   ("gateway-send", Some(Permission::GatewaySend)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -233,6 +234,7 @@ pub struct Exports {
    option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
+   gateway_send:  Option<handlers::gateway_send_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -268,6 +270,7 @@ impl Exports {
          option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
          account:       optional!(account_handler),
+         gateway_send:  optional!(gateway_send_handler),
       })
    }
 }

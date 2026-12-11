@@ -57,6 +57,10 @@ world with-native {
    import native;
 }
 
+world with-gateway-send {
+   import gateway-send;
+}
+
 /// Everything a plugin can import or export. A plugin's own world exports only the handlers it
 /// implements; the host takes each one but `lifecycle` as optional.
 world plugin {
@@ -66,6 +70,7 @@ world plugin {
    include with-http;
    include with-messages;
    include with-native;
+   include with-gateway-send;
    export settings-handler;
    export ui-handler;
    export menu-handler;
@@ -81,4 +86,5 @@ world plugin {
    export messages-handler;
    export gif-handler;
    export account-handler;
+   export gateway-send-handler;
 }

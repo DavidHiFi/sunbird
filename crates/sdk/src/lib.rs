@@ -5,7 +5,7 @@
 //! The interface passes gateway events, tweaks, API endpoints, mount slots and
 //! decoration places by name, so a new one never changes it and plugins built
 //! before it keep loading. [`Event`], [`Tweak`], [`Api`], [`Slot`] and
-//! [`Decoration`] type the names this SDK knows.
+//! [`Decoration`] type the names this SDK knows, and [`SendOp`] the opcodes.
 
 pub use sunbird_sdk_macros::{
    Choice,
@@ -82,6 +82,45 @@ names! {
       PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
       CallCreate = "CALL_CREATE",
       CallDelete = "CALL_DELETE",
+   }
+}
+
+/// Opcodes of frames the client sends, for `gateway_send::intercept`. Any other
+/// opcode works too, except Identify (2) and Resume (6), which carry the
+/// session's credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendOp {
+   Heartbeat,
+   PresenceUpdate,
+   VoiceStateUpdate,
+   RequestGuildMembers,
+}
+
+impl SendOp {
+   /// The opcode the host takes.
+   #[must_use]
+   pub const fn op(self) -> u32 {
+      match self {
+         Self::Heartbeat => 1,
+         Self::PresenceUpdate => 3,
+         Self::VoiceStateUpdate => 4,
+         Self::RequestGuildMembers => 8,
+      }
+   }
+}
+
+impl TryFrom<u32> for SendOp {
+   type Error = u32;
+
+   fn try_from(op: u32) -> Result<Self, u32> {
+      match op {
+         1 => Ok(Self::Heartbeat),
+         3 => Ok(Self::PresenceUpdate),
+         4 => Ok(Self::VoiceStateUpdate),
+         8 => Ok(Self::RequestGuildMembers),
+         other => Err(other),
+      }
    }
 }
 
@@ -205,6 +244,10 @@ names! {
       MessageContentMarkup = "message-content-markup",
       /// After a message's timestamp, on phones. Desktop draws it under the content.
       MessageHeader = "message-header",
+      /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
+      /// tint mixes into the text's own color with its alpha as the share, and the author's name
+      /// keeps its color.
+      MessageText = "message-text",
       /// After a name in the member and DM lists. The id is the user's.
       MemberName = "member-name",
       /// After the author's name in message headers. The id is the user's.
