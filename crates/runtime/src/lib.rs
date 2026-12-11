@@ -78,6 +78,7 @@ pub use platform::{
    CommandOutcome,
    CommandRefusal,
    Completion,
+   ComposerText,
    Decoration,
    DialogSize,
    DialogSpec,
@@ -674,6 +675,31 @@ pub fn wasm_emoji_pick(emoji: u64, channel: Option<u64>) -> Option<String> {
 #[must_use]
 pub fn wasm_sticker_pick(sticker: u64, channel: Option<u64>) -> bool {
    wasm::picks::sticker(sticker, channel)
+}
+
+/// Whether a wasm plugin asks about text pasted into the message box.
+#[must_use]
+pub fn wasm_hooks_pastes() -> bool {
+   wasm::composer::pastes()
+}
+
+/// What a wasm plugin pastes in place of `text`, `None` to let Discord paste
+/// it. Blocks.
+#[must_use]
+pub fn wasm_paste(text: &str, channel: Option<u64>) -> Option<String> {
+   wasm::composer::paste(text, channel)
+}
+
+/// Whether a wasm plugin watches the message box's text and selection.
+#[must_use]
+pub fn wasm_watches_composer() -> bool {
+   wasm::composer::watched()
+}
+
+/// Tells the wasm plugins watching the message box that it drew as
+/// `composer`. Returns at once.
+pub fn wasm_composer_changed(composer: &ComposerText, channel: Option<u64>) {
+   wasm::composer::changed(composer, channel);
 }
 
 /// What the wasm plugins asking about double taps start on `message`, the

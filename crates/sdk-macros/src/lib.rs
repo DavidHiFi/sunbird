@@ -894,6 +894,50 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             }
          },
       },
+      Handler {
+         export:  "composer-handler",
+         grant:   Some(("messages", messages)),
+         methods: &["pasted", "composer_changed"],
+         items:   quote! {
+            /// Text to paste in place of `text`, from a
+            /// `messages::hook_pastes` with `tag`, or `None` to let Discord
+            /// paste it.
+            fn pasted(_tag: Tag, _text: String, _place: #imports::types::Place) -> Option<String> {
+               None
+            }
+
+            /// The message box's text and selection, from a
+            /// `messages::hook_composer_changes` with `tag`.
+            async fn composer_changed(
+               _tag: Tag,
+               _composer: #imports::types::ComposerText,
+               _place: #imports::types::Place,
+            ) {
+            }
+         },
+         forward: quote! {
+            impl #handlers::composer_handler::Guest for SunbirdExports {
+               fn on_paste(
+                  tag: u32,
+                  text: String,
+                  place: #imports::types::Place,
+               ) -> Option<String> {
+                  <#ty as Plugin>::pasted(Tag::try_from(tag).ok()?, text, place)
+               }
+
+               async fn on_composer_change(
+                  tag: u32,
+                  composer: #imports::types::ComposerText,
+                  place: #imports::types::Place,
+               ) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::composer_changed(tag, composer, place).await;
+               }
+            }
+         },
+      },
    ];
    let known = ["init", "deferred"]
       .into_iter()
