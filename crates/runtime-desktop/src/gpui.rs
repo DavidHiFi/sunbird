@@ -499,6 +499,15 @@ fn set_all_plugins(on: bool) {
    crate::modal::force_redraw();
 }
 
+/// Opens `plugin`'s settings page, or the list of every plugin without one,
+/// for a plugin's `open-sunbird-settings`. A name no plugin has opens nothing.
+pub fn open_sunbird_settings(plugin: Option<&str>) {
+   match plugin {
+      Some(name) => plugin_page::open(name, ptr::null_mut(), ptr::null_mut()),
+      None => plugin_page::open_list(),
+   }
+}
+
 #[derive(Clone)]
 enum Action {
    SetTab(Tab),
