@@ -1,11 +1,12 @@
 //! Stereo voice, from Phoenix Stereo by Zak (99f9, <https://github.com/99f9>).
 //!
-//! Discord builds its voice encoder mono. This makes the media engine's Opus
-//! constructor ask for two channels, keeps every `opus_encoder_ctl` Discord
-//! sends to that encoder on the values picked in Voice & Video, and scales
-//! the samples by the chosen gain before they are encoded. Discord's own
-//! values are kept per encoder, so turning the master switch off mid-call
-//! puts them back.
+//! Two switches in Voice & Video. Stereo makes the media engine's Opus
+//! constructor ask for two channels. Lossless keeps every `opus_encoder_ctl`
+//! Discord sends on a high constant bitrate with the music codec at full
+//! band, and puts Discord's input profile on Studio, which turns its noise
+//! suppression, echo cancelling and auto gain off for calls and the Mic Test.
+//! Discord's own values are kept per encoder, so turning a switch off
+//! mid-call puts them back.
 //!
 //! The encode path takes no lock, allocates nothing and logs only once per
 //! encoder, or every few seconds while verbose stats are on.
@@ -69,82 +70,49 @@ const GAIN_SAMPLES: usize = 5760;
 /// How many frames apart verbose stats log, 5 s of 20 ms frames.
 const STATS_EVERY: u32 = 250;
 
-/// The values picked in Voice & Video. Capture channels, the stereo guard
-/// and raw pass-through are kept for builds where their hooks are found.
+/// The values picked in Voice & Video. Stereo, Lossless and the account row
+/// buttons are on the page; the bitrate, gain and stats sit under More.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-   clippy::struct_excessive_bools,
-   reason = "one switch per field, as the page shows"
-)]
 pub struct Settings {
-   pub enabled:          bool,
-   pub stereo:           bool,
-   pub capture_channels: u8,
-   pub bitrate_kbps:     u16,
-   pub cbr:              bool,
-   pub celt_only:        bool,
-   pub music:            bool,
-   pub fullband:         bool,
-   pub no_dtx:           bool,
-   pub complexity:       u8,
-   pub lsb_depth:        u8,
-   pub gain_db:          i8,
-   pub stereo_guard:     bool,
-   pub raw_pcm:          bool,
-   pub verbose:          bool,
-   /// Whether Sunbird sets Discord's own voice filters below at each start.
-   pub manage_filters:   bool,
-   /// Discord's echo cancelling.
-   pub echo:             bool,
-   /// Discord's standard noise suppression.
-   pub noise:            bool,
-   /// Krisp noise removal.
-   pub krisp:            bool,
-   /// Discord's automatic gain control.
-   pub agc:              bool,
-   /// Krisp deciding when you speak, instead of the level alone.
-   pub krisp_vad:        bool,
+   /// Two channels from the encoder's constructor on, from the next call.
+   pub stereo:       bool,
+   /// [`Settings::bitrate_kbps`], constant bitrate, the music codec at full
+   /// band with no silence gaps, and Discord's voice filters off.
+   pub lossless:     bool,
+   /// Stereo and Lossless as buttons beside Mute at the foot of the channel
+   /// list.
+   pub buttons:      bool,
+   /// The bitrate Lossless holds.
+   pub bitrate_kbps: u16,
+   pub gain_db:      i8,
+   /// Levels and the bitrate in the log every few seconds.
+   pub verbose:      bool,
 }
 
 impl Settings {
-   /// Phoenix Stereo's own defaults.
    pub const DEFAULT: Self = Self {
-      enabled:          true,
-      stereo:           true,
-      capture_channels: 2,
-      bitrate_kbps:     510,
-      cbr:              true,
-      celt_only:        true,
-      music:            true,
-      fullband:         true,
-      no_dtx:           true,
-      complexity:       10,
-      lsb_depth:        24,
-      gain_db:          0,
-      stereo_guard:     true,
-      raw_pcm:          true,
-      verbose:          false,
-      manage_filters:   true,
-      echo:             false,
-      noise:            false,
-      krisp:            false,
-      agc:              false,
-      krisp_vad:        false,
+      stereo:       true,
+      lossless:     true,
+      buttons:      true,
+      bitrate_kbps: 510,
+      gain_db:      0,
+      verbose:      false,
    };
 
    /// Each value pulled into its range.
    #[must_use]
    pub fn clamped(mut self) -> Self {
-      self.capture_channels = self.capture_channels.clamp(1, 2);
       self.bitrate_kbps = nearest_step(self.bitrate_kbps);
-      self.complexity = self.complexity.min(10);
-      self.lsb_depth = self.lsb_depth.clamp(8, 24);
       self.gain_db = self.gain_db.clamp(GAIN_MIN_DB, GAIN_MAX_DB);
       self
    }
 
+   /// Reads `stereo.conf`. A file from before Lossless with its master
+   /// switch off turns both Stereo and Lossless off.
    fn parse(text: &str) -> Self {
       let mut out = Self::DEFAULT;
+      let mut lossless = None;
+      let mut master = true;
       for line in text.lines() {
          let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -152,57 +120,32 @@ impl Settings {
          let (key, value) = (key.trim(), value.trim());
          let flag = matches!(value, "1" | "true" | "on");
          match key {
-            "enabled" => out.enabled = flag,
+            "enabled" => master = flag,
             "stereo" => out.stereo = flag,
-            "capture_channels" => out.capture_channels = value.parse().unwrap_or(2),
+            "lossless" => lossless = Some(flag),
+            "buttons" => out.buttons = flag,
             "bitrate_kbps" => out.bitrate_kbps = value.parse().unwrap_or(510),
-            "cbr" => out.cbr = flag,
-            "celt_only" => out.celt_only = flag,
-            "music" => out.music = flag,
-            "fullband" => out.fullband = flag,
-            "no_dtx" => out.no_dtx = flag,
-            "complexity" => out.complexity = value.parse().unwrap_or(10),
-            "lsb_depth" => out.lsb_depth = value.parse().unwrap_or(24),
             "gain_db" => out.gain_db = value.parse().unwrap_or(0),
-            "stereo_guard" => out.stereo_guard = flag,
-            "raw_pcm" => out.raw_pcm = flag,
             "verbose" => out.verbose = flag,
-            "manage_filters" => out.manage_filters = flag,
-            "echo" => out.echo = flag,
-            "noise" => out.noise = flag,
-            "krisp" => out.krisp = flag,
-            "agc" => out.agc = flag,
-            "krisp_vad" => out.krisp_vad = flag,
             _ => {},
          }
+      }
+      out.lossless = lossless.unwrap_or(master);
+      if !master {
+         out.stereo = false;
       }
       out.clamped()
    }
 
    fn render(&self) -> String {
       let b = |flag: bool| i32::from(flag);
-      let fields: [(&str, i32); 21] = [
-         ("enabled", b(self.enabled)),
+      let fields: [(&str, i32); 6] = [
          ("stereo", b(self.stereo)),
-         ("capture_channels", i32::from(self.capture_channels)),
+         ("lossless", b(self.lossless)),
+         ("buttons", b(self.buttons)),
          ("bitrate_kbps", i32::from(self.bitrate_kbps)),
-         ("cbr", b(self.cbr)),
-         ("celt_only", b(self.celt_only)),
-         ("music", b(self.music)),
-         ("fullband", b(self.fullband)),
-         ("no_dtx", b(self.no_dtx)),
-         ("complexity", i32::from(self.complexity)),
-         ("lsb_depth", i32::from(self.lsb_depth)),
          ("gain_db", i32::from(self.gain_db)),
-         ("stereo_guard", b(self.stereo_guard)),
-         ("raw_pcm", b(self.raw_pcm)),
          ("verbose", b(self.verbose)),
-         ("manage_filters", b(self.manage_filters)),
-         ("echo", b(self.echo)),
-         ("noise", b(self.noise)),
-         ("krisp", b(self.krisp)),
-         ("agc", b(self.agc)),
-         ("krisp_vad", b(self.krisp_vad)),
       ];
       let mut out = String::new();
       for (key, value) in fields {
@@ -254,22 +197,15 @@ pub fn soft_limit(v: f32) -> f32 {
 }
 
 // What the hooks read, one atomic per value, so the encode path never locks.
-static ENABLED: AtomicBool = AtomicBool::new(true);
 static STEREO: AtomicBool = AtomicBool::new(true);
-static CBR: AtomicBool = AtomicBool::new(true);
-static CELT: AtomicBool = AtomicBool::new(true);
-static MUSIC: AtomicBool = AtomicBool::new(true);
-static FULLBAND: AtomicBool = AtomicBool::new(true);
-static NO_DTX: AtomicBool = AtomicBool::new(true);
+static LOSSLESS: AtomicBool = AtomicBool::new(true);
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 static BITRATE_KBPS: AtomicU32 = AtomicU32::new(510);
-static COMPLEXITY: AtomicI32 = AtomicI32::new(10);
-static LSB: AtomicI32 = AtomicI32::new(24);
 /// The gain factor as `f32` bits.
 static GAIN: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 /// Bumped on every change, so live encoders pick the change up next frame.
 static GEN: AtomicU32 = AtomicU32::new(1);
-/// The page's copy, which only the UI thread writes.
+/// The page's copy.
 static CURRENT: std::sync::Mutex<Settings> = std::sync::Mutex::new(Settings::DEFAULT);
 
 /// The values in effect.
@@ -281,17 +217,10 @@ pub fn current() -> Settings {
 }
 
 fn publish(s: &Settings) {
-   ENABLED.store(s.enabled, Ordering::Relaxed);
    STEREO.store(s.stereo, Ordering::Relaxed);
-   CBR.store(s.cbr, Ordering::Relaxed);
-   CELT.store(s.celt_only, Ordering::Relaxed);
-   MUSIC.store(s.music, Ordering::Relaxed);
-   FULLBAND.store(s.fullband, Ordering::Relaxed);
-   NO_DTX.store(s.no_dtx, Ordering::Relaxed);
+   LOSSLESS.store(s.lossless, Ordering::Relaxed);
    VERBOSE.store(s.verbose, Ordering::Relaxed);
    BITRATE_KBPS.store(u32::from(s.bitrate_kbps), Ordering::Relaxed);
-   COMPLEXITY.store(i32::from(s.complexity), Ordering::Relaxed);
-   LSB.store(i32::from(s.lsb_depth), Ordering::Relaxed);
    GAIN.store(db_to_linear(s.gain_db).to_bits(), Ordering::Relaxed);
    GEN.fetch_add(1, Ordering::Release);
 }
@@ -299,19 +228,24 @@ fn publish(s: &Settings) {
 /// Applies `next`, saves it and redraws the page.
 pub fn set(next: Settings) {
    let next = next.clamped();
-   {
+   let prev = {
       let mut held = CURRENT
          .lock()
          .unwrap_or_else(std::sync::PoisonError::into_inner);
       if *held == next {
          return;
       }
-      *held = next;
-   }
+      std::mem::replace(&mut *held, next)
+   };
    publish(&next);
    save(&next);
-   #[cfg(x86_desktop)]
+   if prev.lossless != next.lossless
+      && let Some(home) = HOME.get()
+   {
+      filters::switch_live(home.clone(), next.lossless);
+   }
    crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Settings]);
+   crate::accessories::invalidate_discord_windows();
 }
 
 fn conf_path(home: &Path) -> PathBuf {
@@ -416,35 +350,59 @@ fn untrack(st: *mut c_void) {
    }
 }
 
-/// The value ctl `at` should hold on `slot`: the picked one while the master
-/// switch is on, else what Discord asked for.
+/// What the switches ask of the encoder.
+#[derive(Clone, Copy, Debug)]
+pub struct Picked {
+   pub stereo:       bool,
+   pub lossless:     bool,
+   pub bitrate_kbps: u32,
+}
+
+impl Picked {
+   fn now() -> Self {
+      Self {
+         stereo:       STEREO.load(Ordering::Relaxed),
+         lossless:     LOSSLESS.load(Ordering::Relaxed),
+         bitrate_kbps: BITRATE_KBPS.load(Ordering::Relaxed),
+      }
+   }
+}
+
+/// The value ctl `at` (its place in [`CTLS`]) holds on an encoder of
+/// `channels`, when Discord asked for `discord`.
+#[must_use]
+pub fn pick(at: usize, channels: u8, discord: i32, p: Picked) -> i32 {
+   if at == 3 && p.stereo && channels == 2 {
+      return 2;
+   }
+   if !p.lossless {
+      return discord;
+   }
+   match at {
+      0 => i32::try_from(p.bitrate_kbps.saturating_mul(1000)).unwrap_or(510_000),
+      1 | 2 => 0,
+      4 => MODE_CELT_ONLY,
+      5 => SIGNAL_MUSIC,
+      6 | 7 => BANDWIDTH_FULLBAND,
+      8 => 10,
+      9 => 24,
+      _ => discord,
+   }
+}
+
+/// The stereo byte the constructor gets: 1 while Stereo is on, else
+/// Discord's own.
+#[must_use]
+pub const fn stereo_arg(stereo: bool, discord: usize) -> usize {
+   if stereo { (discord & !0xFF) | 1 } else { discord }
+}
+
 fn wanted(at: usize, slot: &Slot) -> i32 {
    let discord = match slot.discord[at].load(Ordering::Relaxed) {
       UNSEEN => CTLS[at].1,
       value => value,
    };
-   if !ENABLED.load(Ordering::Relaxed) {
-      return discord;
-   }
-   let on = |flag: &AtomicBool, value: i32| {
-      if flag.load(Ordering::Relaxed) {
-         value
-      } else {
-         discord
-      }
-   };
-   match at {
-      0 => i32::try_from(BITRATE_KBPS.load(Ordering::Relaxed) * 1000).unwrap_or(510_000),
-      1 => on(&CBR, 0),
-      2 => on(&NO_DTX, 0),
-      3 if slot.channels.load(Ordering::Relaxed) == 2 => on(&STEREO, 2),
-      4 => on(&CELT, MODE_CELT_ONLY),
-      5 => on(&MUSIC, SIGNAL_MUSIC),
-      6 | 7 => on(&FULLBAND, BANDWIDTH_FULLBAND),
-      8 => COMPLEXITY.load(Ordering::Relaxed),
-      9 => LSB.load(Ordering::Relaxed),
-      _ => discord,
-   }
+   pick(at, slot.channels.load(Ordering::Relaxed), discord, Picked::now())
 }
 
 /// Sets every kept ctl on `st` and notes the generation.
@@ -485,11 +443,7 @@ unsafe extern "C" fn new_detour(out: usize, rate: usize, stereo: usize, config: 
    let orig = *ORIG_NEW
       .get()
       .expect("the detour only runs once ORIG_NEW is set");
-   let stereo = if ENABLED.load(Ordering::Relaxed) && STEREO.load(Ordering::Relaxed) {
-      (stereo & !0xFF) | 1
-   } else {
-      stereo
-   };
+   let stereo = stereo_arg(STEREO.load(Ordering::Relaxed), stereo);
    IN_NEW.set(true);
    // SAFETY: forwards the constructor's own arguments, its stereo byte 1 or 0
    // as Discord passes it.
@@ -589,7 +543,7 @@ unsafe extern "C" fn encode_detour(
    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
    #[expect(clippy::float_cmp, reason = "1.0 exactly is the untouched gain")]
    let flat = gain == 1.0;
-   if flat || !ENABLED.load(Ordering::Relaxed) || pcm.is_null() || samples > GAIN_SAMPLES {
+   if flat || pcm.is_null() || samples > GAIN_SAMPLES {
       // SAFETY: forwards the call as Discord made it.
       return unsafe { orig(st, pcm, frame_size, data, max_bytes) };
    }
@@ -650,12 +604,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>, home:
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded;
    publish(&loaded);
-   if loaded.manage_filters {
-      filters::apply(home, &loaded);
-   }
+   filters::at_start(home, loaded.lossless);
+   let on = loaded.stereo || loaded.lossless;
    match crate::located::get("opus::encoder", || phoenix_sigs::locate::opus::encoder(ix)) {
-      Ok(enc) => hook_encoder(image, &enc, loaded.enabled),
-      Err(err) => media_library(home, &err, loaded.enabled),
+      Ok(enc) => hook_encoder(image, &enc, on),
+      Err(err) => media_library(home, &err, on),
    }
 }
 
@@ -713,7 +666,7 @@ fn hook_encoder(image: &Image<'static>, enc: &phoenix_sigs::locate::opus::Encode
 
 /// Discord 2.0: loads the media engine library now, so its encoder is hooked
 /// before the voice engine first calls it, and keeps the engine in this
-/// process while stereo is on.
+/// process while Stereo or Lossless is on.
 #[cfg(windows)]
 fn media_library(home: &Path, main_err: &str, on: bool) {
    use std::os::windows::ffi::OsStrExt as _;
@@ -857,18 +810,23 @@ fn save_media_offsets(
    }
 }
 
-/// Discord's own voice filters. Discord 2.0 has no switch for them, reads them
-/// from `device_prefs.json` once at start and writes its copy back while it
-/// runs, so they are set in that file before Discord reads it.
+
+/// Discord's own voice filters. Lossless puts Discord's input profile on
+/// Studio, which has noise suppression, echo cancelling and auto gain off,
+/// and keeps what the filters were in Sunbird's home so turning Lossless off
+/// puts them back. Discord reads `device_prefs.json` once at start and
+/// writes its copy back while it runs, so the file is set before Discord
+/// reads it and the profile is switched live through Discord's own command.
 pub mod filters {
-   use std::path::Path;
+   use std::path::{
+      Path,
+      PathBuf,
+   };
 
    use serde_json::{
       Map,
       Value,
    };
-
-   use super::Settings;
 
    const PREFS: &str = "device_prefs.json";
    /// Discord 2.0's voice settings, a JSON object stored as a string.
@@ -876,33 +834,138 @@ pub mod filters {
    const INPUT_MODE: &str = "libdiscord.voice.input_mode";
    /// The older desktop copy, kept in step so either reader agrees.
    const DESKTOP: &str = "desktop.voice";
+   /// Discord's filters as they were before Lossless, in Sunbird's home.
+   const SNAPSHOT: &str = "voice-filters.json";
+   /// The input profile with noise suppression, echo cancelling and auto
+   /// gain off.
+   pub const STUDIO: &str = "studio";
+   /// Discord's default profile, put back when nothing older is known.
+   pub const STANDARD: &str = "voice_isolation";
+   const PROCESSING: [&str; 4] = [
+      "echo_cancellation",
+      "noise_suppression",
+      "noise_cancellation",
+      "automatic_gain_control",
+   ];
 
-   /// `prefs` with the filters `s` picks, and whether anything changed.
-   #[must_use]
-   pub fn rewrite(prefs: &mut Map<String, Value>, s: &Settings) -> bool {
-      let processing = [
-         ("echo_cancellation", s.echo),
-         ("noise_suppression", s.noise),
-         ("noise_cancellation", s.krisp),
-         ("automatic_gain_control", s.agc),
-      ];
-      let mut changed = false;
-      edit_inner(prefs, PREFERENCES, |voice| {
-         if let Some(block) = voice.get_mut("processing").and_then(Value::as_object_mut) {
-            for (key, on) in processing {
-               changed |= set_bool(block, key, on);
+   /// Discord's input profile and filters, each filter only when it was set.
+   #[derive(Clone, Debug, PartialEq, Eq)]
+   pub struct Snapshot {
+      pub profile:       String,
+      pub processing:    [Option<bool>; 4],
+      pub vad_use_krisp: Option<bool>,
+   }
+
+   impl Snapshot {
+      /// Lossless: Studio, every filter off and Krisp's voice detection off.
+      #[must_use]
+      pub fn lossless() -> Self {
+         Self {
+            profile:       STUDIO.to_owned(),
+            processing:    [Some(false); 4],
+            vad_use_krisp: Some(false),
+         }
+      }
+
+      /// The filters `prefs` holds. A profile already on Studio counts as
+      /// Discord's default, so Lossless off never puts Studio back.
+      #[must_use]
+      pub fn of(prefs: &Map<String, Value>) -> Self {
+         let voice = inner(prefs, PREFERENCES).unwrap_or_default();
+         let profile = voice
+            .get("input_profile")
+            .and_then(Value::as_str)
+            .filter(|profile| *profile != STUDIO)
+            .unwrap_or(STANDARD)
+            .to_owned();
+         let block = voice.get("processing").and_then(Value::as_object);
+         Self {
+            profile,
+            processing: PROCESSING.map(|key| block.and_then(|b| b.get(key)).and_then(Value::as_bool)),
+            vad_use_krisp: voice
+               .get("input_mode")
+               .and_then(|mode| mode.get("vad_use_krisp"))
+               .and_then(Value::as_bool),
+         }
+      }
+
+      fn to_json(&self) -> String {
+         let mut processing = Map::new();
+         for (key, on) in PROCESSING.iter().zip(self.processing) {
+            if let Some(on) = on {
+               processing.insert((*key).to_owned(), Value::Bool(on));
             }
          }
-         if let Some(mode) = voice.get_mut("input_mode").and_then(Value::as_object_mut) {
-            changed |= set_bool(mode, "vad_use_krisp", s.krisp_vad);
+         let mut out = Map::new();
+         out.insert("input_profile".to_owned(), Value::String(self.profile.clone()));
+         out.insert("processing".to_owned(), Value::Object(processing));
+         if let Some(vad) = self.vad_use_krisp {
+            out.insert("vad_use_krisp".to_owned(), Value::Bool(vad));
+         }
+         Value::Object(out).to_string()
+      }
+
+      fn from_json(text: &str) -> Option<Self> {
+         let Value::Object(map) = serde_json::from_str::<Value>(text).ok()? else {
+            return None;
+         };
+         let block = map.get("processing").and_then(Value::as_object);
+         Some(Self {
+            profile:       map.get("input_profile")?.as_str()?.to_owned(),
+            processing:    PROCESSING.map(|key| block.and_then(|b| b.get(key)).and_then(Value::as_bool)),
+            vad_use_krisp: map.get("vad_use_krisp").and_then(Value::as_bool),
+         })
+      }
+   }
+
+   /// The profile `prefs` holds now.
+   fn profile_of(prefs: &Map<String, Value>) -> Option<String> {
+      inner(prefs, PREFERENCES)?
+         .get("input_profile")?
+         .as_str()
+         .map(str::to_owned)
+   }
+
+   /// `prefs` set to `snap`, and whether anything changed.
+   #[must_use]
+   pub fn write(prefs: &mut Map<String, Value>, snap: &Snapshot) -> bool {
+      let mut changed = false;
+      edit_inner(prefs, PREFERENCES, |voice| {
+         changed |= set_str(voice, "input_profile", &snap.profile);
+         if snap.processing.iter().any(Option::is_some)
+            && let Some(block) = voice
+               .entry("processing")
+               .or_insert_with(|| Value::Object(Map::new()))
+               .as_object_mut()
+         {
+            for (key, on) in PROCESSING.iter().zip(snap.processing) {
+               if let Some(on) = on {
+                  changed |= set_bool(block, key, on);
+               }
+            }
+         }
+         if let Some(vad) = snap.vad_use_krisp
+            && let Some(mode) = voice
+               .entry("input_mode")
+               .or_insert_with(|| Value::Object(Map::new()))
+               .as_object_mut()
+         {
+            changed |= set_bool(mode, "vad_use_krisp", vad);
          }
       });
-      edit_inner(prefs, INPUT_MODE, |mode| {
-         changed |= set_bool(mode, "vad_use_krisp", s.krisp_vad);
-      });
+      if let Some(vad) = snap.vad_use_krisp {
+         edit_inner(prefs, INPUT_MODE, |mode| {
+            changed |= set_bool(mode, "vad_use_krisp", vad);
+         });
+      }
       edit_inner(prefs, DESKTOP, |voice| {
-         for (key, on) in processing {
-            if voice.contains_key(key) {
+         if voice.contains_key("input_profile") {
+            changed |= set_str(voice, "input_profile", &snap.profile);
+         }
+         for (key, on) in PROCESSING.iter().zip(snap.processing) {
+            if let Some(on) = on
+               && voice.contains_key(*key)
+            {
                changed |= set_bool(voice, key, on);
             }
          }
@@ -918,55 +981,146 @@ pub mod filters {
       true
    }
 
+   fn set_str(map: &mut Map<String, Value>, key: &str, value: &str) -> bool {
+      if map.get(key).and_then(Value::as_str) == Some(value) {
+         return false;
+      }
+      map.insert(key.to_owned(), Value::String(value.to_owned()));
+      true
+   }
+
+   /// The object stored as a JSON string under `key`.
+   fn inner(prefs: &Map<String, Value>, key: &str) -> Option<Map<String, Value>> {
+      let Value::String(text) = prefs.get(key)? else {
+         return None;
+      };
+      match serde_json::from_str::<Value>(text).ok()? {
+         Value::Object(map) => Some(map),
+         _ => None,
+      }
+   }
+
    /// Runs `edit` on the object stored as a JSON string under `key`.
    fn edit_inner(prefs: &mut Map<String, Value>, key: &str, edit: impl FnOnce(&mut Map<String, Value>)) {
-      let Some(Value::String(text)) = prefs.get(key) else {
+      let Some(mut voice) = inner(prefs, key) else {
          return;
       };
-      let Ok(Value::Object(mut inner)) = serde_json::from_str::<Value>(text) else {
-         return;
-      };
-      edit(&mut inner);
-      if let Ok(text) = serde_json::to_string(&Value::Object(inner)) {
+      edit(&mut voice);
+      if let Ok(text) = serde_json::to_string(&Value::Object(voice)) {
          prefs.insert(key.to_owned(), Value::String(text));
       }
    }
 
-   /// Sets the filters in Discord's file next to Sunbird's home, keeping one
-   /// copy of the file as it was before Sunbird last changed it.
-   pub fn apply(home: &Path, s: &Settings) {
-      let Some(dir) = home.parent() else { return };
-      let path = dir.join(PREFS);
-      let Ok(bytes) = std::fs::read(&path) else {
-         log::info!("stereo: no {PREFS} yet, Discord's voice filters stay as they are");
+   fn prefs_path(home: &Path) -> Option<PathBuf> {
+      Some(home.parent()?.join(PREFS))
+   }
+
+   fn backup_path(home: &Path) -> Option<PathBuf> {
+      Some(home.parent()?.join(format!("{PREFS}.sunbird-bak")))
+   }
+
+   fn read_prefs(path: &Path) -> Option<(Vec<u8>, Map<String, Value>)> {
+      let bytes = std::fs::read(path).ok()?;
+      match serde_json::from_slice::<Value>(&bytes).ok()? {
+         Value::Object(prefs) => Some((bytes, prefs)),
+         _ => None,
+      }
+   }
+
+   /// Writes `prefs` over Discord's file, first keeping one copy of the file
+   /// as it was before Sunbird ever changed it.
+   fn write_prefs(home: &Path, before: &[u8], prefs: Map<String, Value>) -> std::io::Result<()> {
+      let (Some(path), Some(backup)) = (prefs_path(home), backup_path(home)) else {
+         return Ok(());
+      };
+      if !backup.exists() {
+         std::fs::write(&backup, before)?;
+      }
+      let text = serde_json::to_string_pretty(&Value::Object(prefs)).map_err(std::io::Error::other)?;
+      let tmp = path.with_extension("json.sunbird-tmp");
+      std::fs::write(&tmp, text)?;
+      std::fs::rename(&tmp, &path)
+   }
+
+   fn load_snapshot(home: &Path) -> Option<Snapshot> {
+      Snapshot::from_json(&std::fs::read_to_string(home.join(SNAPSHOT)).ok()?)
+   }
+
+   /// The filters from before Lossless, saved the first time Lossless turns
+   /// them off: from the copy of Discord's file kept before Sunbird first
+   /// changed it, else from `prefs`.
+   fn keep_snapshot(home: &Path, prefs: &Map<String, Value>) -> Snapshot {
+      if let Some(snap) = load_snapshot(home) {
+         return snap;
+      }
+      let snap = backup_path(home)
+         .and_then(|path| read_prefs(&path))
+         .map_or_else(|| Snapshot::of(prefs), |(_, before)| Snapshot::of(&before));
+      if let Err(err) = std::fs::write(home.join(SNAPSHOT), snap.to_json()) {
+         log::warn!("stereo: could not save {SNAPSHOT}: {err}");
+      }
+      snap
+   }
+
+   /// Sets Discord's file before Discord reads it: Lossless on turns the
+   /// filters off, Lossless off puts back the ones it turned off, once.
+   pub fn at_start(home: &Path, lossless: bool) {
+      let Some((before, mut prefs)) = prefs_path(home).and_then(|path| read_prefs(&path)) else {
+         log::info!("stereo: no readable {PREFS} yet, Discord's voice filters stay as they are");
          return;
       };
-      let Ok(Value::Object(mut prefs)) = serde_json::from_slice::<Value>(&bytes) else {
-         log::warn!("stereo: could not read {PREFS}, Discord's voice filters stay as they are");
-         return;
+      let (changed, said) = if lossless {
+         let was = keep_snapshot(home, &prefs);
+         (
+            write(&mut prefs, &Snapshot::lossless()),
+            format!("off for Lossless, input profile {STUDIO} (was {})", was.profile),
+         )
+      } else {
+         let Some(snap) = load_snapshot(home) else { return };
+         let _ = std::fs::remove_file(home.join(SNAPSHOT));
+         if profile_of(&prefs).as_deref() != Some(STUDIO) {
+            return;
+         }
+         (
+            write(&mut prefs, &snap),
+            format!("back as before Lossless, input profile {}", snap.profile),
+         )
       };
-      if !rewrite(&mut prefs, s) {
-         log::info!("stereo: Discord's voice filters already as picked");
+      if !changed {
+         log::info!("stereo: Discord's voice filters already {said}");
          return;
       }
-      let Ok(text) = serde_json::to_string_pretty(&Value::Object(prefs)) else {
-         return;
-      };
-      let backup = dir.join(format!("{PREFS}.sunbird-bak"));
-      let tmp = dir.join(format!("{PREFS}.sunbird-tmp"));
-      let written = std::fs::write(&backup, &bytes)
-         .and_then(|()| std::fs::write(&tmp, text))
-         .and_then(|()| std::fs::rename(&tmp, &path));
-      match written {
-         Ok(()) => log::info!(
-            "stereo: Discord's voice filters set: echo {}, noise {}, krisp {}, gain {}, krisp voice detect {}",
-            s.echo,
-            s.noise,
-            s.krisp,
-            s.agc,
-            s.krisp_vad
-         ),
+      match write_prefs(home, &before, prefs) {
+         Ok(()) => log::info!("stereo: Discord's voice filters {said}"),
          Err(err) => log::warn!("stereo: could not set Discord's voice filters: {err}"),
+      }
+   }
+
+   /// Lossless turned on or off while Discord runs: switches the input
+   /// profile now. Runs on a thread of its own, since Discord's command runner
+   /// must not be called under the page's lock.
+   pub fn switch_live(home: PathBuf, on: bool) {
+      let spawned = std::thread::Builder::new()
+         .name("sunbird-voice-profile".to_owned())
+         .spawn(move || {
+            let profile = if on {
+               if let Some((_, prefs)) = prefs_path(&home).and_then(|path| read_prefs(&path)) {
+                  keep_snapshot(&home, &prefs);
+               }
+               STUDIO.to_owned()
+            } else {
+               load_snapshot(&home).map_or_else(|| STANDARD.to_owned(), |snap| snap.profile)
+            };
+            let was = phoenix_runtime::discord::command("voice_input_profile", "{}")
+               .unwrap_or_else(|err| err.to_string());
+            let args = serde_json::json!({ "profile": profile }).to_string();
+            match phoenix_runtime::discord::command("set_voice_input_profile", &args) {
+               Ok(_) => log::info!("stereo: input profile {profile} (was {was})"),
+               Err(err) => log::warn!("stereo: could not set the input profile to {profile}: {err}"),
+            }
+         });
+      if let Err(err) = spawned {
+         log::warn!("stereo: could not switch the input profile: {err}");
       }
    }
 
@@ -974,46 +1128,107 @@ pub mod filters {
    mod tests {
       use super::*;
 
-      #[test]
-      fn turns_the_filters_off_and_keeps_the_rest() {
-         let voice = r#"{"input_profile":"custom","input_mode":{"vad_use_krisp":true,"ptt_release_delay_ms":20},"processing":{"echo_cancellation":true,"noise_suppression":false,"noise_cancellation":true,"automatic_gain_control":true},"qos":false}"#;
+      const VOICE: &str = r#"{"input_profile":"custom","input_mode":{"vad_use_krisp":true,"ptt_release_delay_ms":20},"processing":{"echo_cancellation":true,"noise_suppression":false,"noise_cancellation":true,"automatic_gain_control":true},"qos":false}"#;
+
+      fn prefs() -> Map<String, Value> {
          let mut prefs = Map::new();
-         prefs.insert(PREFERENCES.into(), Value::String(voice.into()));
+         prefs.insert(PREFERENCES.into(), Value::String(VOICE.into()));
          prefs.insert(INPUT_MODE.into(), Value::String(r#"{"vad_use_krisp":true}"#.into()));
+         prefs.insert(
+            DESKTOP.into(),
+            Value::String(r#"{"input_profile":"custom","echo_cancellation":true}"#.into()),
+         );
          prefs.insert("other".into(), Value::String("kept".into()));
-         assert!(rewrite(&mut prefs, &Settings::DEFAULT));
-         let Some(Value::String(text)) = prefs.get(PREFERENCES) else { panic!() };
-         let inner: Value = serde_json::from_str(text).unwrap_or_default();
-         for key in ["echo_cancellation", "noise_suppression", "noise_cancellation", "automatic_gain_control"] {
-            assert_eq!(inner["processing"][key], Value::Bool(false), "{key}");
-         }
-         assert_eq!(inner["input_mode"]["vad_use_krisp"], Value::Bool(false));
-         assert_eq!(inner["input_mode"]["ptt_release_delay_ms"], 20);
-         assert_eq!(inner["input_profile"], "custom");
-         assert_eq!(prefs["other"], "kept");
-         assert!(!rewrite(&mut prefs, &Settings::DEFAULT), "a second pass changes nothing");
+         prefs
+      }
+
+      fn inner_of(prefs: &Map<String, Value>, key: &str) -> Value {
+         Value::Object(inner(prefs, key).unwrap_or_default())
       }
 
       #[test]
-      fn keeps_a_filter_the_user_wants() {
+      fn lossless_turns_every_filter_off_and_keeps_the_rest() {
+         let mut prefs = prefs();
+         assert!(write(&mut prefs, &Snapshot::lossless()));
+         let voice = inner_of(&prefs, PREFERENCES);
+         assert_eq!(voice["input_profile"], STUDIO);
+         for key in PROCESSING {
+            assert_eq!(voice["processing"][key], Value::Bool(false), "{key}");
+         }
+         assert_eq!(voice["input_mode"]["vad_use_krisp"], Value::Bool(false));
+         assert_eq!(voice["input_mode"]["ptt_release_delay_ms"], 20);
+         assert_eq!(voice["qos"], Value::Bool(false));
+         assert_eq!(inner_of(&prefs, INPUT_MODE)["vad_use_krisp"], Value::Bool(false));
+         let desktop = inner_of(&prefs, DESKTOP);
+         assert_eq!(desktop["input_profile"], STUDIO);
+         assert_eq!(desktop["echo_cancellation"], Value::Bool(false));
+         assert!(desktop.get("noise_suppression").is_none(), "only keys Discord wrote");
+         assert_eq!(prefs["other"], "kept");
+         assert!(!write(&mut prefs, &Snapshot::lossless()), "a second pass changes nothing");
+      }
+
+      #[test]
+      fn lossless_off_puts_the_old_filters_back() {
+         let mut prefs = prefs();
+         let was = Snapshot::of(&prefs);
+         assert_eq!(was.profile, "custom");
+         assert_eq!(was.processing, [Some(true), Some(false), Some(true), Some(true)]);
+         assert_eq!(was.vad_use_krisp, Some(true));
+         assert_eq!(Snapshot::from_json(&was.to_json()), Some(was.clone()));
+         assert!(write(&mut prefs, &Snapshot::lossless()));
+         assert_eq!(profile_of(&prefs).as_deref(), Some(STUDIO));
+         assert!(write(&mut prefs, &was));
+         assert_eq!(Snapshot::of(&prefs), was);
+         for key in [PREFERENCES, INPUT_MODE, DESKTOP] {
+            assert_eq!(inner_of(&prefs, key), inner_of(&self::prefs(), key), "{key}");
+         }
+      }
+
+      #[test]
+      fn a_studio_profile_is_never_kept_as_the_old_one() {
          let mut prefs = Map::new();
          prefs.insert(
             PREFERENCES.into(),
-            Value::String(r#"{"processing":{"echo_cancellation":false}}"#.into()),
+            Value::String(r#"{"input_profile":"studio"}"#.into()),
          );
-         let s = Settings { echo: true, ..Settings::DEFAULT };
-         assert!(rewrite(&mut prefs, &s));
-         let Some(Value::String(text)) = prefs.get(PREFERENCES) else { panic!() };
-         assert!(text.contains(r#""echo_cancellation":true"#));
+         assert_eq!(Snapshot::of(&prefs).profile, STANDARD);
+         assert_eq!(Snapshot::of(&Map::new()).profile, STANDARD);
+      }
+
+      #[test]
+      fn start_switches_the_file_and_back() {
+         let dir = std::env::temp_dir().join(format!("sunbird-voice-test-{}", std::process::id()));
+         let home = dir.join("sunbird");
+         std::fs::create_dir_all(&home).expect("a temp folder");
+         let file = dir.join(PREFS);
+         let original = serde_json::to_string_pretty(&Value::Object(prefs())).expect("json");
+         std::fs::write(&file, &original).expect("the prefs file");
+
+         at_start(&home, true);
+         let (_, now) = read_prefs(&file).expect("still JSON");
+         assert_eq!(profile_of(&now).as_deref(), Some(STUDIO));
+         assert!(home.join(SNAPSHOT).is_file());
+         assert!(backup_path(&home).is_some_and(|b| b.is_file()));
+
+         at_start(&home, false);
+         let (_, back) = read_prefs(&file).expect("still JSON");
+         assert_eq!(Snapshot::of(&back), Snapshot::of(&prefs()));
+         assert!(!home.join(SNAPSHOT).exists());
+         let _ = std::fs::remove_dir_all(&dir);
       }
    }
 }
 
-/// The section in Voice & Video, above Discord's Mic Test.
+/// The section in Voice & Video, above Discord's Mic Test: Stereo, Lossless
+/// and a More fold for the rest.
 pub mod ui {
    use std::{
       ffi::c_void,
       ptr,
+      sync::atomic::{
+         AtomicBool,
+         Ordering,
+      },
    };
 
    use super::{
@@ -1044,120 +1259,31 @@ pub mod ui {
    /// The wrapper around Discord's Mic Test, which the section goes into.
    pub const ANCHOR: &[u8] = b"mic-test-wrap";
    const FLEX_WRAP: u8 = 1;
+   /// Whether More is open. Not saved: the page opens folded.
+   static MORE: AtomicBool = AtomicBool::new(false);
 
-   #[derive(Clone, Copy)]
+   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
    #[repr(u8)]
    enum Control {
-      Enabled,
       Stereo,
-      Cbr,
-      Celt,
-      Music,
-      Fullband,
-      NoDtx,
+      Lossless,
+      Buttons,
       Verbose,
-      ManageFilters,
-      Echo,
-      Noise,
-      Krisp,
-      Agc,
-      KrispVad,
       Bitrate,
-      Complexity,
-      Lsb,
       Gain,
       All,
+      More,
    }
 
-   const SWITCHES: [(Control, &str, &str, &str); 8] = [
-      (
-         Control::Enabled,
-         "sunbird-stereo-enabled",
-         "Stereo voice",
-         "Sends your voice through the settings below. Off puts Discord's own back.",
-      ),
-      (
-         Control::Stereo,
-         "sunbird-stereo-stereo",
-         "Two channels",
-         "Encodes left and right apart. Applies on next call.",
-      ),
-      (
-         Control::Cbr,
-         "sunbird-stereo-cbr",
-         "Constant bitrate",
-         "Holds the bitrate steady.",
-      ),
-      (
-         Control::Celt,
-         "sunbird-stereo-celt",
-         "Music codec only",
-         "Keeps Opus on its music mode, never the speech one.",
-      ),
-      (
-         Control::Music,
-         "sunbird-stereo-music",
-         "Tuned for music",
-         "Tells Opus the sound is music.",
-      ),
-      (
-         Control::Fullband,
-         "sunbird-stereo-fullband",
-         "Full band",
-         "Keeps the top end up to 20 kHz.",
-      ),
-      (
-         Control::NoDtx,
-         "sunbird-stereo-nodtx",
-         "Send silence too",
-         "Turns off the gaps Opus leaves when you are quiet.",
-      ),
-      (
-         Control::Verbose,
-         "sunbird-stereo-verbose",
-         "Stats in the log",
-         "Writes levels and the bitrate to Sunbird's log every 5 seconds.",
-      ),
-   ];
-
-   /// Discord's own filters, set in its saved settings at each start.
-   const FILTERS: [(Control, &str, &str, &str); 6] = [
-      (
-         Control::ManageFilters,
-         "sunbird-voice-filters",
-         "Set Discord's voice filters",
-         "Sunbird sets the five below each time Discord starts. Off leaves Discord's own.",
-      ),
-      (
-         Control::Echo,
-         "sunbird-voice-echo",
-         "Echo cancelling",
-         "Off sends your mic untouched. Applies when Discord next starts.",
-      ),
-      (
-         Control::Noise,
-         "sunbird-voice-noise",
-         "Noise suppression",
-         "Discord's standard noise filter. Applies when Discord next starts.",
-      ),
-      (
-         Control::Krisp,
-         "sunbird-voice-krisp",
-         "Krisp noise removal",
-         "Krisp strips music and background sound. Applies when Discord next starts.",
-      ),
-      (
-         Control::Agc,
-         "sunbird-voice-agc",
-         "Automatic gain",
-         "Discord evens out your volume. Applies when Discord next starts.",
-      ),
-      (
-         Control::KrispVad,
-         "sunbird-voice-krisp-vad",
-         "Krisp voice detection",
-         "Off opens your mic on level alone, so music is never cut. Applies when Discord next starts.",
-      ),
+   const CONTROLS: [Control; 8] = [
+      Control::Stereo,
+      Control::Lossless,
+      Control::Buttons,
+      Control::Verbose,
+      Control::Bitrate,
+      Control::Gain,
+      Control::All,
+      Control::More,
    ];
 
    const DOWN: u64 = 0;
@@ -1170,47 +1296,16 @@ pub mod ui {
 
    const fn flag(s: &mut Settings, control: Control) -> Option<&mut bool> {
       Some(match control {
-         Control::Enabled => &mut s.enabled,
          Control::Stereo => &mut s.stereo,
-         Control::Cbr => &mut s.cbr,
-         Control::Celt => &mut s.celt_only,
-         Control::Music => &mut s.music,
-         Control::Fullband => &mut s.fullband,
-         Control::NoDtx => &mut s.no_dtx,
+         Control::Lossless => &mut s.lossless,
+         Control::Buttons => &mut s.buttons,
          Control::Verbose => &mut s.verbose,
-         Control::ManageFilters => &mut s.manage_filters,
-         Control::Echo => &mut s.echo,
-         Control::Noise => &mut s.noise,
-         Control::Krisp => &mut s.krisp,
-         Control::Agc => &mut s.agc,
-         Control::KrispVad => &mut s.krisp_vad,
          _ => return None,
       })
    }
 
    fn control_of(id: u64) -> Option<Control> {
-      let all = [
-         Control::Enabled,
-         Control::Stereo,
-         Control::Cbr,
-         Control::Celt,
-         Control::Music,
-         Control::Fullband,
-         Control::NoDtx,
-         Control::Verbose,
-         Control::ManageFilters,
-         Control::Echo,
-         Control::Noise,
-         Control::Krisp,
-         Control::Agc,
-         Control::KrispVad,
-         Control::Bitrate,
-         Control::Complexity,
-         Control::Lsb,
-         Control::Gain,
-         Control::All,
-      ];
-      all.into_iter().find(|&c| c as u64 == id >> 8)
+      CONTROLS.into_iter().find(|&c| c as u64 == id >> 8)
    }
 
    /// `s` after `op` on the number `control`.
@@ -1220,23 +1315,18 @@ pub mod ui {
       match (control, op) {
          (Control::Bitrate, RESET) => s.bitrate_kbps = d.bitrate_kbps,
          (Control::Bitrate, _) => s.bitrate_kbps = step_bitrate(s.bitrate_kbps, isize::from(by)),
-         (Control::Complexity, RESET) => s.complexity = d.complexity,
-         (Control::Complexity, _) => s.complexity = s.complexity.saturating_add_signed(by),
-         (Control::Lsb, RESET) => s.lsb_depth = d.lsb_depth,
-         (Control::Lsb, _) => s.lsb_depth = s.lsb_depth.saturating_add_signed(by * 8),
          (Control::Gain, RESET) => s.gain_db = d.gain_db,
          (Control::Gain, _) => s.gain_db = s.gain_db.saturating_add(by),
          (Control::All, _) => s = d,
-         (other, RESET) => {
-            let mut fresh = d;
-            let want = flag(&mut fresh, other).map(|v| *v);
-            if let (Some(to), Some(want)) = (flag(&mut s, other), want) {
-               *to = want;
-            }
-         },
          _ => {},
       }
       s.clamped()
+   }
+
+   /// Opens or folds More and redraws the page.
+   fn toggle_more() {
+      MORE.fetch_xor(true, Ordering::Relaxed);
+      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Settings]);
    }
 
    unsafe fn switch_changed(
@@ -1274,8 +1364,10 @@ pub mod ui {
       let _ = std::panic::catch_unwind(|| {
          // SAFETY: `self_ptr` points to `RcInner.action_id`.
          let id = unsafe { *self_ptr };
-         if let Some(control) = control_of(id) {
-            set(stepped(current(), control, id & 0xFF));
+         match control_of(id) {
+            Some(Control::More) => toggle_more(),
+            Some(control) => set(stepped(current(), control, id & 0xFF)),
+            None => {},
          }
       });
    }
@@ -1297,6 +1389,21 @@ pub mod ui {
       }
    }
 
+   /// A switch row: its label, the line under it and whether it is on.
+   fn switch(section: RawDiv, control: Control, id: &str, text: (&str, &str), checked: bool) -> RawDiv {
+      match build_raw_switch(
+         id,
+         text.0,
+         Some(text.1),
+         checked,
+         &raw const SWITCH_VTBL,
+         action(control, 0),
+      ) {
+         Some(row) => push_div(section, row),
+         None => section,
+      }
+   }
+
    /// A number's label and value, then its −, + and reset buttons.
    fn number(section: RawDiv, control: Control, key: &str, label: &str, value: &str) -> RawDiv {
       let (Some(mut row), Some(text), Some(mut buttons)) = (
@@ -1308,24 +1415,14 @@ pub mod ui {
       };
       style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
       row = push_div(row, text);
-      buttons = button(
-         buttons,
-         &format!("sunbird-stereo-{key}-down"),
-         "−",
-         action(control, DOWN),
-      );
-      buttons = button(
-         buttons,
-         &format!("sunbird-stereo-{key}-up"),
-         "+",
-         action(control, UP),
-      );
-      buttons = button(
-         buttons,
-         &format!("sunbird-stereo-{key}-reset"),
-         "Reset",
-         action(control, RESET),
-      );
+      for (op, sign, name) in [(DOWN, "−", "down"), (UP, "+", "up"), (RESET, "Reset", "reset")] {
+         buttons = button(
+            buttons,
+            &format!("sunbird-voice-{key}-{name}"),
+            sign,
+            action(control, op),
+         );
+      }
       push_div(section, push_div(row, buttons))
    }
 
@@ -1336,7 +1433,15 @@ pub mod ui {
       }
    }
 
-   #[expect(clippy::too_many_lines, reason = "one row per switch, in page order")]
+   /// The words under Lossless, which name the bitrate it holds.
+   fn lossless_text(s: &Settings) -> String {
+      format!(
+         "{} kbps with Discord's noise suppression, echo cancelling and auto gain off. The Mic \
+          Test below plays you back the same way.",
+         s.bitrate_kbps
+      )
+   }
+
    fn section() -> Option<RawDiv> {
       let s = current();
       let d = Settings::DEFAULT;
@@ -1345,52 +1450,48 @@ pub mod ui {
          st.length(st.at.size[0], W_FULL);
          st.length(st.at.padding[2], gpui_px(16.0));
       });
-      section = note(
+      section = switch(
          section,
-         "Stereo voice",
-         "From Phoenix Stereo by Zak (99f9). Changes apply live unless they say next call.",
+         Control::Stereo,
+         "sunbird-voice-stereo",
+         (
+            "Stereo sound",
+            "Sends your voice in two channels, left and right. Starts with your next call.",
+         ),
+         s.stereo,
       );
-      for (control, id, label, desc) in FILTERS {
-         let mut probe = s;
-         let checked = flag(&mut probe, control).is_some_and(|v| *v);
-         if let Some(row) = build_raw_switch(
-            id,
-            label,
-            Some(desc),
-            checked,
-            &raw const SWITCH_VTBL,
-            action(control, 0),
-         ) {
-            section = push_div(section, row);
-         }
-      }
+      section = switch(
+         section,
+         Control::Lossless,
+         "sunbird-voice-lossless",
+         ("Lossless audio", &lossless_text(&s)),
+         s.lossless,
+      );
       if !super::ready() {
-         return Some(note(
+         section = note(
             section,
-            "Not available",
-            "This Discord build's voice encoder was not found, so the encoder settings stay as Discord sends them. The filter switches above still work.",
-         ));
+            "Voice encoder not found",
+            "This Discord build's encoder was not found, so stereo and the bitrate stay as \
+             Discord sends them. Lossless still turns Discord's filters off.",
+         );
       }
-      for (control, id, label, desc) in SWITCHES {
-         let mut probe = s;
-         let checked = flag(&mut probe, control).is_some_and(|v| *v);
-         if let Some(row) = build_raw_switch(
-            id,
-            label,
-            Some(desc),
-            checked,
-            &raw const SWITCH_VTBL,
-            action(control, 0),
-         ) {
-            section = push_div(section, row);
-         }
+      let open = MORE.load(Ordering::Relaxed);
+      if let Some(row) = h_row(8.0, false) {
+         let label = if open { "Fewer options" } else { "More options" };
+         section = push_div(
+            section,
+            button(row, "sunbird-voice-more", label, action(Control::More, 0)),
+         );
+      }
+      if !open {
+         return Some(section);
       }
       let mark = |differs: bool| if differs { "" } else { ", default" };
       section = number(
          section,
          Control::Bitrate,
          "bitrate",
-         "Bitrate",
+         "Lossless bitrate",
          &format!(
             "{} kbps{}",
             s.bitrate_kbps,
@@ -1399,50 +1500,52 @@ pub mod ui {
       );
       section = number(
          section,
-         Control::Complexity,
-         "complexity",
-         "Encoder effort",
-         &format!(
-            "{} of 10{}",
-            s.complexity,
-            mark(s.complexity != d.complexity)
-         ),
-      );
-      section = number(
-         section,
-         Control::Lsb,
-         "lsb",
-         "Sample depth",
-         &format!("{} bit{}", s.lsb_depth, mark(s.lsb_depth != d.lsb_depth)),
-      );
-      section = number(
-         section,
          Control::Gain,
          "gain",
-         "Gain",
+         "Mic gain",
          &format!(
             "{:+} dB, {GAIN_MIN_DB} to +{GAIN_MAX_DB}{}",
             s.gain_db,
             mark(s.gain_db != d.gain_db)
          ),
       );
-      for title in ["Capture channels", "Stereo guard", "Raw pass-through"] {
-         section = note(
-            section,
-            title,
-            "Not found on this Discord build, so Discord's own handling stays.",
-         );
-      }
+      section = switch(
+         section,
+         Control::Buttons,
+         "sunbird-voice-buttons",
+         (
+            "Buttons by your name",
+            "Stereo and Lossless as buttons next to Mute and Deafen, at the bottom left.",
+         ),
+         s.buttons,
+      );
+      section = switch(
+         section,
+         Control::Verbose,
+         "sunbird-voice-verbose",
+         (
+            "Stats in the log",
+            "Writes your levels and the bitrate to Sunbird's log every 5 seconds.",
+         ),
+         s.verbose,
+      );
+      section = note(
+         section,
+         "From Phoenix Stereo",
+         "Stereo and the encoder settings come from Phoenix Stereo by Zak (99f9).",
+      );
       let Some(row) = h_row(8.0, false) else {
          return Some(section);
       };
-      let row = button(
-         row,
-         "sunbird-stereo-reset-all",
-         "Reset all",
-         action(Control::All, RESET),
-      );
-      Some(push_div(section, row))
+      Some(push_div(
+         section,
+         button(
+            row,
+            "sunbird-voice-reset-all",
+            "Reset all",
+            action(Control::All, RESET),
+         ),
+      ))
    }
 
    /// Puts the section first in the Mic Test wrapper, on a line of its own.
@@ -1468,33 +1571,130 @@ pub mod ui {
          assert_eq!(down.bitrate_kbps, 448);
          let reset = stepped(down, Control::Bitrate, RESET);
          assert_eq!(reset.bitrate_kbps, 510);
-      }
-
-      #[test]
-      fn numbers_stay_in_range() {
          let mut s = Settings::DEFAULT;
-         for _ in 0..40 {
+         for _ in 0..60 {
             s = stepped(s, Control::Gain, UP);
-            s = stepped(s, Control::Lsb, DOWN);
-            s = stepped(s, Control::Complexity, UP);
          }
-         assert_eq!((s.gain_db, s.lsb_depth, s.complexity), (GAIN_MAX_DB, 8, 10));
+         assert_eq!(s.gain_db, GAIN_MAX_DB);
       }
 
       #[test]
-      fn reset_all_and_switch_reset() {
-         let mut s = Settings::DEFAULT;
-         s.cbr = false;
-         s.gain_db = 6;
-         assert!(stepped(s, Control::Cbr, RESET).cbr);
+      fn reset_all_puts_every_default_back() {
+         let s = Settings {
+            stereo:       false,
+            lossless:     false,
+            buttons:      false,
+            bitrate_kbps: 128,
+            gain_db:      6,
+            verbose:      true,
+         };
          assert_eq!(stepped(s, Control::All, RESET), Settings::DEFAULT);
       }
 
       #[test]
-      fn filter_switches_reset_to_off() {
-         let s = Settings { krisp: true, manage_filters: false, ..Settings::DEFAULT };
-         assert!(!stepped(s, Control::Krisp, RESET).krisp);
-         assert!(stepped(s, Control::ManageFilters, RESET).manage_filters);
+      fn every_action_finds_its_control() {
+         for control in CONTROLS {
+            for op in [DOWN, UP, RESET] {
+               assert_eq!(control_of(action(control, op)), Some(control));
+            }
+         }
+         let mut s = Settings::DEFAULT;
+         for control in [Control::Stereo, Control::Lossless, Control::Buttons, Control::Verbose] {
+            assert!(flag(&mut s, control).is_some(), "{control:?} is a switch");
+         }
+         assert!(flag(&mut s, Control::More).is_none());
+         assert!(lossless_text(&s).starts_with("510 kbps"));
+      }
+   }
+}
+
+/// Stereo and Lossless as buttons in the account row at the foot of the
+/// channel list, beside Mute and Deafen, lit while on.
+pub mod buttons {
+   use std::sync::OnceLock;
+
+   use super::{
+      Settings,
+      current,
+      set,
+   };
+   use crate::composer::buttons::{
+      BUILTIN,
+      Button,
+   };
+
+   pub const STEREO: u64 = BUILTIN | 1;
+   pub const LOSSLESS: u64 = BUILTIN | 2;
+   /// Discord's blurple, the tint a plugin button takes while on.
+   const ACCENT: u32 = 0xFF58_65F2;
+
+   const STEREO_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>"#;
+   const LOSSLESS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h2M6 8v8M10 4v16M14 7v10M18 10v4M21 12h1"/></svg>"#;
+
+   /// `svg`'s asset path, filed once icons can be drawn.
+   fn icon(svg: &'static str, cache: &'static OnceLock<&'static str>) -> Option<&'static str> {
+      if let Some(path) = cache.get() {
+         return Some(*path);
+      }
+      let path = crate::icons::register(svg)?;
+      Some(*cache.get_or_init(|| path))
+   }
+
+   fn one(id: u64, name: &str, on: bool, svg: &'static str, cache: &'static OnceLock<&'static str>) -> Button {
+      Button {
+         id,
+         label: format!("{name} is {}", if on { "on" } else { "off" }),
+         tint: on.then_some(ACCENT),
+         background: None,
+         icon: icon(svg, cache),
+      }
+   }
+
+   /// The buttons to draw, none while they are switched off under More.
+   #[must_use]
+   pub fn account() -> Vec<Button> {
+      static STEREO_ICON: OnceLock<&'static str> = OnceLock::new();
+      static LOSSLESS_ICON: OnceLock<&'static str> = OnceLock::new();
+      let s = current();
+      if !s.buttons {
+         return Vec::new();
+      }
+      vec![
+         one(STEREO, "Stereo sound", s.stereo, STEREO_SVG, &STEREO_ICON),
+         one(LOSSLESS, "Lossless audio", s.lossless, LOSSLESS_SVG, &LOSSLESS_ICON),
+      ]
+   }
+
+   /// `s` after the button `id` is pressed.
+   #[must_use]
+   pub const fn toggled(mut s: Settings, id: u64) -> Settings {
+      match id {
+         STEREO => s.stereo = !s.stereo,
+         LOSSLESS => s.lossless = !s.lossless,
+         _ => {},
+      }
+      s
+   }
+
+   /// Runs on the composer's worker thread, off the render.
+   pub fn pressed(id: u64) {
+      set(toggled(current(), id));
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use super::*;
+
+      #[test]
+      fn each_button_flips_its_own_switch() {
+         let d = Settings::DEFAULT;
+         let s = toggled(d, STEREO);
+         assert!(!s.stereo && s.lossless);
+         let s = toggled(s, LOSSLESS);
+         assert!(!s.stereo && !s.lossless);
+         assert_eq!(toggled(toggled(s, STEREO), LOSSLESS), d);
+         assert_eq!(toggled(d, BUILTIN | 99), d);
+         assert_eq!(STEREO & phoenix_runtime::wasm::OWNED, 0, "never taken for a plugin's");
       }
    }
 }
@@ -1503,20 +1703,101 @@ pub mod ui {
 mod tests {
    use super::*;
 
+   const ON: Picked = Picked {
+      stereo:       true,
+      lossless:     true,
+      bitrate_kbps: 510,
+   };
+
+   /// What Discord itself asks of a voice encoder.
+   const DISCORD: [i32; CTLS.len()] = [64_000, 1, 1, OPUS_AUTO, OPUS_AUTO, 3001, 1103, OPUS_AUTO, 5, 16];
+
+   fn picks(p: Picked, channels: u8) -> [i32; CTLS.len()] {
+      std::array::from_fn(|at| pick(at, channels, DISCORD[at], p))
+   }
+
+   #[test]
+   fn stereo_and_lossless_reach_the_encoder() {
+      let [bitrate, vbr, dtx, channels, mode, signal, max_band, band, complexity, lsb] = picks(ON, 2);
+      assert_eq!(channels, 2, "two channels forced");
+      assert_eq!(bitrate, 510_000, "the picked bitrate in bits per second");
+      assert_eq!((vbr, dtx), (0, 0), "constant bitrate, no silence gaps");
+      assert_eq!(mode, MODE_CELT_ONLY);
+      assert_eq!(signal, SIGNAL_MUSIC);
+      assert_eq!((max_band, band), (BANDWIDTH_FULLBAND, BANDWIDTH_FULLBAND));
+      assert_eq!((complexity, lsb), (10, 24));
+      assert_eq!(stereo_arg(true, 0x1200), 0x1201, "the constructor asks for stereo");
+      let low = Picked {
+         bitrate_kbps: 128,
+         ..ON
+      };
+      assert_eq!(pick(0, 2, 64_000, low), 128_000);
+   }
+
+   #[test]
+   fn switches_off_leave_discords_values() {
+      let off = Picked {
+         stereo:       false,
+         lossless:     false,
+         bitrate_kbps: 510,
+      };
+      assert_eq!(picks(off, 2), DISCORD);
+      assert_eq!(stereo_arg(false, 0x1200), 0x1200);
+      let stereo_only = Picked {
+         lossless: false,
+         ..ON
+      };
+      let mut want = DISCORD;
+      want[3] = 2;
+      assert_eq!(picks(stereo_only, 2), want, "stereo alone keeps Discord's bitrate");
+      let lossless_only = Picked {
+         stereo: false,
+         ..ON
+      };
+      assert_eq!(picks(lossless_only, 2)[3], OPUS_AUTO, "Stereo off never forces two");
+      assert_eq!(picks(ON, 1)[3], OPUS_AUTO, "a mono encoder is never forced");
+   }
+
+   #[test]
+   fn settings_reach_the_hooks() {
+      let s = Settings {
+         bitrate_kbps: 320,
+         ..Settings::DEFAULT
+      };
+      publish(&s);
+      let p = Picked::now();
+      assert!(p.stereo && p.lossless);
+      assert_eq!(pick(0, 2, 64_000, p), 320_000);
+      assert_eq!(pick(3, 2, OPUS_AUTO, p), 2);
+      publish(&Settings::DEFAULT);
+   }
+
    #[test]
    fn conf_round_trips() {
-      let mut s = Settings::DEFAULT;
-      s.bitrate_kbps = 128;
-      s.gain_db = -6;
-      s.cbr = false;
-      s.echo = true;
-      s.manage_filters = false;
+      let s = Settings {
+         stereo:       false,
+         lossless:     true,
+         buttons:      false,
+         bitrate_kbps: 128,
+         gain_db:      -6,
+         verbose:      true,
+      };
       assert_eq!(Settings::parse(&s.render()), s);
       assert_eq!(
          Settings::parse("bitrate_kbps=999\ngain_db=90\n").bitrate_kbps,
          510
       );
       assert_eq!(Settings::parse("garbage\n=\n"), Settings::DEFAULT);
+   }
+
+   #[test]
+   fn an_old_conf_still_reads() {
+      let old = "enabled=1\nstereo=1\ncapture_channels=2\nbitrate_kbps=510\ncbr=1\ncelt_only=1\n\
+                 music=1\nfullband=1\nno_dtx=1\ncomplexity=10\nlsb_depth=24\ngain_db=0\n\
+                 stereo_guard=1\nraw_pcm=1\nverbose=0\nmanage_filters=1\necho=0\nnoise=0\n";
+      assert_eq!(Settings::parse(old), Settings::DEFAULT);
+      let off = Settings::parse("enabled=0\nstereo=1\n");
+      assert!(!off.stereo && !off.lossless);
    }
 
    #[test]
