@@ -434,6 +434,9 @@ interface ui {
    /// Shows `channel` in `guild`, or among the DMs without one, scrolled to `message` when given,
    /// as a clicked message link does. Desktop only.
    navigate: func(guild: option<snowflake>, channel: snowflake, message: option<snowflake>) -> result<_, ui-error>;
+   /// Opens the direct message with `user`, creating it when the account has none yet, like
+   /// Discord's Message button on a profile. Desktop only.
+   open-dm: func(user: snowflake) -> result<_, ui-error>;
    /// Shows `png` (a PNG of at most 1 MiB) as the icon of Discord's open windows and their
    /// taskbar buttons, or Discord's own again without one. Desktop on Windows only.
    set-app-icon: func(png: option<list<u8>>) -> result<_, ui-error>;

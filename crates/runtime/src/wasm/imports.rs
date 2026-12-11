@@ -3123,6 +3123,16 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn open_dm(&mut self, user: u64) -> Result<(), ui::UiError> {
+      if user == 0 {
+         return Err(ui::UiError::Invalid);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_dm(user)
+         .map_err(refusal)
+   }
+
    fn set_app_icon(&mut self, png: Option<Vec<u8>>) -> Result<(), ui::UiError> {
       if png.as_deref().is_some_and(|png| !app_icon_png(png)) {
          return Err(ui::UiError::Invalid);
