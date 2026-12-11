@@ -1330,6 +1330,22 @@ impl Platform for Desktop {
       Ok(())
    }
 
+   fn arrange_account_buttons(
+      &self,
+      id: u64,
+      layout: phoenix_runtime::account_layout::AccountLayout,
+   ) -> Result<(), UiRefusal> {
+      if !buttons::account_hooked() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      buttons::hold_layout(id, layout);
+      Ok(())
+   }
+
+   fn release_account_layout(&self, id: u64) {
+      buttons::release_layout(id);
+   }
+
    fn play_sound(&self, wav: Option<Vec<u8>>) -> Result<(), UiRefusal> {
       Os::play_sound(wav)
    }
