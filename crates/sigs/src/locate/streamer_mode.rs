@@ -197,7 +197,7 @@ fn epilogue(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
       if matches!(step.op, Op::Ret | Op::Jump(_)) {
          return true;
       }
-      if !decode(ix, step).is_some_and(|insn| insn.mnemonic() == Mnemonic::Pop) {
+      if decode(ix, step).is_none_or(|insn| insn.mnemonic() != Mnemonic::Pop) {
          return false;
       }
    }
