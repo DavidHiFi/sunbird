@@ -1756,17 +1756,66 @@ fn attach(name: &str, files: &[Parameter], mut arguments: Vec<Argument>) -> Opti
    Some(arguments)
 }
 
+/// Most files one pick returns, as many as one message takes.
+const MOST_FILES: usize = 10;
+
+/// Files the user picks, each read as a command's file option is; none when
+/// the user cancels, picks more than [`MOST_FILES`], or one can't be read
+/// (said in a toast).
+pub fn pick_files() -> Option<Vec<Attachment>> {
+   let paths = phoenix_ui_desktop::pick_paths(&phoenix_ui_desktop::Pick::ANY)?;
+   if paths.len() > MOST_FILES {
+      phoenix_runtime::toast(&format!("Pick at most {MOST_FILES} files at once"));
+      return None;
+   }
+   paths
+      .iter()
+      .map(|path| read_file(path))
+      .collect::<Result<Vec<_>, _>>()
+      .inspect_err(|why| phoenix_runtime::toast(why))
+      .ok()
+}
+
+/// A regular file the user picked, read through one handle and never past
+/// [`MAX_FILE`], so a pipe, device or a file that grows meanwhile can't make
+/// it read forever.
 fn read_file(path: &std::path::Path) -> Result<Attachment, String> {
+   use std::io::Read as _;
    let filename = path
       .file_name()
       .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-   let size = std::fs::metadata(path)
+   // A regular file before opening it, and opened without blocking: opening a
+   // FIFO with no writer would wait forever.
+   if !std::fs::metadata(path)
       .map_err(|err| format!("{filename}: {err}"))?
-      .len();
-   if size > MAX_FILE {
-      return Err(format!("{filename} is over {} MB", MAX_FILE >> 20));
+      .is_file()
+   {
+      return Err(format!("{filename} is not a regular file"));
    }
-   let bytes = std::fs::read(path).map_err(|err| format!("{filename}: {err}"))?;
+   let mut options = std::fs::OpenOptions::new();
+   options.read(true);
+   #[cfg(unix)]
+   std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+   let file = options
+      .open(path)
+      .map_err(|err| format!("{filename}: {err}"))?;
+   let meta = file
+      .metadata()
+      .map_err(|err| format!("{filename}: {err}"))?;
+   if !meta.is_file() {
+      return Err(format!("{filename} is not a regular file"));
+   }
+   let over = || format!("{filename} is over {} MB", MAX_FILE >> 20);
+   if meta.len() > MAX_FILE {
+      return Err(over());
+   }
+   let mut bytes = Vec::new();
+   file.take(MAX_FILE + 1)
+      .read_to_end(&mut bytes)
+      .map_err(|err| format!("{filename}: {err}"))?;
+   if bytes.len() as u64 > MAX_FILE {
+      return Err(over());
+   }
    Ok(Attachment {
       content_type: content_type(&filename).to_owned(),
       filename,

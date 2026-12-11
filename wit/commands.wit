@@ -150,6 +150,12 @@ interface commands {
       bytes: list<u8>,
    }
 
+   /// Asks the user for one or more files with the OS file picker and returns them, at most 10
+   /// regular files of at most 25 MB each, or none when the user cancels. Nothing is uploaded.
+   /// Desktop on Linux only for now; elsewhere, and from a hook one of Discord's own threads
+   /// waits on, it returns none.
+   pick-files: async func() -> option<list<file>>;
+
    variant option-value {
       text(string),
       integer(s64),
