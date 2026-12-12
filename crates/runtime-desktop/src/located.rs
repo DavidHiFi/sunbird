@@ -81,6 +81,10 @@ use phoenix_sigs::{
          self,
          DismissStack,
       },
+      dm_list::{
+         self,
+         DmList,
+      },
       favorite_media::{
          self,
          FavoriteMedia,
@@ -296,6 +300,7 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
    menu::target_menus(ix, item)
 });
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
+pub static DM_LIST: Locator<DmList> = Locator::new("dm_list::dm_list", |ix| dm_list::dm_list(ix));
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
    Locator::new("locate::linux_primary_display", |ix| {
