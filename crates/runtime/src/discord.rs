@@ -538,6 +538,20 @@ pub fn observe_request(
    let Some(path) = api_path(url) else {
       return Observed::Now(RequestAction::Pass);
    };
+   // Never act on a message a plugin made on this device (`rewrite.mark-local`). The wasm
+   // request hooks still see the request (a plugin may forget a message its Delete names),
+   // but it never leaves, whatever they answer.
+   if crate::local_marks::names_marked(method, path, body) {
+      let wasm = matching_request_hooks(method, path)
+         .into_iter()
+         .filter(|id| *id & crate::wasm::OWNED != 0)
+         .collect::<Vec<u64>>();
+      if !wasm.is_empty() {
+         let _ = crate::wasm::imports::intercept_request(&wasm, method, path, body);
+      }
+      log::info!("local marks: dropped a {method} naming a message made on this device");
+      return Observed::Now(RequestAction::Drop);
+   }
    // The query can hold search terms, so the trace keeps the path only.
    crate::remote::record(&crate::remote::Trace::Http {
       method,
