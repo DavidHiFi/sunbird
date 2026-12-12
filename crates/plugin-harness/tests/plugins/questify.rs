@@ -126,3 +126,64 @@ scenario!(leaves_claimed_quests_off_the_page_when_set_to, |app| {
 
    assert_eq!(load(app, &both), ["1"]);
 });
+
+scenario!(leaves_finished_quests_off_the_page_when_set_to, |app| {
+   let open = quest("1", "Play Chess", "Chess Decoration");
+   let mut finished = quest("2", "Watch a Trailer", "700 Orbs");
+   finished.user_status.completed_at = Some(DONE.to_owned());
+
+   app.setting("hide").pick("completed");
+
+   assert_eq!(load(app, &[open, finished]), ["1"]);
+});
+
+scenario!(ignored_quests_are_hidden_and_not_announced, |app| {
+   let chess = quest("1", "Play Chess", "Chess Decoration");
+   load(app, std::slice::from_ref(&chess));
+
+   app.setting("ignoredQuestIDs").text("2");
+
+   assert_eq!(
+      load(app, &[chess, quest("2", "Watch a Trailer", "700 Orbs")]),
+      ["1"]
+   );
+   assert_eq!(app.banners(), []);
+});
+
+scenario!(new_quest_notice_can_be_turned_off, |app| {
+   load(app, &[quest("1", "Play Chess", "Chess Decoration")]);
+
+   app.setting("notifyNew").switch(false);
+
+   load(app, &[
+      quest("1", "Play Chess", "Chess Decoration"),
+      quest("2", "Watch a Trailer", "700 Orbs"),
+   ]);
+
+   assert_eq!(app.banners(), []);
+});
+
+scenario!(ready_notice_can_be_turned_off, |app| {
+   let mut chess = quest("1", "Play Chess", "Chess Decoration");
+   load(app, std::slice::from_ref(&chess));
+
+   app.setting("notifyReady").switch(false);
+
+   chess.user_status.completed_at = Some(DONE.to_owned());
+   load(app, &[chess]);
+
+   assert_eq!(app.banners(), []);
+});
+
+scenario!(muting_stops_every_banner, |app| {
+   load(app, &[quest("1", "Play Chess", "Chess Decoration")]);
+
+   app.setting("mute").switch(true);
+
+   load(app, &[
+      quest("1", "Play Chess", "Chess Decoration"),
+      quest("2", "Watch a Trailer", "700 Orbs"),
+   ]);
+
+   assert_eq!(app.banners(), []);
+});

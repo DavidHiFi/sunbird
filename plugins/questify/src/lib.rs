@@ -24,6 +24,8 @@ enum Hide {
    None,
    #[choice(value = "claimed", label = "Claimed quests")]
    Claimed,
+   #[choice(value = "completed", label = "Finished, unclaimed quests")]
+   Completed,
    #[choice(value = "all", label = "All quests")]
    All,
 }
@@ -31,19 +33,41 @@ enum Hide {
 #[derive(sunbird_sdk::Settings)]
 struct Options {
    #[setting(
-      key = "notify",
-      title = "Notify",
-      description = "When a new quest shows up and when one is ready to claim",
+      key = "notifyNew",
+      title = "New quest notice",
+      description = "A banner when a new quest shows up",
       default = true
    )]
-   notify: bool,
+   new:     bool,
+   #[setting(
+      key = "notifyReady",
+      title = "Ready to claim notice",
+      description = "A banner when a quest is finished and its reward waits",
+      default = true
+   )]
+   ready:   bool,
+   #[setting(
+      key = "mute",
+      title = "Mute notices",
+      description = "No banners at all",
+      default = false
+   )]
+   mute:    bool,
+   #[setting(
+      key = "ignoredQuestIDs",
+      title = "Quests to ignore",
+      description = "Quest ids, separated by commas, kept off the page and never announced",
+      default = ""
+   )]
+   ignored: String,
    #[setting(
       key = "hide",
       title = "Hide",
-      description = "Quests to leave off the quests page",
+      description = "Quests to leave off the quests page. The page is shared with other quest \
+                     plugins, so set this to None while one finishes quests for you",
       default = Hide::None
    )]
-   hide:   Hide,
+   hide:    Hide,
 }
 
 /// Quest ids already announced as new, and as ready to claim.
@@ -69,6 +93,13 @@ fn field(value: &Value, path: &[&str]) -> Option<Value> {
 
 fn text(value: &Value, path: &[&str]) -> Option<String> {
    field(value, path)?.text().filter(|text| !text.is_empty())
+}
+
+/// Whether `id` is in a list setting: commas, spaces and new lines separate.
+fn listed(ids: &str, id: &str) -> bool {
+   ids.split(|c: char| c == ',' || c.is_whitespace())
+      .filter(|part| !part.is_empty())
+      .any(|part| part == id)
 }
 
 fn rewards(quest: &Value) -> String {
@@ -107,7 +138,7 @@ fn banner(new: &[(String, String)], ready: &[(String, String)]) {
    notify(&title, Some(&body), false);
 }
 
-fn announce(quests: &[Value], me: u64) {
+fn announce(quests: &[Value], me: u64, options: &Options) {
    // An empty list would forget every quest and announce them all next time.
    if quests.is_empty() {
       return;
@@ -123,6 +154,11 @@ fn announce(quests: &[Value], me: u64) {
       let Some(id) = text(quest, &["id"]) else {
          continue;
       };
+      // An ignored quest stays out of the memory, so un-ignoring it
+      // announces it as new.
+      if listed(&options.ignored, &id) {
+         continue;
+      }
       let unseen = !known.seen.contains(&id);
       let completed = text(quest, &["user_status", "completed_at"]).is_some();
       let finished = completed && !known.ready.contains(&id);
@@ -142,8 +178,14 @@ fn announce(quests: &[Value], me: u64) {
       }
    }
    let _ = storage::set(&key, &current.to_json());
-   if first || !Options::load().notify {
+   if first || options.mute {
       return;
+   }
+   if !options.new {
+      new.clear();
+   }
+   if !options.ready {
+      ready.clear();
    }
    banner(&new, &ready);
 }
@@ -154,7 +196,7 @@ struct Questify;
    settings: Options,
    grants: [discord_write],
    description: "Notifies you of new and finished quests, and hides the ones you don't want",
-   version: "0.1.0",
+   version: "0.2.0",
    author: "Glitxh, based on Equicord's Questify by Etorix",
 )]
 impl Plugin for Questify {
@@ -181,20 +223,35 @@ impl Plugin for Questify {
       }
       let json = body.json()?;
       let quests = json.get("quests")?.items();
+      let options = Options::load();
       if let Some(me) = current_user() {
-         announce(&quests, me);
+         announce(&quests, me, &options);
       }
-      let kept = match Options::load().hide {
-         Hide::None => return None,
-         Hide::Claimed => {
-            quests
-               .iter()
-               .filter(|quest| text(quest, &["user_status", "claimed_at"]).is_none())
-               .map(Value::to_text)
-               .collect::<Vec<_>>()
-         },
-         Hide::All => Vec::new(),
-      };
+      let kept = quests
+         .iter()
+         .filter(|quest| {
+            let Some(id) = text(quest, &["id"]) else {
+               return true;
+            };
+            if listed(&options.ignored, &id) {
+               return false;
+            }
+            match options.hide {
+               Hide::None => true,
+               Hide::Claimed => text(quest, &["user_status", "claimed_at"]).is_none(),
+               Hide::Completed => {
+                  let completed = text(quest, &["user_status", "completed_at"]).is_some();
+                  let claimed = text(quest, &["user_status", "claimed_at"]).is_some();
+                  !(completed && !claimed)
+               },
+               Hide::All => false,
+            }
+         })
+         .map(Value::to_text)
+         .collect::<Vec<_>>();
+      if options.hide == Hide::None && options.ignored.trim().is_empty() {
+         return None;
+      }
       json.set("quests", &format!("[{}]", kept.join(",")));
       None
    }
