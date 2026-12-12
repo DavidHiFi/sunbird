@@ -1648,6 +1648,15 @@ declare namespace Phoenix {
     participants?: { userId: string; name: string }[];
   }
 
+  type ChannelSidebarRowKind = "text" | "voice" | "stage" | "announcement" | "forum" | "media" | "category";
+
+  /// One injected sidebar row. A masked voice or stage channel carries its call members so they
+  /// draw under its `No Access` row, like the call's own members.
+  interface ChannelSidebarRow {
+    kind: ChannelSidebarRowKind;
+    participants?: { userId: string; name: string }[];
+  }
+
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
   /// land a moment after the screen they belong to. Everything goes away when the plugin is
   /// turned off.

@@ -3,6 +3,7 @@
 //! `addHeaderButton` and `addChannelDecoration` patch.
 
 use iced_x86::Mnemonic;
+use phoenix_hook::pattern::Pattern;
 
 use crate::{
    Found,
@@ -44,6 +45,314 @@ const SMALL: usize = 0x60;
 /// `Workspace::render` loads the resize handle's id, or calls the helper that
 /// does.
 const HANDLE_REACH: usize = 0x400;
+/// How many channel list row builders convert a rendered channel row, each
+/// contributing one hook site.
+const CONVERSION_CALLERS: usize = 3;
+
+/// The register holding the channel list model in the Windows row renderer.
+const ROW_MODEL: Reg = 12;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChannelRowConversions {
+   pub render: usize,
+   pub sites:  Vec<(usize, usize)>,
+}
+
+/// The Windows channel list keeps item heights separately from rendered views.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChannelListHeights {
+   pub collect_site: usize,
+   pub collect:     usize,
+   pub channels:    usize,
+   pub channel_id:  usize,
+   pub channel_type: usize,
+   pub category_tag: u8,
+   pub row_size_site: usize,
+   pub row_size:    usize,
+   pub row_model:   Frame,
+}
+
+/// The offset of the row renderer's channel record vector, from the count load
+/// and the record address the bounds check guards between them.
+fn channel_records(steps: &[Step], model: Reg) -> Found<usize> {
+   let found = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Load {
+            base,
+            offset: count,
+            size: 8,
+            ..
+         } = step.op
+         else {
+            return None;
+         };
+         if base != model || count <= 8 {
+            return None;
+         }
+         let tail = steps.get(at + 1..at + 7)?;
+         let branch = tail.iter().any(|step| matches!(step.op, Op::Branch(_)));
+         let records = tail.iter().any(|step| {
+            matches!(step.op, Op::Offset { base, offset, .. }
+               if base == model && offset == count + 8)
+         });
+         if branch && records {
+            return usize::try_from(count - 8).ok();
+         }
+         None
+      })
+      .collect::<Vec<_>>();
+   one("channel list channel records", &found)
+}
+
+/// The category renderer's jump table and the tag bound guarding its dispatch,
+/// from `mov index, tag; lea table; movsxd index, [table + index * 4]`.
+fn category_dispatch(steps: &[Step]) -> Found<(usize, u64)> {
+   let found = steps
+      .windows(4)
+      .enumerate()
+      .filter_map(|(at, window)| {
+         let (
+            Op::Move {
+               dst: index,
+               src: tag,
+            },
+            Op::Addr {
+               reg: table_reg,
+               target: table,
+            },
+            Op::Load {
+               reg: loaded,
+               base,
+               offset: 0,
+               size: 4,
+            },
+            Op::Other,
+         ) = (window[0].op, window[1].op, window[2].op, window[3].op)
+         else {
+            return None;
+         };
+         (loaded == index
+            && base == table_reg
+            && matches!(window[3].native, Native::X86(Mnemonic::Add)))
+         .then_some((at, table, tag))
+      })
+      .collect::<Vec<_>>();
+   let (at, table, tag) = one("channel list category dispatch", &found)?;
+   let bound = steps[..at]
+      .iter()
+      .rev()
+      .find_map(|step| {
+         match step.op {
+            Op::Cmp { reg, value } if reg == tag => Some(value),
+            _ => None,
+         }
+      })
+      .ok_or("the channel list category dispatch has no tag bound")?;
+   Ok((table, bound))
+}
+
+#[expect(
+   clippy::items_after_statements,
+   clippy::too_many_lines,
+   reason = "the byte patterns sit next to the lookup that uses them"
+)]
+pub fn channel_list_heights(ix: &Index<'_>) -> Found<ChannelListHeights> {
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Err(WINDOWS_ONLY.to_owned());
+   }
+   const ITEMS: Pattern = Pattern::new("4C 6B A8 ?? ?? ?? ?? 18 4C 8B A0 ?? ?? ?? ?? 4D 01 E5");
+   const MEASURE: Pattern = Pattern::new("48 89 F9 E8 ?? ?? ?? ?? 90 C6 85 ?? ?? ?? ?? 01 48 89 F1 4C 89 F2 49 89 F8 E8 ?? ?? ?? ?? 90 EB ??");
+   const CLONE_CALL: Pattern = Pattern::new("48 8D 4D ?? 48 89 DA 4C 89 CB E8 ?? ?? ?? ?? 90 C6 85 ?? ?? ?? ?? 01 48 8D 4D ?? E8 ?? ?? ?? ?? 90 48 89 C2 49 89 04 DE 49 89 D9 48 FF 02");
+   const CLONE_ID: Pattern = Pattern::new("4C 8B B2 ?? ?? ?? ?? 66 44 8B A2 ?? ?? ?? ?? 48 8D 8A ?? ?? ?? ?? E8 ?? ?? ?? ?? 49 89 C5");
+   const RC_ID: Pattern = Pattern::new("48 89 95 ?? ?? ?? ?? 48 8B 82 ?? ?? ?? ?? 48 89 85 ?? ?? ?? ?? B0 01 84 C9 75 ?? 66 83 BA ?? ?? ?? ?? 02");
+   const ROW_SIZE: Pattern = Pattern::new("49 3B 9C 24 ?? ?? ?? ?? 73 ?? 49 03 BC 24 ?? ?? ?? ?? C6 85 ?? ?? ?? ?? 01 48 89 F9 E8 ?? ?? ?? ?? 90 0F 28 F0 C6 85 ?? ?? ?? ?? 01 8A 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 90 F3 0F 58 F0");
+   const HEIGHT_INPUT: Pattern = Pattern::new("48 8B 59 20 4C 8B 71 28 4C 8B 79 30 48 8B 41 38 48 89 45 ?? 4C 8B 69 40 48 8B 02 48 89 45 ?? 48 8B 42 08 49 29 DE 48 89 45 ?? 48 6B F0 18 48 03 72 10 48 6B FB 18 48 03 79 10");
+   const HEIGHT_CHANNELS: Pattern = Pattern::new("4C 8B 24 D3 4D 8B 47 08 4D 8B 4F 10");
+   const HEIGHT_ENTRY: Pattern = Pattern::new("48 8B 45 ?? 48 89 46 10 48 8B 45 ?? 48 89 06 48 8B 45 ?? 48 89 46 08 48 83 C6 18 48 83 C7 18");
+   const HEIGHT_VECTOR: Pattern = Pattern::new("48 8B 45 ?? 48 89 46 10 0F 10 45 ?? 0F 11 06 48 89 F0");
+   const HEIGHT_FORMAT: Pattern = Pattern::new("89 46 08 66 83 66 0C 00 48 83 26 00");
+   const HEIGHT_SCALE: Pattern = Pattern::new("F3 0F 5F C6 F3 0F 59 05 ?? ?? ?? ?? E8 ?? ?? ?? ?? F3 48 0F 2C C0");
+   let render = ix.literal(b"channel-list-box").one("channel list viewport")?;
+   let bytes = |func: &Func<'_>| {
+      ix.image.read(func.start, func.size()).ok_or_else(|| "missing channel list code".to_owned())
+   };
+   let code = bytes(&render)?;
+   let items_at = one("channel list items", &ITEMS.find_in(code))?;
+   let measure_at = one("channel list measure and update", &MEASURE.find_in(code))?;
+   let offset = |code: &[u8], at: usize| -> Option<usize> {
+      usize::try_from(i32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?)).ok()
+   };
+   let field = |code, at| offset(code, at).ok_or_else(|| "invalid channel list field".to_owned());
+   let items = field(code, items_at + 11)?;
+   if field(code, items_at + 3)? != items + 8 {
+      return Err("channel list item count does not follow the item pointer".to_owned());
+   }
+   let row = ix.literal(b"discord_desktop::ui::sidebar::channel_row_view::ChannelRowView")
+      .filter(|func| channel_records(&func.steps(), ROW_MODEL).is_ok())
+      .one("channel list model row renderer")?;
+   let row_code = bytes(&row)?;
+   let row_steps = row.steps();
+   let channels = channel_records(&row_steps, ROW_MODEL)?;
+   let clone_at = one("channel list record clone", &CLONE_CALL.find_in(row_code))?;
+   let row_size_at = one("channel list rendered row height", &ROW_SIZE.find_in(row_code))?;
+   if field(row_code, row_size_at + 4)? != items + 8
+      || field(row_code, row_size_at + 14)? != items
+   {
+      return Err("channel row renderer uses a different item vector".to_owned());
+   }
+   let row_call = |at| {
+      row_steps.iter().find_map(|step| match step.op {
+         Op::Call(target) if step.at == row.start + at => Some(target),
+         _ => None,
+      }).ok_or_else(|| "invalid channel list row call".to_owned())
+   };
+   let clone = row_call(clone_at + 10)?;
+   let clone_code = bytes(&ix.func(clone)?)?;
+   let id_at = one("channel list channel id", &CLONE_ID.find_in(clone_code))?;
+   let channel_id = field(clone_code, id_at + 3)?;
+   let channel_type = field(clone_code, id_at + 11)?;
+   let rc_at = one("channel list retained channel id", &RC_ID.find_in(row_code))?;
+   if channel_id + 16 != field(row_code, rc_at + 10)? || channel_id > 216 - 8
+      || channel_type + 16 != field(row_code, rc_at + 30)? || channel_type > 216 - 2
+   {
+      return Err("channel list channel id is not in the cloned record".to_owned());
+   }
+   let category = ix.literal(b"section-category").one("channel list category renderer")?;
+   // The row kinds the category renderer dispatches on.
+   const CASES: usize = 13;
+   let (table, bound) = category_dispatch(&category.steps())?;
+   if bound < CASES as u64 {
+      return Err(format!(
+         "channel list category dispatch allows {bound} kinds, fewer than {CASES}"
+      ));
+   }
+   let table_len = CASES
+      .checked_mul(4)
+      .ok_or("channel list category table is too large")?;
+   let end = table
+      .checked_add(table_len)
+      .ok_or("channel list category table overflows")?;
+   if !ix.image.segments.iter().any(|segment| {
+      segment.addr <= table && end <= segment.addr + segment.bytes.len()
+   }) {
+      return Err("channel list category table is outside the image".to_owned());
+   }
+   let targets = ix.image
+      .read(table, table_len)
+      .ok_or_else(|| "missing channel list category targets".to_owned())?;
+   let category_literal = one("channel list category id", &ix.text(b"section-category"))?;
+   let category_site = one("channel list category id use", &ix.loads_of(category_literal..category_literal + 1))?.0;
+   let mut cases = Vec::new();
+   for target in targets.as_chunks::<4>().0 {
+      let raw = i32::from_le_bytes(*target);
+      let addr = table.wrapping_add_signed(raw as isize);
+      if !(category.start..category.end).contains(&addr) {
+         return Err("channel list case outside renderer".to_owned());
+      }
+      cases.push(addr);
+   }
+   let case = cases.iter().copied().filter(|&addr| addr <= category_site).max()
+      .ok_or_else(|| "category layout has no matching row kind".to_owned())?;
+   let tags = cases.iter().zip(0_u8..).filter_map(|(&addr, tag)| (addr == case).then_some(tag)).collect::<Vec<_>>();
+   let category_tag = one("channel list category tag", &tags)?;
+   if matches!(category_tag, 5 | 6 | 8 | 11) {
+      return Err("unsupported channel list category tag".to_owned());
+   }
+   let render_steps = render.steps();
+   let call = |at| {
+      render_steps.iter().find_map(|step| match step.op {
+         Op::Call(target) if step.at == render.start + at => Some(target),
+         _ => None,
+      }).ok_or_else(|| "invalid channel list call".to_owned())
+   };
+   let compute = call(measure_at + 3)?;
+   let compute_func = ix.func(compute)?;
+   let compute_code = bytes(&compute_func)?;
+   if HEIGHT_FORMAT.find_in(compute_code).len() != 1 {
+      return Err("channel list height methods use an unsupported layout".to_owned());
+   }
+   let entries = compute_func.callers().filter(|func| {
+      bytes(func).is_ok_and(|code| {
+         HEIGHT_INPUT.find_in(code).len() == 1 && HEIGHT_CHANNELS.find_in(code).len() == 1
+            && HEIGHT_ENTRY.find_in(code).len() == 1
+      })
+   }).one("channel list height entry iterator")?;
+   let extend = entries.callers().one("channel list height vector extension")?;
+   let collect = extend.callers().one("channel list height vector collection")?;
+   if HEIGHT_VECTOR.find_in(bytes(&collect)?).len() != 1 {
+      return Err("invalid channel list height vector return".to_owned());
+   }
+   let owner = collect.callers().one("channel list model collecting heights")?;
+   let sites = owner.steps().into_iter().filter_map(|step| match step.op {
+      Op::Call(target) if target == collect.start => Some(step.at),
+      _ => None,
+   }).collect::<Vec<_>>();
+   let collect_site = one("channel list height vector call site", &sites)?;
+   let row_size_call = row_size_at + 28;
+   let row_size = row_call(row_size_call)?;
+   if !compute_func.calls().contains(&row_size) {
+      return Err("channel list and renderer do not share the height method".to_owned());
+   }
+   let scale = one("channel list height scale", &HEIGHT_SCALE.find_in(compute_code))?;
+   let displacement = i32::from_le_bytes(compute_code[scale + 8..scale + 12].try_into()
+      .map_err(|_| "missing channel list height displacement".to_owned())?);
+   let scale_addr = (compute + scale + 12).wrapping_add_signed(displacement as isize);
+   if ix.image.read(scale_addr, 4) != Some(&4.0_f32.to_le_bytes()) {
+      return Err("unknown channel list height unit".to_owned());
+   }
+   Ok(ChannelListHeights {
+      collect_site,
+      collect: collect.start,
+      channels,
+      channel_id,
+      channel_type,
+      category_tag,
+      row_size_site: row.start + row_size_call,
+      row_size,
+      row_model: Frame::Reg(iced_x86::Register::R12),
+   })
+}
+
+/// Finds the callbacks converting a constructed channel row to a list element.
+pub fn channel_row_conversions(
+   ix: &Index<'_>,
+   row: &ChannelRow,
+   into_any: usize,
+) -> Found<ChannelRowConversions> {
+   let adapter = ix.func(row.func)?.callers().one("channel row adapter")?;
+   let renderer = adapter.callers().one("channel list row builder")?;
+   let callers = renderer.callers();
+   if callers.len() != CONVERSION_CALLERS {
+      return Err(format!(
+         "channel list row builder has {} callers, not {CONVERSION_CALLERS}",
+         callers.len()
+      ));
+   }
+   let mut sites = Vec::new();
+   for caller in callers {
+      let calls = caller.flat_steps().into_iter().filter_map(|step| match step.op {
+         Op::Call(callee) => Some((step.at, callee)),
+         _ => None,
+      }).collect::<Vec<_>>();
+      let pairs = calls
+         .windows(2)
+         .filter_map(|pair| {
+            let [(render_site, render), (convert_site, convert)] = pair else {
+               return None;
+            };
+            (*render == renderer.start && *convert == into_any)
+               .then_some((*render_site, *convert_site))
+         })
+         .collect::<Vec<_>>();
+      sites.push(one("channel row conversion", &pairs)?);
+   }
+   if sites.is_empty() {
+      return Err("channel list row builder has no conversion callers".to_owned());
+   }
+   Ok(ChannelRowConversions { render: renderer.start, sites })
+}
 
 /// What collapses the channel sidebar.
 ///
@@ -674,6 +983,9 @@ pub struct RenderArgs {
    pub window: usize,
    pub app:    usize,
 }
+
+/// Why a build other than Windows reports no channel row.
+pub const WINDOWS_ONLY: &str = "Windows only";
 
 /// Finds [`ChannelRow`] from the row's `sidebar-channel` id.
 ///

@@ -14,6 +14,8 @@ mod call_buttons;
 mod call_idle;
 mod channel_gate;
 mod channels;
+#[cfg(windows)]
+mod channel_sidebar_rows;
 mod client_commands;
 mod commands;
 mod completions;
@@ -168,6 +170,7 @@ use phoenix_runtime::{
    Platform,
    Plugin,
    ShortcutSpec,
+   SidebarAnchor,
    Started,
    ThemeInfo,
    Tweak,
@@ -513,6 +516,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("accessories", || accessories::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
+   // Locate the original label call before channels rewrites it.
+   #[cfg(windows)]
+   feature("channel_sidebar_rows", || channel_sidebar_rows::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
@@ -1881,6 +1887,11 @@ impl Platform for Desktop {
 
    fn tab_removed(&self, tab: &WasmTab) {
       context_menu::tab_removed(tab.id);
+   }
+
+   #[cfg(windows)]
+   fn set_channel_sidebar_rows(&self, plugin: &str, anchors: &[SidebarAnchor]) {
+      channel_sidebar_rows::publish(plugin, anchors);
    }
 
    fn show_tab(
