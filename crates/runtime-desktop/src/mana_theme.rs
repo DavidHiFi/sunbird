@@ -147,6 +147,12 @@ struct AlignedBuf {
 }
 
 impl AlignedBuf {
+   /// The table's bytes, for token mirrors that rewrite every word.
+   fn as_bytes_mut(&mut self) -> &mut [u8] {
+      // SAFETY: `words` owns `len` writable bytes (see `from_bytes`).
+      unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.len) }
+   }
+
    fn filled(len: usize, fill: u8) -> Self {
       let word = u64::from_ne_bytes([fill; 8]);
       Self {
@@ -1834,6 +1840,22 @@ fn build_active_colors(
       resolved = &opaque;
    }
    let mut hits = 0usize;
+   // A theme that declares `@mode dark` names only some tokens. On a light
+   // Discord every other token would stay white, so the whole light table
+   // is mirrored dark first and the theme's own tokens go on top.
+   if resolved.mode == ThemeMode::Dark && base_mode == ThemeMode::Light {
+      hits += flip_table_to_dark(table.as_bytes_mut());
+   }
+   // Its surfaces are translucent for the shader under them, and with none
+   // drawing the window behind Discord would show through instead.
+   let opaque;
+   if spec.shader && !crate::backdrop::drawn() {
+      let lowest = lookup_token_mut(hooks.get_mut, &mut table, LOWEST_BACKGROUND)
+         // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+         .map_or(Color::rgb(0, 0, 0), |ptr| Color::from_rgba_u32(unsafe { ptr.read() }));
+      opaque = resolved.opaque(lowest);
+      resolved = &opaque;
+   }
    for (name, color) in &resolved.tokens {
       if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
          // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
@@ -1842,6 +1864,22 @@ fn build_active_colors(
       }
    }
    (table, resolved.mode, hits, resolved.radius_scale)
+}
+
+/// Mirrors the lightness of every color in a `SemanticColors` table, which is
+/// a flat run of packed `0xRRGGBBAA` words. Returns how many words changed.
+fn flip_table_to_dark(bytes: &mut [u8]) -> usize {
+   let mut changed = 0;
+   for word in bytes.as_chunks_mut::<4>().0 {
+      let packed = u32::from_ne_bytes(*word);
+      let flipped = Color::from_rgba_u32(packed).flip_lightness().to_rgba_u32();
+      if flipped != packed {
+         word.copy_from_slice(&flipped.to_ne_bytes());
+         changed += 1;
+      }
+   }
+   changed
+}
 }
 
 fn read_u64(buf: &[u8], at: usize) -> u64 {
@@ -1883,6 +1921,7 @@ mod tests {
       WATCH_STATE,
       apply_file,
       commit_generation,
+      flip_table_to_dark,
       load_persisted,
       poll_watched_once,
       publish_watch,
@@ -1898,6 +1937,19 @@ mod tests {
    };
 
    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+   #[test]
+   fn flip_table_to_dark_mirrors_every_word() {
+      let white = phoenix_themes::Color::rgb(255, 255, 255).to_rgba_u32();
+      let grey = phoenix_themes::Color::rgb(128, 128, 128).to_rgba_u32();
+      let mut bytes = Vec::new();
+      for word in [white, white, grey] {
+         bytes.extend_from_slice(&word.to_ne_bytes());
+      }
+      assert_eq!(flip_table_to_dark(&mut bytes), 3);
+      let first = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+      assert_eq!(first, phoenix_themes::Color::rgb(0, 0, 0).to_rgba_u32());
+   }
 
    fn reset_for_test() {
       let gen_id = {
