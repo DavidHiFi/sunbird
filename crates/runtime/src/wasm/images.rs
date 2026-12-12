@@ -101,3 +101,20 @@ pub fn rewrite(url: &str) -> Option<String> {
    }
    None
 }
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      active,
+      rewrite,
+   };
+
+   #[test]
+   fn nothing_is_rewritten_without_a_rewriter() {
+      assert!(!active());
+      assert_eq!(
+         rewrite("https://cdn.discordapp.com/attachments/1/2/a.png"),
+         None
+      );
+   }
+}
