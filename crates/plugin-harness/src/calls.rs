@@ -76,6 +76,7 @@ fn holds(condition: &Meta, host: Host) -> Result<bool, String> {
       // As `crates/platform.rs` sets them.
       Meta::Path(flag) if flag.is_ident("x86_desktop") => Ok(desktop && arch == "x86_64"),
       Meta::Path(flag) if flag.is_ident("arm64_desktop") => Ok(desktop && arch == "aarch64"),
+      Meta::Path(flag) if flag.is_ident("windows") => Ok(os == "windows"),
       Meta::NameValue(pair) => {
          let syn::Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Str(value),
