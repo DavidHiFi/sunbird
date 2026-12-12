@@ -69,6 +69,7 @@ pub enum Hold {
    VolumeBoost,
    AlwaysTrust,
    OriginalImages,
+   AdvancedPermissions,
 }
 
 struct Held {
@@ -111,6 +112,7 @@ impl Hold {
          Self::VolumeBoost => "user volume",
          Self::AlwaysTrust => "link prompts",
          Self::OriginalImages => "image size",
+         Self::AdvancedPermissions => "permissions view",
       }
    }
 }
@@ -192,6 +194,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::OriginalImages => crate::image_size::ready(),
       #[cfg(not(all(windows, x86_desktop)))]
       Hold::OriginalImages => false,
+      #[cfg(all(windows, x86_desktop))]
+      Hold::AdvancedPermissions => crate::advanced_permissions::ready(),
+      #[cfg(not(all(windows, x86_desktop)))]
+      Hold::AdvancedPermissions => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       #[cfg(all(windows, x86_desktop))]
@@ -279,6 +285,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::VolumeBoost
          | Hold::AlwaysTrust
          | Hold::OriginalImages
+         | Hold::AdvancedPermissions
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls
@@ -340,6 +347,10 @@ fn apply(held: &[Held]) {
    crate::link_trust::enable(held.iter().any(|entry| entry.hold == Hold::AlwaysTrust));
    #[cfg(all(windows, x86_desktop))]
    crate::image_size::enable(held.iter().any(|entry| entry.hold == Hold::OriginalImages));
+   #[cfg(all(windows, x86_desktop))]
+   crate::advanced_permissions::enable(
+      held.iter().any(|entry| entry.hold == Hold::AdvancedPermissions),
+   );
    crate::user_volume::boost(held.iter().any(|entry| entry.hold == Hold::VolumeBoost));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
    composer::hide_rows(held.iter().filter_map(|entry| {

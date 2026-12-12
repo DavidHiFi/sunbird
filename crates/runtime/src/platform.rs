@@ -177,6 +177,9 @@ pub enum Tweak {
    /// Chat images load at the size they were uploaded at instead of the
    /// size they are drawn at. Windows only.
    OriginalImages,
+   /// The channel permissions page opens in its advanced view until the
+   /// user picks a view with its toggle. Windows only.
+   AdvancedPermissions,
    /// The message hover bar shows this many quick reactions.
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
@@ -226,6 +229,7 @@ impl FromStr for Tweak {
          "volume-boost" => Self::VolumeBoost,
          "always-trust" => Self::AlwaysTrust,
          "original-images" => Self::OriginalImages,
+         "advanced-permissions" => Self::AdvancedPermissions,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);

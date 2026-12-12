@@ -58,6 +58,8 @@ mod krisp;
 #[cfg(target_os = "linux")]
 mod linux_calls;
 #[cfg(all(windows, x86_desktop))]
+mod advanced_permissions;
+#[cfg(all(windows, x86_desktop))]
 mod gif_quality;
 #[cfg(all(windows, x86_desktop))]
 mod image_size;
@@ -568,6 +570,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("image_size", || image_size::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
    feature("gif_quality", || gif_quality::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("advanced_permissions", || advanced_permissions::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1121,6 +1125,9 @@ impl Platform for Desktop {
          Tweak::VolumeBoost => Hold::VolumeBoost,
          Tweak::AlwaysTrust if cfg!(all(windows, x86_desktop)) => Hold::AlwaysTrust,
          Tweak::OriginalImages if cfg!(all(windows, x86_desktop)) => Hold::OriginalImages,
+         Tweak::AdvancedPermissions if cfg!(all(windows, x86_desktop)) => {
+            Hold::AdvancedPermissions
+         },
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },
@@ -1142,7 +1149,8 @@ impl Platform for Desktop {
          | Tweak::CtrlEnterSend
          | Tweak::StreamerMode
          | Tweak::AlwaysTrust
-         | Tweak::OriginalImages => {
+         | Tweak::OriginalImages
+         | Tweak::AdvancedPermissions => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,
