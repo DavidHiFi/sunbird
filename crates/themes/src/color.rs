@@ -140,6 +140,16 @@ impl Color {
       Self::from_hsla(hsla)
    }
 
+   /// Mirrors HSL lightness (`l` becomes `1 - l`), keeping hue, saturation
+   /// and alpha, so a light theme's white turns near-black and its dark text
+   /// turns light.
+   #[must_use]
+   pub fn flip_lightness(self) -> Self {
+      let mut hsla = self.to_hsla();
+      hsla.l = clamp01(1.0 - hsla.l);
+      Self::from_hsla(hsla)
+   }
+
    /// Linear sRGB blend from `self` toward `other` by `t` in `0.0..=1.0`.
    #[must_use]
    pub fn mix(self, other: Self, t: f32) -> Self {
@@ -374,4 +384,25 @@ pub fn parse_css_color(raw: &str) -> Option<Color> {
       return Some(Color::from_hsla(hsla));
    }
    None
+}
+
+#[cfg(test)]
+mod tests {
+   use super::Color;
+
+   #[test]
+   fn flip_lightness_turns_white_dark_and_keeps_alpha() {
+      let flipped = Color::rgba(255, 255, 255, 128).flip_lightness();
+      assert_eq!(flipped, Color::rgba(0, 0, 0, 128));
+      let ink = Color::rgb(17, 18, 20).flip_lightness();
+      assert!(ink.relative_luminance() > 0.8);
+   }
+
+   #[test]
+   fn flip_lightness_keeps_hue() {
+      let pale_blue = Color::rgb(220, 230, 250);
+      let flipped = pale_blue.flip_lightness();
+      assert!(flipped.b > flipped.r, "still bluer than red: {flipped:?}");
+      assert!(flipped.relative_luminance() < 0.05);
+   }
 }

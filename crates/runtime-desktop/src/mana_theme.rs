@@ -1867,6 +1867,12 @@ fn build_active_colors(
    let (mut mode, mut radius) = (base_mode, None);
    if let Some(spec) = spec {
       let mut resolved = spec.for_mode(base_mode);
+      // A theme that declares `@mode dark` names only some tokens. On a light
+      // Discord every other token would stay white, so the whole light table
+      // is mirrored dark first and the theme's own tokens go on top.
+      if resolved.mode == ThemeMode::Dark && base_mode == ThemeMode::Light {
+         hits += flip_table_to_dark(table.as_bytes_mut());
+      }
       // Its surfaces are translucent for the shader under them, and with none
       // drawing the window behind Discord would show through instead. Windows'
       // glass is drawn behind them when it shows.
@@ -1921,6 +1927,21 @@ fn build_active_colors(
    (table, mode, hits, radius)
 }
 
+/// Mirrors the lightness of every color in a `SemanticColors` table, which is
+/// a flat run of packed `0xRRGGBBAA` words. Returns how many words changed.
+fn flip_table_to_dark(bytes: &mut [u8]) -> usize {
+   let mut changed = 0;
+   for word in bytes.as_chunks_mut::<4>().0 {
+      let packed = u32::from_ne_bytes(*word);
+      let flipped = Color::from_rgba_u32(packed).flip_lightness().to_rgba_u32();
+      if flipped != packed {
+         word.copy_from_slice(&flipped.to_ne_bytes());
+         changed += 1;
+      }
+   }
+   changed
+}
+
 /// The window's glass came or went, so the surfaces over it change.
 pub fn glass_changed() {
    request_apply();
@@ -1972,6 +1993,7 @@ mod tests {
       apply_file,
       apply_pending,
       commit_generation,
+      flip_table_to_dark,
       load_persisted,
       poll_watched_once,
       publish_watch,
@@ -1987,6 +2009,19 @@ mod tests {
    };
 
    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+   #[test]
+   fn flip_table_to_dark_mirrors_every_word() {
+      let white = phoenix_themes::Color::rgb(255, 255, 255).to_rgba_u32();
+      let grey = phoenix_themes::Color::rgb(128, 128, 128).to_rgba_u32();
+      let mut bytes = Vec::new();
+      for word in [white, white, grey] {
+         bytes.extend_from_slice(&word.to_ne_bytes());
+      }
+      assert_eq!(flip_table_to_dark(&mut bytes), 3);
+      let first = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+      assert_eq!(first, phoenix_themes::Color::rgb(0, 0, 0).to_rgba_u32());
+   }
 
    fn reset_for_test() {
       let gen_id = {
