@@ -177,6 +177,9 @@ names! {
       /// A GIF chosen in the picker goes into the message box as its link instead of being
       /// sent. Desktop.
       GifPaste = "gif-paste",
+      /// Changes nothing; taking it succeeds only where Discord's commands run inside its
+      /// runtime, so a plugin can tell a network command is safe to run.
+      CommandsInRuntime = "commands-in-runtime",
    }
 }
 
