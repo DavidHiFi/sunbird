@@ -124,7 +124,7 @@ fn negated_into_setter(ix: &Index<'_>, steps: &[Step], at: usize, setter: usize)
          _ if later.writes & RDI != 0 => return false,
          // Anything else must fall through: an indirect call or jump the index
          // couldn't resolve ends the flow this checks.
-         _ if !decode(ix, later).is_some_and(|insn| insn.flow_control() == FlowControl::Next) => {
+         _ if decode(ix, later).is_none_or(|insn| insn.flow_control() != FlowControl::Next) => {
             return false;
          },
          _ => {},
@@ -328,8 +328,10 @@ fn takes_callers_cx(ix: &Index<'_>, steps: &[Step], call: usize, setter: usize) 
    })
 }
 
-/// Finds the setter through the analytics event it reports, the getter through
-/// the Toggle Streamer Mode key's `set(!get(cx), ..)`, and the automatic flag
+/// Streamer Mode's setter, getter and automatic flag.
+///
+/// The setter through the analytics event it reports, the getter through the
+/// Toggle Streamer Mode key's `set(!get(cx), ..)`, and the automatic flag
 /// through the setter's `*auto(cx) = 0` and Auto Streamer Mode's
 /// `*auto(cx) = 1`.
 pub fn streamer_mode(ix: &Index<'_>) -> Found<StreamerMode> {
