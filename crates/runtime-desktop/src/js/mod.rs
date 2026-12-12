@@ -58,6 +58,8 @@ pub struct Desktop<'js> {
    pub server_tooltips:  RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addChannelDecoration` callbacks.
    pub channels:         RefCell<Vec<DesktopMember<'js>>>,
+   /// The home row's decorations: no JavaScript call registers here.
+   pub home:             RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` callbacks.
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
@@ -94,6 +96,7 @@ impl<'js> Desktop<'js> {
          Place::Members => &self.members,
          Place::Headers => &self.headers,
          Place::Channels => &self.channels,
+         Place::Home => &self.home,
       }
    }
 }

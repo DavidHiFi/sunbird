@@ -254,6 +254,8 @@ pub enum Decoration {
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,
+   /// Under Home in the server list. The id is always 0.
+   HomeButton,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
