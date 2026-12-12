@@ -631,6 +631,19 @@ pub fn wasm_decorates(decoration: Decoration) -> bool {
    wasm::decorations::active(decoration)
 }
 
+/// Whether a wasm plugin rewrites image URLs.
+#[must_use]
+pub fn wasm_rewrites_images() -> bool {
+   wasm::images::active()
+}
+
+/// What the wasm plugins load in place of `url`, or none. Blocks on each
+/// plugin, so call it off Discord's UI threads.
+#[must_use]
+pub fn wasm_rewrite_image(url: &str) -> Option<String> {
+   wasm::images::rewrite(url)
+}
+
 /// What every wasm decorator at `decoration` draws for `id`, by priority.
 /// Blocks on each plugin, so call it off Discord's UI threads.
 #[must_use]

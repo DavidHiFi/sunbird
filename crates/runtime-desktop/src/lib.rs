@@ -52,6 +52,7 @@ mod health;
 mod here_guild;
 mod holds;
 mod icons;
+mod images;
 mod js;
 #[cfg(target_os = "macos")]
 mod krisp;
@@ -1833,6 +1834,10 @@ impl Platform for Desktop {
 
    fn decorator_removed(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
+   }
+
+   fn image_rewrites_changed(&self) {
+      images::clear();
    }
 
    fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {

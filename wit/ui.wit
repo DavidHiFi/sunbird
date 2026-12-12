@@ -437,6 +437,12 @@ interface ui {
    /// id from the user's `guild_folders` settings. The latest picture set for a folder shows, and
    /// until it loads the folder keeps what it drew last. Desktop only.
    set-folder-icon: func(folder: u64, url: string) -> result<mounted, ui-error>;
+   /// A plugin's image URL rewriter, which it takes down when dropped.
+   resource image-rewrite;
+
+   /// Asks `image-handler.rewrite` for every image URL Discord loads, with this plugin's `tag`,
+   /// and loads what it answers instead. A URL it answers none for loads as it was. Desktop only.
+   add-image-rewrite: func(tag: u32) -> result<image-rewrite, ui-error>;
    toast: func(text: string);
    /// A banner inside Discord naming the plugin, or a system notification where Discord shows
    /// none. It closes after a few seconds unless `sticky`.
@@ -505,4 +511,12 @@ interface menu-handler {
    /// A press on a menu row added with `add-menu-action`, on the thing the menu is on. `child` is
    /// the index of the submenu row pressed, if one was.
    on-menu-action: async func(tag: u32, child: option<u32>, target: menu-target, id: snowflake);
+}
+
+/// What a plugin loads in place of Discord's image URLs, so it can raise an image's quality
+/// without Discord's size limits. Apart from `ui-handler` so a plugin built before it existed
+/// still loads.
+interface image-handler {
+   /// The URL to load in place of `url` for image `tag`, or none to keep it.
+   rewrite: func(tag: u32, url: string) -> option<string>;
 }

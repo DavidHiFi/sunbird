@@ -22,6 +22,7 @@ pub mod decorations;
 pub mod endpoint;
 pub mod entities;
 pub mod imports;
+pub mod images;
 pub mod json;
 pub mod pages;
 pub mod picks;
@@ -226,6 +227,7 @@ pub struct Exports {
    settings:      Option<handlers::settings_handler::Guest>,
    ui:            Option<handlers::ui_handler::Guest>,
    menu:          Option<handlers::menu_handler::Guest>,
+   image:         Option<handlers::image_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -265,6 +267,7 @@ impl Exports {
          settings:      optional!(settings_handler),
          ui:            optional!(ui_handler),
          menu:          optional!(menu_handler),
+         image:         optional!(image_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),
