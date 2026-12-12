@@ -50,6 +50,8 @@ pub mod http;
 #[cfg(desktop_locators)]
 pub mod image;
 #[cfg(desktop_locators)]
+pub mod image_size;
+#[cfg(desktop_locators)]
 pub mod link_trust;
 #[cfg(desktop_locators)]
 pub mod macos;
@@ -1087,6 +1089,23 @@ pub const LOCATORS: &[Locator] = &[
                "trusted domain {}, suspicious download {}",
                hookable(ix, found.trusted_domain)?,
                hookable(ix, found.suspicious_download)?
+            ))
+         } else {
+            Ok("Windows x86-64 only".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "image size",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == (crate::index::Isa::X86_64 { win64: true }) {
+            let found = image_size::image_size(ix)?;
+            Ok(format!(
+               "fit {}, query return {:#x}",
+               hookable(ix, found.fit)?,
+               found.query_return
             ))
          } else {
             Ok("Windows x86-64 only".to_owned())

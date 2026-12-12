@@ -191,6 +191,9 @@ names! {
       /// Links open without the Leaving Discord prompt for untrusted domains and the
       /// suspicious download prompt (Windows).
       AlwaysTrust = "always-trust",
+      /// Chat images load at the size they were uploaded at instead of the size they are
+      /// drawn at (Windows).
+      OriginalImages = "original-images",
    }
 }
 

@@ -58,6 +58,8 @@ mod krisp;
 #[cfg(target_os = "linux")]
 mod linux_calls;
 #[cfg(all(windows, x86_desktop))]
+mod image_size;
+#[cfg(all(windows, x86_desktop))]
 mod link_trust;
 mod links;
 mod located;
@@ -560,6 +562,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("typing_dots", || typing_dots::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
    feature("link_trust", || link_trust::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("image_size", || image_size::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1112,6 +1116,7 @@ impl Platform for Desktop {
          Tweak::AppLinks => Hold::AppLinks,
          Tweak::VolumeBoost => Hold::VolumeBoost,
          Tweak::AlwaysTrust if cfg!(all(windows, x86_desktop)) => Hold::AlwaysTrust,
+         Tweak::OriginalImages if cfg!(all(windows, x86_desktop)) => Hold::OriginalImages,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },
@@ -1124,7 +1129,8 @@ impl Platform for Desktop {
          | Tweak::NoAnimationTypingDots
          | Tweak::CtrlEnterSend
          | Tweak::StreamerMode
-         | Tweak::AlwaysTrust => {
+         | Tweak::AlwaysTrust
+         | Tweak::OriginalImages => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,
