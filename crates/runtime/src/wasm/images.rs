@@ -89,11 +89,10 @@ pub fn rewrite(url: &str) -> Option<String> {
       let rewritten = session
          .blocking(async |accessor, exports| {
             match exports.image.as_ref() {
-               Some(handler) => handler.call_rewrite(accessor, tag, url).await,
-               None => Ok(None),
+               Some(handler) => handler.call_rewrite(accessor, tag, url.to_owned()).await,
+               None => None,
             }
          })
-         .and_then(Result::ok)
          .flatten();
       if rewritten.is_some() {
          return rewritten;

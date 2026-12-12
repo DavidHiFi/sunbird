@@ -42,6 +42,7 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/ui.completions": crate::wasm::completions::Completions,
       "sunbird:plugin/ui.decorator": crate::wasm::decorations::Decorator,
       "sunbird:plugin/ui.gif-action": crate::wasm::actions::GifAction,
+      "sunbird:plugin/ui.image-rewrite": crate::wasm::images::Rewrite,
       "sunbird:plugin/ui.mounted": crate::wasm::imports::Mounted,
       "sunbird:plugin/ui.node": crate::wasm::imports::Node,
       "sunbird:plugin/ui.profile-tab": crate::wasm::tabs::ProfileTab,
