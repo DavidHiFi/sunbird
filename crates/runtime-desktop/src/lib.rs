@@ -105,9 +105,6 @@ mod sidebar;
 mod sound_volume;
 mod spotify;
 mod staff;
-#[cfg(all(windows, x86_desktop))]
-#[allow(dead_code)]
-mod stereo;
 #[cfg(all(target_os = "linux", x86_desktop))]
 mod streamer_mode;
 mod sticker;
