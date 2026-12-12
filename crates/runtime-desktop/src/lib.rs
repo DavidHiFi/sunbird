@@ -106,6 +106,7 @@ mod sound_volume;
 mod spotify;
 mod staff;
 #[cfg(all(windows, x86_desktop))]
+#[allow(dead_code)]
 mod stereo;
 #[cfg(all(target_os = "linux", x86_desktop))]
 mod streamer_mode;
@@ -582,8 +583,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("sound_volume", || sound_volume::install(&image, &ix));
-   #[cfg(all(windows, x86_desktop))]
-   feature("stereo", || stereo::install(&image, &ix, home));
+   // Stereo hooks belong to the hc-phoenix-stereo native plugin, not startup.
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("streamer_mode", || streamer_mode::install(&ix, home));
    feature("user_volume", || user_volume::install(&image, &ix, home));
