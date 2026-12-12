@@ -212,6 +212,14 @@ pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
 }
 
+/// The `tweaks.take` name that has the GIF picker ask Discord for smaller GIFs
+/// on Windows: Discord's `tiny` size at `level` 1, `nano` at 2. Uses less data
+/// and memory. The smallest any plugin holds wins.
+#[must_use]
+pub fn gif_quality(level: u8) -> String {
+   format!("gif-quality-{level}")
+}
+
 names! {
    /// API endpoints the host matches by name, for `discord.endpoint.named`.
    Api {

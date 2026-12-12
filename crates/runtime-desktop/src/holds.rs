@@ -51,6 +51,7 @@ pub enum Hold {
    SuperReactions,
    QuickReactions(u8),
    SoundVolume(u8),
+   GifQuality(u8),
    HiddenGift,
    HiddenCalls,
    HiddenRow(composer::Row),
@@ -92,6 +93,7 @@ impl Hold {
          Self::SuperReactions => "super reactions",
          Self::QuickReactions(_) => "quick reactions",
          Self::SoundVolume(_) => "sound volume",
+         Self::GifQuality(_) => "GIF requests",
          Self::HiddenGift => "gift button",
          Self::HiddenCalls => "DM call buttons",
          Self::HiddenRow(_) => "DM list rows",
@@ -192,6 +194,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::OriginalImages => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
+      #[cfg(all(windows, x86_desktop))]
+      Hold::GifQuality(_) => crate::gif_quality::ready(),
+      #[cfg(not(all(windows, x86_desktop)))]
+      Hold::GifQuality(_) => false,
       Hold::HiddenGift => composer::hide_gift(true),
       Hold::Spotify(tweak) => spotify::acquire(tweak),
       Hold::AvatarViewer => avatar_viewer::ready(),
@@ -279,6 +285,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::HiddenRow(_)
          | Hold::NoF1
          | Hold::SoundVolume(_)
+         | Hold::GifQuality(_)
          | Hold::HiddenCount(_)
          | Hold::CallIdleOff(_) => {},
       }
@@ -307,6 +314,10 @@ fn apply(held: &[Held]) {
    }));
    sound_volume::set(held.iter().filter_map(|entry| {
       if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
+   }));
+   #[cfg(all(windows, x86_desktop))]
+   crate::gif_quality::set(held.iter().filter_map(|entry| {
+      if let Hold::GifQuality(level) = entry.hold { Some(level) } else { None }
    }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
    #[cfg(x86_desktop)]
