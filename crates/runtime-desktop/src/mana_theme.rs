@@ -1310,6 +1310,37 @@ pub fn backdrop_changed() {
    }
 }
 
+/// What one flush attempt did with the pending apply request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flush {
+   /// The active theme reached the screen, or nothing needed installing.
+   Applied,
+   /// Discord has not installed its base `ManaTheme` yet, so the request is
+   /// kept pending and retried on the next frame.
+   WaitingForBase,
+}
+
+/// Takes the pending apply request and runs `attempt`, putting the request
+/// back when the attempt could not apply it yet. A request raised again while
+/// `attempt` runs stays set either way.
+fn apply_pending(attempt: impl FnOnce() -> Flush) -> Option<Flush> {
+   if !PENDING_APPLY.swap(false, Ordering::AcqRel) {
+      return None;
+   }
+   let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt)) {
+      Ok(outcome) => outcome,
+      Err(payload) => {
+         // A panic must not lose the request: the next frame retries.
+         PENDING_APPLY.store(true, Ordering::Release);
+         std::panic::resume_unwind(payload);
+      },
+   };
+   if outcome == Flush::WaitingForBase {
+      PENDING_APPLY.store(true, Ordering::Release);
+   }
+   Some(outcome)
+}
+
 /// Drains any pending off-thread theme change on the GPUI UI thread with live
 /// `&mut App` (`app`). Called from `overlay_render_detour` and `section_detour`.
 ///
@@ -1323,23 +1354,20 @@ pub unsafe fn flush_pending(app: *mut c_void) {
    let Some(hooks) = HOOKS.get() else {
       return;
    };
-   if !PENDING_APPLY.swap(false, Ordering::AcqRel) {
-      return;
-   }
 
    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      flush_pending_inner(hooks, app);
+      apply_pending(|| flush_pending_inner(hooks, app))
    }));
    if result.is_err() {
       log::error!("mana theme: panic inside flush_pending");
    }
 }
 
-fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) -> Flush {
    let built = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let Some(base) = &state.base else {
-         return;
+         return Flush::WaitingForBase;
       };
       let base_mode = base.base_mode;
       let (colors, mode, hits, radius) =
@@ -1353,7 +1381,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          state.flushed_radius_bits = radius_bits;
          state.active_colors = Some(colors);
          state.active_mode = base_mode;
-         return;
+         return Flush::Applied;
       }
       let base_raw = base.raw.clone();
       if radius_changed {
@@ -1370,7 +1398,8 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          state.patched_installed = true;
          drop(state);
          PENDING_APPLY.store(true, Ordering::Release);
-         return install_theme(hooks, app, theme);
+         install_theme(hooks, app, theme);
+         return Flush::Applied;
       }
       let patched = if hits > 0 {
          make_patched_theme(hooks, &mut state, &base_raw, &colors)
@@ -1388,6 +1417,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       patched
    };
    install_theme(hooks, app, built);
+   Flush::Applied
 }
 
 /// Installs `theme` as the `ManaTheme` global on the UI thread's `app`.
@@ -1858,6 +1888,23 @@ fn build_active_colors(
          }
       }
    }
+   // Menus, pop-ups and cards draw over other content inside the window, so a
+   // see-through one is laid on the menu backing. Only a real change counts,
+   // so an untouched theme stays Discord's own.
+   let backing = crate::window::menu_backing();
+   for name in phoenix_themes::glass::floating() {
+      if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
+         // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+         unsafe {
+            let color = Color::from_rgba_u32(ptr.read());
+            let laid = phoenix_themes::glass::solid(color, backing);
+            if laid != color {
+               ptr.write(laid.to_rgba_u32());
+               hits += 1;
+            }
+         }
+      }
+   }
    (table, mode, hits, radius)
 }
 
@@ -1888,9 +1935,13 @@ fn write_usize(buf: &mut [u8], at: usize, value: usize) {
 
 #[cfg(test)]
 mod tests {
-   use std::sync::{
-      Mutex,
-      PoisonError,
+   use std::{
+      cell::Cell,
+      sync::{
+         Mutex,
+         PoisonError,
+         atomic::Ordering,
+      },
    };
 
    use phoenix_themes::{
@@ -1901,9 +1952,12 @@ mod tests {
    };
 
    use super::{
+      Flush,
+      PENDING_APPLY,
       STATE,
       WATCH_STATE,
       apply_file,
+      apply_pending,
       commit_generation,
       load_persisted,
       poll_watched_once,
@@ -2150,5 +2204,56 @@ mod tests {
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn early_apply_waits_for_the_base_snapshot() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      PENDING_APPLY.store(false, Ordering::Release);
+      let base = Cell::new(None::<u8>);
+      let installs = Cell::new(0);
+      let attempt = || {
+         if base.get().is_none() {
+            Flush::WaitingForBase
+         } else {
+            installs.set(installs.get() + 1);
+            Flush::Applied
+         }
+      };
+
+      // A theme applied before Discord installed its base `ManaTheme` cannot
+      // be installed yet, so the request must stay pending.
+      PENDING_APPLY.store(true, Ordering::Release);
+      assert_eq!(apply_pending(attempt), Some(Flush::WaitingForBase));
+      assert!(
+         PENDING_APPLY.load(Ordering::Acquire),
+         "a flush with no base snapshot dropped the pending apply"
+      );
+      assert_eq!(installs.get(), 0);
+
+      // The snapshot arrives: the retried flush applies it exactly once.
+      base.set(Some(1));
+      assert_eq!(apply_pending(attempt), Some(Flush::Applied));
+      assert!(!PENDING_APPLY.load(Ordering::Acquire));
+      assert_eq!(installs.get(), 1);
+
+      // And nothing is retried again.
+      assert_eq!(apply_pending(attempt), None);
+      assert_eq!(installs.get(), 1);
+   }
+
+   #[test]
+   fn a_panic_keeps_the_apply_pending() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      PENDING_APPLY.store(true, Ordering::Release);
+      let panicked = std::panic::catch_unwind(|| {
+         apply_pending(|| panic!("an attempt that panics"));
+      });
+      assert!(panicked.is_err());
+      assert!(
+         PENDING_APPLY.load(Ordering::Acquire),
+         "a flush that panicked dropped the pending apply"
+      );
+      PENDING_APPLY.store(false, Ordering::Release);
    }
 }

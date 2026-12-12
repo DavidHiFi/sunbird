@@ -1,4 +1,5 @@
-//! The Windows side of [`super`]: hides Discord's titlebar strip, hands the
+//! The Windows side of [`super`]: hides Discord's titlebar strip, title row
+//! and window buttons under Windows' own caption, hands the
 //! frame back to Windows, lays the house glass behind the window, and puts
 //! the chosen icon on the window, the taskbar, the tray and the shortcuts.
 //!
@@ -41,13 +42,22 @@ use super::{
    Unfocused,
    WindowConfig,
 };
-use crate::gpui::RawAnyElement;
+use crate::gpui::{
+   RawAnyElement,
+   RawDiv,
+};
 
 mod links;
 
 /// The strip's builder, which writes its `AnyElement` to the slot in `rcx`.
 type StripFn =
    unsafe extern "C" fn(*mut RawAnyElement, usize, usize, usize) -> *mut RawAnyElement;
+/// The title row's render: the `Div` slot, the view, a flag, the window and
+/// the context.
+type RowFn = unsafe extern "C" fn(*mut RawDiv, usize, usize, usize, usize) -> *mut RawDiv;
+/// The frame's window buttons: the `AnyElement` slot, the window and the
+/// context.
+type ControlsFn = unsafe extern "C" fn(*mut RawAnyElement, usize, usize) -> *mut RawAnyElement;
 type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
 type NotifyFn = unsafe extern "system" fn(u32, *mut c_void) -> i32;
 type CompositionFn = unsafe extern "system" fn(isize, *mut CompositionData) -> i32;
@@ -91,6 +101,7 @@ const POST_APPLY: u32 = WM_APP + 2;
 const POST_ICONS: u32 = WM_APP + 3;
 
 const HTCLIENT: isize = 1;
+const HTCAPTION: isize = 2;
 const HTSYSMENU: isize = 3;
 const HTMINBUTTON: isize = 8;
 const HTMAXBUTTON: isize = 9;
@@ -100,6 +111,9 @@ const HTCLOSE: isize = 20;
 const HTHELP: isize = 21;
 
 const SIZE_MAXIMIZED: usize = 2;
+
+/// GPUI's `Display::None`.
+const DISPLAY_NONE: u8 = 3;
 
 const ICON_SMALL: usize = 0;
 const ICON_BIG: usize = 1;
@@ -330,6 +344,8 @@ unsafe extern "system" {
 // settings and the glass conditions.
 static NATIVE: AtomicBool = AtomicBool::new(false);
 static NO_MIN: AtomicBool = AtomicBool::new(false);
+/// Discord's title row hides under Windows' caption.
+static HIDE_ROW: AtomicBool = AtomicBool::new(false);
 /// A window has Windows' frame now, so the strip hides.
 static FRAMED: AtomicBool = AtomicBool::new(false);
 /// Windows blurs behind the windows now.
@@ -341,6 +357,8 @@ static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 static WORKER: AtomicU32 = AtomicU32::new(0);
 
 static STRIP: OnceLock<StripFn> = OnceLock::new();
+static ROW: OnceLock<RowFn> = OnceLock::new();
+static CONTROLS: OnceLock<ControlsFn> = OnceLock::new();
 static NOTIFY: OnceLock<NotifyFn> = OnceLock::new();
 
 /// Each subclassed window and the procedure it had.
@@ -390,6 +408,8 @@ fn wide_path(path: &Path) -> Vec<u16> {
 /// Hooks the titlebar strip and the tray from [`crate::prepare`].
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    install_strip(image, ix);
+   install_row(image, ix);
+   install_controls(image, ix);
    install_tray();
 }
 
@@ -416,6 +436,93 @@ pub fn strip_ready() -> bool {
    STRIP.get().is_some()
 }
 
+fn install_row(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let target = match crate::located::get("titlebar::row", || titlebar::row(ix)) {
+      Ok(target) => target,
+      Err(err) => {
+         log::warn!("window: {err}, Discord's title row stays");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord's threads, and `row` has the
+   // render's ABI and forwards every argument.
+   if let Some(original) =
+      unsafe { crate::hook::<RowFn>(image, target, row as *const () as usize, "title row") }
+   {
+      let _ = ROW.set(original);
+      log::info!("window: title row hooked @ {target:#x}");
+   }
+}
+
+fn install_controls(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let target = match crate::located::get("titlebar::controls", || titlebar::controls(ix)) {
+      Ok(target) => target,
+      Err(err) => {
+         log::warn!("window: {err}, Discord's window buttons stay");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord's threads, and `controls` has
+   // the builder's ABI and forwards every argument.
+   if let Some(original) = unsafe {
+      crate::hook::<ControlsFn>(image, target, controls as *const () as usize, "window buttons")
+   } {
+      let _ = CONTROLS.set(original);
+      log::info!("window: window buttons hooked @ {target:#x}");
+   }
+}
+
+/// Whether Discord's own titlebar parts hide because Windows draws the
+/// caption. Reads the setting, not [`FRAMED`]: a part rendered before the
+/// first window is dressed is cached by its view, so waiting for the frame
+/// would leave it stacked under the caption until something else redraws it.
+fn hide_under_caption() -> bool {
+   NATIVE.load(Ordering::Acquire)
+}
+
+/// Whether Windows' caption can take over without Discord's own titlebar
+/// showing under it: its buttons always hide, and its row when `hide_row`.
+fn caption_ready(hide_row: bool) -> bool {
+   CONTROLS.get().is_some() && (ROW.get().is_some() || !hide_row)
+}
+
+unsafe extern "C" fn row(
+   out: *mut RawDiv,
+   view: usize,
+   flag: usize,
+   window: usize,
+   cx: usize,
+) -> *mut RawDiv {
+   let original = *ROW.wait();
+   // SAFETY: forwards Discord's own call.
+   let ret = unsafe { original(out, view, flag, window, cx) };
+   if hide_under_caption() && HIDE_ROW.load(Ordering::Acquire) && !out.is_null() {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         // SAFETY: the render wrote a whole `Div` to `out`.
+         crate::gpui::style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
+      }));
+   }
+   ret
+}
+
+unsafe extern "C" fn controls(
+   out: *mut RawAnyElement,
+   window: usize,
+   cx: usize,
+) -> *mut RawAnyElement {
+   let original = *CONTROLS.wait();
+   // SAFETY: forwards Discord's own call.
+   let ret = unsafe { original(out, window, cx) };
+   if hide_under_caption() && !out.is_null() {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         // SAFETY: the builder wrote a whole `AnyElement` to `out`, which
+         // moves into the hidden holder and comes back as its element.
+         unsafe { ptr::write(out, crate::views::hide(ptr::read(out))) };
+      }));
+   }
+   ret
+}
+
 unsafe extern "C" fn strip(
    out: *mut RawAnyElement,
    a: usize,
@@ -425,7 +532,7 @@ unsafe extern "C" fn strip(
    let original = *STRIP.wait();
    // SAFETY: forwards Discord's own call.
    let ret = unsafe { original(out, a, b, c) };
-   if FRAMED.load(Ordering::Acquire) {
+   if hide_under_caption() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: the builder wrote a whole `AnyElement` to `out`, which
          // moves into the hidden holder and comes back as its element.
@@ -444,7 +551,11 @@ pub fn apply(config: &WindowConfig) {
 }
 
 fn store(config: &WindowConfig) {
-   NATIVE.store(config.native_titlebar && strip_ready(), Ordering::Release);
+   NATIVE.store(
+      config.native_titlebar && caption_ready(config.hide_title_row),
+      Ordering::Release,
+   );
+   HIDE_ROW.store(config.hide_title_row, Ordering::Release);
    NO_MIN.store(config.no_min_size, Ordering::Release);
    SHADE.store(config.shade_alpha(), Ordering::Release);
    TRAY_ON.store(config.tray_icon, Ordering::Release);
@@ -711,11 +822,14 @@ unsafe extern "system" fn procedure(hwnd: isize, msg: u32, wparam: usize, lparam
          if hit != HTCLIENT {
             return hit;
          }
-         // GPUI's own edges and buttons sat where Windows' frame is now.
+         // GPUI's own edges and buttons sat where Windows' frame is now, and
+         // Discord's drag strip lies over the top of the content once its
+         // title row hides, where a drag would steal clicks.
          match forward() {
             HTLEFT..=HTBOTTOMRIGHT | HTSYSMENU | HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTHELP => {
                HTCLIENT
             },
+            HTCAPTION if HIDE_ROW.load(Ordering::Acquire) => HTCLIENT,
             hit => hit,
          }
       },
@@ -1291,8 +1405,10 @@ fn set_tray_icon() {
 pub fn status() -> String {
    let windows = windows();
    format!(
-      "strip {}, tray {}, windows {}, framed {}, glass {}, icon {:#x}",
+      "strip {}, title row {}, buttons {}, tray {}, windows {}, framed {}, glass {}, icon {:#x}",
       if strip_ready() { "hooked" } else { "not found" },
+      if ROW.get().is_some() { "hooked" } else { "not found" },
+      if CONTROLS.get().is_some() { "hooked" } else { "not found" },
       if NOTIFY.get().is_some() { "hooked" } else { "not found" },
       windows.len(),
       FRAMED.load(Ordering::Acquire),
