@@ -570,11 +570,11 @@ impl Default for UiState {
          tab:                 Tab::General,
          filter:              PluginFilter::All,
          filter_open:         false,
-         source:                                                  PluginSource::All,
-         source_open:                                             false,
-         author:                                                  None,
-         author_open:                                             false,
-         filters_loaded:                                          false,
+         source:              PluginSource::All,
+         source_open:         false,
+         author:              None,
+         author_open:         false,
+         filters_loaded:      false,
          catalog_filter:      None,
          catalog_filter_open: false,
          #[cfg(any(windows, target_os = "linux"))]
@@ -2787,8 +2787,8 @@ impl DesktopCompat {
    const fn tag(self) -> Option<&'static str> {
       match self {
          Self::Full => None,
-         Self::Partial => Some("Partial Desktop"),
-         Self::Unsupported => Some("Unsupported"),
+         Self::Partial => Some("Works with limits"),
+         Self::Unsupported => Some("Can't run here"),
       }
    }
 
@@ -2897,7 +2897,74 @@ fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
 mod tests {
    use std::collections::{BTreeMap, BTreeSet};
 
-   use super::matches_query;
+   use phoenix_runtime::{
+      Header,
+      PluginInfo,
+      PluginState,
+   };
+
+   use super::{
+      PluginFilter,
+      PluginSource,
+      authors_of,
+      has_author,
+      matches_query,
+   };
+
+   fn plugin(name: &str, author: Option<&str>, state: PluginState, bundled: bool) -> PluginInfo {
+      PluginInfo {
+         name: name.to_owned(),
+         state,
+         installed: !bundled,
+         bundled,
+         header: Header {
+            author: author.map(ToOwned::to_owned),
+            ..Header::default()
+         },
+         settings: Vec::new(),
+         permissions: Vec::new(),
+      }
+   }
+
+   #[test]
+   fn the_status_filter_keeps_only_what_it_names() {
+      let on = plugin("on", None, PluginState::On, true);
+      let off = plugin("off", None, PluginState::Off, true);
+      let failed = plugin("failed", None, PluginState::Failed("boom".to_owned()), true);
+      assert!(PluginFilter::All.keeps(&on) && PluginFilter::All.keeps(&off));
+      assert!(PluginFilter::Enabled.keeps(&on) && PluginFilter::Enabled.keeps(&failed));
+      assert!(!PluginFilter::Enabled.keeps(&off));
+      assert!(PluginFilter::Disabled.keeps(&off));
+      assert!(!PluginFilter::Disabled.keeps(&failed));
+   }
+
+   #[test]
+   fn the_source_filter_sorts_halocord_sunbird_and_the_rest() {
+      assert_eq!(PluginSource::of("hc-anything", false), PluginSource::HaloCord);
+      assert_eq!(PluginSource::of("built-in", true), PluginSource::Sunbird);
+      assert_eq!(PluginSource::of("added-by-hand", false), PluginSource::Other);
+      let hc = plugin("hc-thing", None, PluginState::On, false);
+      let own = plugin("own", None, PluginState::On, true);
+      assert!(PluginSource::HaloCord.keeps(&hc));
+      assert!(!PluginSource::HaloCord.keeps(&own));
+      assert!(PluginSource::Sunbird.keeps(&own));
+      assert!(PluginSource::All.keeps(&hc) && PluginSource::All.keeps(&own));
+   }
+
+   #[test]
+   fn authors_are_split_listed_once_and_matched_whole() {
+      let one = plugin("one", Some("DavidHiFi, Someone"), PluginState::On, true);
+      let two = plugin("two", Some("DavidHiFi"), PluginState::On, true);
+      let none = plugin("three", None, PluginState::On, true);
+      assert_eq!(
+         authors_of(&[one.clone(), two.clone(), none.clone()]),
+         ["DavidHiFi", "Someone", "Sunbird"]
+      );
+      assert!(has_author(&one, "Someone"));
+      assert!(has_author(&two, "DavidHiFi"));
+      assert!(!has_author(&two, "David"));
+      assert!(has_author(&none, "Sunbird"));
+   }
 
    #[test]
    fn staged_update_covers_only_the_same_release_and_plugin_contents() {

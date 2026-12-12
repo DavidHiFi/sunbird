@@ -112,7 +112,7 @@ fn hero(b: &Builder, all: &[PluginInfo]) -> RawDiv {
    actions = b.push_button(
       actions,
       "sunbird-header-reload",
-      "Reload All",
+      "Reload all",
       BtnVariant::Secondary,
       BtnSize::Medium,
       Action::ReloadAll,
@@ -120,7 +120,7 @@ fn hero(b: &Builder, all: &[PluginInfo]) -> RawDiv {
    actions = b.push_button(
       actions,
       "sunbird-header-devtools",
-      "DevTools",
+      "Developer tools",
       BtnVariant::Secondary,
       BtnSize::Medium,
       Action::OpenDevTools,
@@ -133,8 +133,8 @@ fn hero(b: &Builder, all: &[PluginInfo]) -> RawDiv {
    let mut shown = false;
    let failed = crate::health::snapshot().feature_failures().len();
    if failed > 0 {
-      let plural = if failed == 1 { "patch" } else { "patches" };
-      let label = format!("{failed} {plural} off on this Discord build");
+      let plural = if failed == 1 { "feature" } else { "features" };
+      let label = format!("{failed} {plural} off in this Discord version");
       if let Some(chip) = b.chip(&label, b.theme.danger, 0.16) {
          chips = b.push_div(chips, chip);
          shown = true;

@@ -195,12 +195,12 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
       if !desc.is_empty() {
          desc.push_str(" · ");
       }
-      desc.push_str("Error: ");
+      desc.push_str("Didn't load: ");
       desc.push_str(err);
    }
    let broken = plugin.state.is_on() && !crate::holds::missing(&plugin.name).is_empty();
    let badge = if broken {
-      b.chip("Broken on this Discord build", BROKEN, 0.14)
+      b.chip("Not working right now", BROKEN, 0.14)
    } else {
       b.compat_badge(DesktopCompat::of(&plugin.name, &plugin.header.platform))
    };

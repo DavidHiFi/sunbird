@@ -54,7 +54,13 @@ static READING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// page again once it is in.
 fn read_settings(name: &str) {
    let owned = name.to_owned();
-   let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+   {
+      let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+      // A second open while the first read runs waits on that one.
+      if !reading.insert(name.to_owned()) {
+         return;
+      }
+   }
    let started = phoenix_runtime::describe(name, move || {
       READING
          .lock()
@@ -62,8 +68,11 @@ fn read_settings(name: &str) {
          .remove(&owned);
       refresh(&owned);
    });
-   if started {
-      reading.insert(name.to_owned());
+   if !started {
+      READING
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(name);
    }
 }
 
@@ -199,12 +208,22 @@ fn page_button(
    }
 }
 
-/// A plugin's modal: what it is and reaches, its actions, and its settings
-/// while it is on.
+/// A plugin's modal: what it is and reaches, its actions, and its settings,
+/// on or off.
 fn page(name: &str) -> Option<PageModalSpec> {
    let plugin = phoenix_runtime::plugins()
       .into_iter()
       .find(|p| p.name == name)?;
+   let reading = READING
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .contains(name);
+   Some(page_of(&plugin, reading))
+}
+
+/// The page for `plugin`, whose settings are being read while it is off when
+/// `reading`.
+fn page_of(plugin: &phoenix_runtime::PluginInfo, reading: bool) -> PageModalSpec {
    let mut sections = Vec::new();
    if let Some(desc) = &plugin.header.description {
       sections.push(ModalSection::Text {
@@ -214,35 +233,41 @@ fn page(name: &str) -> Option<PageModalSpec> {
    }
    sections.push(ModalSection::Text {
       title: Some("About".to_owned()),
-      text:  about(&plugin),
+      text:  about(plugin),
    });
-   sections.push(ModalSection::Footer(page_actions(&plugin)));
+   sections.push(ModalSection::Footer(page_actions(plugin)));
    let on = plugin.state.is_on();
+   let supported = plugin.state.supported();
    if plugin.settings.is_empty() {
       if !on && plugin.header.has_settings {
-         let reading = READING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(name);
-         sections.push(ModalSection::Text {
-            title: Some("Settings".to_owned()),
-            text:  if reading {
+         let text = if supported {
+            if reading {
                "Loading settings…"
             } else {
                "These settings show once the plugin has been on."
             }
-            .to_owned(),
+         } else {
+            "This plugin can't run on this version of Sunbird."
+         };
+         sections.push(ModalSection::Text {
+            title: Some("Settings".to_owned()),
+            text:  text.to_owned(),
          });
       }
-      return Some(PageModalSpec {
+      return PageModalSpec {
          title: plugin.display_name(),
          sections,
-      });
+      };
    }
    if !on {
       sections.push(ModalSection::Text {
          title: None,
-         text:  "This plugin is off. Changes save now and apply when you turn it on.".to_owned(),
+         text:  if supported {
+            "This plugin is off. Changes save now and apply when you turn it on."
+         } else {
+            "This plugin can't run on this version of Sunbird. Its saved settings are below."
+         }
+         .to_owned(),
       });
    }
    for setting in &plugin.settings {
@@ -252,10 +277,10 @@ fn page(name: &str) -> Option<PageModalSpec> {
       }
       sections.push(setting_section(&plugin.name, setting));
    }
-   Some(PageModalSpec {
+   PageModalSpec {
       title: plugin.display_name(),
       sections,
-   })
+   }
 }
 
 /// What the plugin is, reaches, supports on desktop, and last failed with.
@@ -268,22 +293,22 @@ fn about(plugin: &phoenix_runtime::PluginInfo) -> String {
       (None, None) => {},
    }
    if plugin.permissions.is_empty() {
-      about.push("No permissions".to_owned());
+      about.push("Needs no special access".to_owned());
    } else {
       let labels = plugin
          .permissions
          .iter()
          .map(|permission| permission.label());
-      about.push(format!("Reaches {}", labels.collect::<Vec<_>>().join(", ")));
+      about.push(format!("Can use: {}", labels.collect::<Vec<_>>().join(", ")));
    }
    match DesktopCompat::of(&plugin.name, &plugin.header.platform) {
       DesktopCompat::Full => {},
-      DesktopCompat::Partial => about.push("Partial desktop support".to_owned()),
-      DesktopCompat::Unsupported => about.push("Unsupported on this platform".to_owned()),
+      DesktopCompat::Partial => about.push("Works with some limits on this device".to_owned()),
+      DesktopCompat::Unsupported => about.push("Can't run on this device".to_owned()),
    }
    let broken = crate::holds::missing(&plugin.name);
    if plugin.state.is_on() && !broken.is_empty() {
-      about.push(format!("Not working on this Discord build: {}", broken.join(", ")));
+      about.push(format!("Not working in this Discord version: {}", broken.join(", ")));
    }
    if let Some(err) = plugin.state.error() {
       about.push(format!("Error: {err}"));
@@ -540,5 +565,167 @@ fn select_section(
          refresh(&this.0);
       }),
       options,
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_runtime::{
+      Control,
+      Header,
+      PluginInfo,
+      PluginState,
+      Setting,
+   };
+
+   use super::*;
+
+   fn plugin(
+      name: &str,
+      state: PluginState,
+      settings: Vec<Setting>,
+      has_settings: bool,
+   ) -> PluginInfo {
+      PluginInfo {
+         name: name.to_owned(),
+         state,
+         installed: true,
+         bundled: true,
+         header: Header {
+            description: Some("What it does.".to_owned()),
+            author: Some("DavidHiFi".to_owned()),
+            has_settings,
+            ..Header::default()
+         },
+         settings,
+         permissions: Vec::new(),
+      }
+   }
+
+   fn switch(key: &str) -> Setting {
+      Setting {
+         key: key.to_owned(),
+         title: "A switch".to_owned(),
+         description: None,
+         control: Control::Switch(false),
+         multiline: false,
+      }
+   }
+
+   fn texts(spec: &PageModalSpec) -> Vec<String> {
+      spec.sections
+         .iter()
+         .filter_map(|section| match section {
+            ModalSection::Text { text, .. } => Some(text.clone()),
+            _ => None,
+         })
+         .collect()
+   }
+
+   fn switches(spec: &PageModalSpec) -> usize {
+      spec.sections
+         .iter()
+         .filter(|section| matches!(section, ModalSection::Switch { .. }))
+         .count()
+   }
+
+   #[test]
+   fn a_plugin_without_settings_shows_no_settings_section() {
+      let spec = page_of(&plugin("plain", PluginState::Off, Vec::new(), false), false);
+      assert_eq!(spec.title, "Plain");
+      assert!(texts(&spec).iter().all(|text| !text.contains("settings")));
+   }
+
+   #[test]
+   fn an_off_plugin_shows_its_settings_with_a_note() {
+      let spec = page_of(
+         &plugin("hc-thing", PluginState::Off, vec![switch("one")], true),
+         false,
+      );
+      assert_eq!(spec.title, "Thing");
+      assert_eq!(switches(&spec), 1);
+      assert!(
+         texts(&spec)
+            .iter()
+            .any(|text| text.contains("Changes save now"))
+      );
+   }
+
+   #[test]
+   fn an_on_plugin_shows_its_settings_without_the_note() {
+      let spec = page_of(
+         &plugin("hc-thing", PluginState::On, vec![switch("one")], true),
+         false,
+      );
+      assert_eq!(switches(&spec), 1);
+      assert!(
+         texts(&spec)
+            .iter()
+            .all(|text| !text.contains("Changes save now"))
+      );
+   }
+
+   #[test]
+   fn an_off_plugin_being_read_says_loading() {
+      let spec = page_of(
+         &plugin("hc-thing", PluginState::Off, Vec::new(), true),
+         true,
+      );
+      assert!(texts(&spec).iter().any(|text| text.contains("Loading")));
+   }
+
+   #[test]
+   fn a_failed_plugin_is_treated_as_on_and_shows_its_error() {
+      let spec = page_of(
+         &plugin(
+            "hc-thing",
+            PluginState::Failed("boom".to_owned()),
+            vec![switch("one")],
+            true,
+         ),
+         false,
+      );
+      assert_eq!(switches(&spec), 1);
+      assert!(texts(&spec).iter().any(|text| text.contains("boom")));
+   }
+
+   #[test]
+   fn an_unsupported_plugin_says_it_cannot_run() {
+      let spec = page_of(
+         &plugin(
+            "hc-thing",
+            PluginState::Unsupported { requested: false },
+            Vec::new(),
+            true,
+         ),
+         false,
+      );
+      assert!(texts(&spec).iter().any(|text| text.contains("can't run")));
+   }
+
+   #[test]
+   fn an_unsupported_plugin_with_settings_says_they_are_saved() {
+      let spec = page_of(
+         &plugin(
+            "hc-thing",
+            PluginState::Unsupported { requested: false },
+            vec![switch("one")],
+            true,
+         ),
+         false,
+      );
+      assert_eq!(switches(&spec), 1);
+      assert!(
+         texts(&spec)
+            .iter()
+            .any(|text| text.contains("saved settings"))
+      );
+   }
+
+   #[test]
+   fn the_page_is_titled_by_the_plugin_s_own_name() {
+      let mut info = plugin("hc-chat-gpt", PluginState::Off, Vec::new(), false);
+      info.header.display_name = Some("Chat GPT".to_owned());
+      assert_eq!(page_of(&info, false).title, "Chat GPT");
    }
 }
