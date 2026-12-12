@@ -320,6 +320,7 @@ impl Platform for Mobile {
          | Tweak::VolumeBoost
          | Tweak::AlwaysTrust
          | Tweak::OriginalImages
+         | Tweak::AdvancedPermissions
          | Tweak::GifQuality(_) => Err(UiRefusal::NotOnThisPlatform),
       }
    }

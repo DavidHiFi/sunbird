@@ -2,6 +2,8 @@
 //! every binary of its [`Family`], whatever the ISA.
 
 #[cfg(desktop_locators)]
+pub mod advanced_permissions;
+#[cfg(desktop_locators)]
 pub mod autocomplete;
 #[cfg(desktop_locators)]
 pub mod call_idle;
@@ -1122,6 +1124,27 @@ pub const LOCATORS: &[Locator] = &[
             let found = gif_quality::gif_quality(ix)?;
             Ok(format!(
                "media_format added at {}",
+               found
+                  .sites
+                  .iter()
+                  .map(|site| format!("{site:#x}"))
+                  .collect::<Vec<_>>()
+                  .join(", ")
+            ))
+         } else {
+            Ok("Windows x86-64 only".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "advanced permissions",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == (crate::index::Isa::X86_64 { win64: true }) {
+            let found = advanced_permissions::advanced_permissions(ix)?;
+            Ok(format!(
+               "view read at {}",
                found
                   .sites
                   .iter()

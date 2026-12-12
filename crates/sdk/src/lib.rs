@@ -194,6 +194,9 @@ names! {
       /// Chat images load at the size they were uploaded at instead of the size they are
       /// drawn at (Windows).
       OriginalImages = "original-images",
+      /// The channel permissions page opens in its advanced view until the user picks a
+      /// view with its toggle (Windows).
+      AdvancedPermissions = "advanced-permissions",
    }
 }
 
