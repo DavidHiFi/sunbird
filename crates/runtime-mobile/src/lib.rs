@@ -317,7 +317,8 @@ impl Platform for Mobile {
          | Tweak::CommandsInRuntime
          | Tweak::StreamerMode => Err(UiRefusal::NotOnThisPlatform),
          | Tweak::AppLinks
-         | Tweak::VolumeBoost => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::VolumeBoost
+         | Tweak::AlwaysTrust => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 
