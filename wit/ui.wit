@@ -447,6 +447,10 @@ interface ui {
    /// icon, when the plugin may load images from its host. Phones show the banner without it.
    notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
    copy: func(text: string);
+   /// Opens `url` through the OS: `https`, `http` (on a host the plugin may reach) and
+   /// `discord://`. On desktop also a `https://discord.com/channels/...` link, in Discord itself;
+   /// `spotify:`, `music:`, `itms:`, `tidal:` and `deezer:` links; and Steam's
+   /// `steam://store/<app id>` and `steam://openurl/https://...` (which needs that page's host).
    open-url: func(url: string) -> result<_, ui-error>;
 }
 

@@ -444,12 +444,59 @@ pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
    Some((name, bytes))
 }
 
+/// Whether `url` is one of the two Steam links that open a page.
+///
+/// They are `steam://openurl/` with an `https://` page, and
+/// `steam://store/<app id>`. Others, like `steam://run/<id>//<arguments>`, can
+/// hand arguments to a game and stay refused.
+#[must_use]
+pub fn steam_link(url: &str) -> bool {
+   let Some(rest) = url
+      .get(..8)
+      .filter(|start| start.eq_ignore_ascii_case("steam://"))
+      .map(|_| &url[8..])
+   else {
+      return false;
+   };
+   if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+      return false;
+   }
+   if let Some(page) = rest.strip_prefix("openurl/") {
+      return page.len() > "https://".len()
+         && page.get(..8).is_some_and(|start| start.eq_ignore_ascii_case("https://"));
+   }
+   rest.strip_prefix("store/").is_some_and(|id| {
+      let id = id.strip_suffix('/').unwrap_or(id);
+      !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit())
+   })
+}
+
+/// Music apps' own links (Spotify, Apple Music, TIDAL, Deezer), which the OS
+/// opens in the app that handles them. `phoenix_runtime::permissions` keeps
+/// the same list.
+const APP_SCHEMES: [&str; 5] = ["spotify:", "music:", "itms:", "tidal:", "deezer:"];
+
+/// Whether `url` is an app's own link: a [`steam_link`], or one of
+/// [`APP_SCHEMES`] then a resource with no spaces or control characters.
+#[must_use]
+pub fn app_link(url: &str) -> bool {
+   steam_link(url) || APP_SCHEMES.iter().any(|scheme| {
+      url.get(..scheme.len())
+         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+         && url.len() > scheme.len()
+   }) && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Opens `url` in the system's default browser / handler.
 pub fn open_url(url: &str) -> Result<(), Error> {
-   if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
+   if !url.starts_with("https://")
+      && !url.starts_with("http://")
+      && !url.starts_with("discord://")
+      && !app_link(url)
    {
       return Err(Error::Platform {
-         message: format!("refusing to open non-web URL: {url}"),
+         message: "refusing to open a link that is not http, https, discord:// or an app's own"
+            .to_owned(),
       });
    }
    Os::open(url)
@@ -581,6 +628,36 @@ mod tests {
    fn rejects_unsafe_url_schemes() {
       assert!(open_url("file:///C:/Windows/notepad.exe").is_err());
       assert!(open_url("javascript:alert(1)").is_err());
+   }
+
+   #[test]
+   fn music_app_links_count_only_with_a_resource() {
+      assert!(app_link("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+      assert!(app_link("Spotify:album:1"));
+      assert!(app_link("music://music.apple.com/us/album/1"));
+      assert!(app_link("itms://itunes.apple.com/album/1"));
+      assert!(app_link("tidal://track/1"));
+      assert!(app_link("deezer://www.deezer.com/track/1"));
+      assert!(!app_link("spotify:"));
+      assert!(!app_link("spotify:track:1 --help"));
+      assert!(!app_link("spotify:track:1\n"));
+      assert!(!app_link("itms-services://?action=download-manifest"));
+      assert!(!app_link("file:///etc/passwd"));
+   }
+
+   #[test]
+   fn steam_links_count_only_for_pages() {
+      assert!(app_link("steam://openurl/https://store.steampowered.com/app/620/Portal_2/"));
+      assert!(app_link("STEAM://store/620"));
+      assert!(app_link("steam://store/620/"));
+      assert!(!app_link("steam://openurl/http://example.com"));
+      assert!(!app_link("steam://openurl/https://"));
+      assert!(!app_link("steam://run/620//+exec evil"));
+      assert!(!app_link("steam://rungameid/620"));
+      assert!(!app_link("steam://store/620abc"));
+      assert!(!app_link("steam:store/620"));
+      assert!(!app_link("steam://openurl/https://a.example/ x"));
+      assert!(open_url("steam://run/620//-x").is_err());
    }
 
    #[test]

@@ -64,6 +64,7 @@ pub enum Hold {
    GifPaste,
    CommandsInRuntime,
    StreamerMode,
+   AppLinks,
 }
 
 struct Held {
@@ -101,6 +102,7 @@ impl Hold {
          Self::GifPaste => "GIF picker",
          Self::CommandsInRuntime => "command runner",
          Self::StreamerMode => "Streamer Mode",
+         Self::AppLinks => "app links",
       }
    }
 }
@@ -172,6 +174,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::StreamerMode => crate::streamer_mode::ready(),
       #[cfg(not(all(target_os = "linux", x86_desktop)))]
       Hold::StreamerMode => false,
+      Hold::AppLinks => true,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -251,6 +254,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::GifPaste
          | Hold::CommandsInRuntime
          | Hold::StreamerMode
+         | Hold::AppLinks
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls

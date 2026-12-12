@@ -183,6 +183,9 @@ names! {
       /// Streamer Mode stays on while held, and goes back to what it was after. Desktop on
       /// Linux x86-64.
       StreamerMode = "streamer-mode",
+      /// Changes nothing; taking it succeeds only where `open-url` takes music app and Steam
+      /// store links and opens `discord.com/channels` links in Discord.
+      AppLinks = "app-links",
    }
 }
 
