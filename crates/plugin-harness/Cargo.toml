@@ -27,5 +27,12 @@ name = "plugins"
 path = "tests/plugins/main.rs"
 test = false
 
+# Run with `cargo test -p plugin-harness --test many_plugins`, since it needs built plugins, a
+# stand-in and a Discord build's events.
+[[test]]
+name = "many_plugins"
+path = "tests/many_plugins.rs"
+test = false
+
 [lints]
 workspace = true

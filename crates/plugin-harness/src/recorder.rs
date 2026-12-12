@@ -108,6 +108,8 @@ struct State {
    tweaks:   Vec<(u64, Tweak)>,
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
+   /// The views the plugins keep hidden, by their type name.
+   views:    Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
    web:      Vec<(String, u16, Vec<u8>)>,
    /// The panel drawn above the account's own, when one is.
@@ -210,6 +212,7 @@ impl Recorder {
             looks:    Vec::new(),
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
+            views:    Vec::new(),
             web:      Vec::new(),
             panel:    None,
             page:     None,
@@ -614,6 +617,7 @@ impl Platform for Recorder {
          match holding {
             Holding::Tweak(held) => state.tweaks.retain(|(id, _)| *id != held),
             Holding::Hidden(held) => state.hidden.retain(|(id, _)| *id != held),
+            Holding::View(held) => state.views.retain(|(id, _)| *id != held),
          }
       });
    }
@@ -873,12 +877,19 @@ impl Platform for Recorder {
       if !self.asked("hide", format!("hide {plugin:?} {id:?}")) {
          return Err(UiRefusal::NotOnThisPlatform);
       }
+      let view = id.strip_prefix("view:").map(str::to_owned);
       let held = self.with(|state| {
          let held = state.next();
-         state.hidden.push((held, id.to_owned()));
+         match &view {
+            Some(view) => state.views.push((held, view.clone())),
+            None => state.hidden.push((held, id.to_owned())),
+         }
          held
       });
-      let holding = Holding::Hidden(held);
+      let holding = match view {
+         Some(_) => Holding::View(held),
+         None => Holding::Hidden(held),
+      };
       self.keep(format!("{holding:?}"));
       Ok(holding)
    }
