@@ -314,7 +314,8 @@ impl Platform for Mobile {
          | Tweak::NoAnimationTypingDots
          | Tweak::CtrlEnterSend
          | Tweak::GifPaste
-         | Tweak::CommandsInRuntime => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::CommandsInRuntime
+         | Tweak::StreamerMode => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 
