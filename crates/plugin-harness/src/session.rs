@@ -1,11 +1,11 @@
 //! One plugin started on the stand-in and the recording platform.
 
+#[cfg(unix)] use std::ffi::CString;
 use std::{
    collections::BTreeSet,
    env,
    ffi::{
       CStr,
-      CString,
       c_void,
    },
    fs,
@@ -116,10 +116,10 @@ impl Paths {
    }
 }
 
-/// The plugin a process started. The runtime starts once per process, so a
-/// process holds one.
+/// The plugins a process started. The runtime starts once per process, so a
+/// process holds one session.
 pub struct Session {
-   name:    String,
+   names:   Vec<String>,
    files:   PathBuf,
    receive: Receive,
    taken:   Taken,
@@ -128,6 +128,23 @@ pub struct Session {
 impl Session {
    /// Starts plugin `name` as `host`'s client and turns it on.
    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
+      Self::open(paths, host, vec![(name.to_owned(), plugin(paths, name)?)])
+   }
+
+   /// Starts `count` copies of plugin `name` at once, named `{name}-0`,
+   /// `{name}-1` and so on, and turns them all on. A count well past what a
+   /// client loads proves the runtime has no fixed plugin-count table.
+   pub fn start_many(paths: &Paths, host: Host, name: &str, count: usize) -> Result<Self, Error> {
+      let bytes = plugin(paths, name)?;
+      let bundled = (0..count)
+         .map(|at| (format!("{name}-{at}"), bytes.clone()))
+         .collect();
+      Self::open(paths, host, bundled)
+   }
+
+   /// Starts every plugin in `bundled`, each under its key's name, as `host`'s
+   /// client, and turns them all on.
+   fn open(paths: &Paths, host: Host, bundled: Vec<(String, Vec<u8>)>) -> Result<Self, Error> {
       let read = |path: &Path| {
          fs::read(path).map_err(|source| {
             Error::Io {
@@ -138,7 +155,6 @@ impl Session {
       };
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
       let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
-      let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
       let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
       let home = files.join("sunbird");
       // The runtime looks for the account's cache before it asks the platform.
@@ -161,46 +177,68 @@ impl Session {
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
       let registry = phoenix_runtime::hook_walked(&image, registry).map_err(start)?;
-      let bundled = vec![Plugin {
-         name: name.to_owned(),
-         code: Code::Wasm(bytes),
-      }];
-      phoenix_runtime::start_hooked(&RECORDER, image, registry, home, bundled)
-         .map_err(start)?;
+      let names = bundled
+         .iter()
+         .map(|(name, _)| name.clone())
+         .collect::<Vec<String>>();
+      let bundled = bundled
+         .into_iter()
+         .map(|(name, code)| {
+            Plugin {
+               name,
+               code: Code::Wasm(code),
+            }
+         })
+         .collect();
+      phoenix_runtime::start_hooked(&RECORDER, image, registry, home, bundled).map_err(start)?;
       let session = Self {
-         name: name.to_owned(),
+         names,
          files,
          receive,
          taken,
       };
       session.wait()?;
-      // A plugin that is off by default starts only once the user turns it on.
       session.turn(true)?;
       Ok(session)
    }
 
    #[must_use]
    pub fn name(&self) -> &str {
-      &self.name
+      self.names.first().map_or("", String::as_str)
    }
 
-   /// Waits until the plugin has run as far as it can without new input.
+   /// Waits until the plugins have run as far as they can without new input.
    pub fn wait(&self) -> Result<(), Error> {
       settle(SETTLE).then_some(()).ok_or(Error::Busy)
    }
 
-   /// Turns the plugin on or off as its switch in settings does.
+   /// Turns the plugins on or off as their switches in settings do.
    pub fn turn(&self, on: bool) -> Result<(), Error> {
-      phoenix_runtime::set_enabled(&self.name, on);
+      for name in &self.names {
+         phoenix_runtime::set_enabled(name, on);
+      }
       self.wait()
    }
 
+   /// The state of the session's plugins: the first that is not
+   /// [`PluginState::On`], worst first, or on when every one is.
    pub fn state(&self) -> Result<PluginState, Error> {
-      phoenix_runtime::plugins()
-         .into_iter()
-         .find(|plugin| plugin.name == self.name)
-         .map(|plugin| plugin.state)
-         .ok_or(Error::Unlisted)
+      let plugins = phoenix_runtime::plugins();
+      let mut worst: Option<PluginState> = None;
+      for name in &self.names {
+         let state = plugins
+            .iter()
+            .find(|plugin| plugin.name == *name)
+            .map(|plugin| plugin.state.clone())
+            .ok_or(Error::Unlisted)?;
+         if worst
+            .as_ref()
+            .is_none_or(|known| rank(&state) > rank(known))
+         {
+            worst = Some(state);
+         }
+      }
+      worst.ok_or(Error::Unlisted)
    }
 
    /// Hands Discord the gateway frame `frame`, `{"t": EVENT, "d": {...}}`.
@@ -254,18 +292,9 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
    let path = stand_in
       .canonicalize()
       .map_err(|err| failed(err.to_string()))?;
-   let name =
-      CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| failed(err.to_string()))?;
-   // SAFETY: `name` is a NUL-terminated path, and the library stays loaded.
-   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-   if handle.is_null() {
-      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
-      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
-      return Err(failed(message.into_owned()));
-   }
+   let library = Library::open(&path).map_err(failed)?;
    let symbol = |name: &CStr| {
-      // SAFETY: `handle` is a loaded library and `name` is NUL-terminated.
-      let symbol = unsafe { libc::dlsym(handle, name.as_ptr()) };
+      let symbol = library.symbol(name);
       (!symbol.is_null())
          .then_some(symbol)
          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))
@@ -297,4 +326,84 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
       })
       .collect();
    Ok((receive, taken, GatewayRegistry::from_entries(entries)))
+}
+
+/// The code of plugin `name` in `paths`' folder.
+fn plugin(paths: &Paths, name: &str) -> Result<Vec<u8>, Error> {
+   let path = paths.plugins.join(format!("{name}.wasm"));
+   fs::read(&path).map_err(|source| Error::Io { path, source })
+}
+
+/// How bad a state is, for a session of several plugins.
+const fn rank(state: &PluginState) -> u8 {
+   match state {
+      PluginState::On => 0,
+      PluginState::Unsupported { .. } => 1,
+      PluginState::Off => 2,
+      PluginState::Failed(_) => 3,
+   }
+}
+
+/// The stand-in, loaded for the life of the process.
+struct Library(*mut c_void);
+
+impl Library {
+   /// Loads the shared library at `path`.
+   #[cfg(unix)]
+   fn open(path: &Path) -> Result<Self, String> {
+      let name =
+         CString::new(path.as_os_str().as_encoded_bytes()).map_err(|err| err.to_string())?;
+      // SAFETY: `name` is a NUL-terminated path, and the library stays loaded.
+      let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+      if handle.is_null() {
+         // SAFETY: dlerror returns a NUL-terminated message after a failed
+         // dlopen.
+         let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
+         return Err(message.into_owned());
+      }
+      Ok(Self(handle))
+   }
+
+   /// Loads the shared library at `path`.
+   #[cfg(windows)]
+   fn open(path: &Path) -> Result<Self, String> {
+      use std::os::windows::ffi::OsStrExt as _;
+      let name = path
+         .as_os_str()
+         .encode_wide()
+         .chain(Some(0))
+         .collect::<Vec<u16>>();
+      // SAFETY: `name` is NUL-terminated, and the library stays loaded.
+      let handle = unsafe { kernel32::LoadLibraryW(name.as_ptr()) };
+      if handle.is_null() {
+         return Err(std::io::Error::last_os_error().to_string());
+      }
+      Ok(Self(handle))
+   }
+
+   /// The address of `name` in the library, null when it exports none.
+   fn symbol(&self, name: &CStr) -> *mut c_void {
+      #[cfg(unix)]
+      // SAFETY: the handle is a loaded library and `name` is NUL-terminated.
+      unsafe {
+         libc::dlsym(self.0, name.as_ptr())
+      }
+
+      #[cfg(windows)]
+      // SAFETY: the handle is a loaded module and `name` is NUL-terminated.
+      unsafe {
+         kernel32::GetProcAddress(self.0, name.as_ptr().cast())
+      }
+   }
+}
+
+#[cfg(windows)]
+mod kernel32 {
+   use std::ffi::c_void;
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      pub fn LoadLibraryW(name: *const u16) -> *mut c_void;
+      pub fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+   }
 }

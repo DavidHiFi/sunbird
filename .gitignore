@@ -39,6 +39,7 @@
 !crates/*/src/**/*.rs
 !crates/runtime-desktop/src/window/*.ico
 !crates/plugin-harness/tests/
+!crates/plugin-harness/tests/*.rs
 !crates/plugin-harness/tests/plugins/
 !crates/plugin-harness/tests/plugins/*.rs
 !crates/inject/testdata/
