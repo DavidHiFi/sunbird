@@ -396,6 +396,9 @@ interface ui {
 
    /// The channel open on screen, which composer and header buttons act on.
    current-place: func() -> place;
+   /// The name Discord shows for settings page `page`, like "Permissions", on
+   /// Desktop, or none before that page first drew.
+   settings-page-name: func(page: u8) -> option<string>;
    /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
    /// on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;

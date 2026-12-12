@@ -30,13 +30,17 @@
 
 use std::{
    cell::Cell,
+   collections::HashMap,
    ffi::{
       CStr,
       c_void,
    },
    ptr,
    sync::{
+      LazyLock,
+      Mutex,
       OnceLock,
+      PoisonError,
       atomic::{
          AtomicBool,
          AtomicU8,
@@ -1066,6 +1070,76 @@ pub fn refresh() {
    crate::modal::force_redraw();
 }
 
+/// Each settings page's name, as the page-name function gives it when the page
+/// draws.
+static NAMES: LazyLock<Mutex<HashMap<u8, String>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The name Discord shows for settings page `page`, once that page drew.
+pub fn page_name(page: u8) -> Option<String> {
+   NAMES.lock().ok()?.get(&page).cloned()
+}
+
+/// Reads `page`'s name into [`NAMES`], on the UI thread drawing it.
+fn remember_name(page: u8) {
+   if NAMES.lock().is_ok_and(|names| names.contains_key(&page)) {
+      return;
+   }
+   let Some(title) = TITLE.get() else {
+      return;
+   };
+   // The Text the page-name function builds, which `Untranslated` is laid out
+   // as: four words.
+   let mut text = [0usize; 4];
+   // SAFETY: runs on the GPUI thread the header calls the page-name function on,
+   // and the slot is as large as the Text it writes.
+   unsafe { (title.name)(text.as_mut_ptr().cast(), page) };
+   if let Some(name) = text_name(&text) {
+      NAMES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .insert(page, name);
+   }
+}
+
+/// The name in a page's Text: the text's pointer and length, then two words
+/// that mark it as the page-name function's own (`1` and `0` for the English
+/// text it falls back to).
+fn text_name(words: &[usize; 4]) -> Option<String> {
+   let &[text, len, one, zero] = words;
+   if text == 0 || len == 0 || len > 64 || one > 1 || zero != 0 {
+      return None;
+   }
+   // SAFETY: the page-name function returned a Text holding `len` bytes at
+   // `text`.
+   let bytes = unsafe { std::slice::from_raw_parts(text as *const u8, len) };
+   std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+/// The rows plugins draw at the top of settings page `page`.
+fn plugin_rows(page: u8) -> Vec<RawAnyElement> {
+   if !crate::members::SETTINGS.active() {
+      return Vec::new();
+   }
+   crate::members::SETTINGS
+      .lookup(u64::from(page))
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|item| {
+         let piece = gpui::Piece {
+            text:  item.text,
+            color: item.color,
+            icons: item.icons,
+         };
+         let mut row = gpui::h_row(4.0, false)?;
+         if !gpui::append_pieces((&raw mut row).cast(), &[piece], 0.0) {
+            return None;
+         }
+         gpui::div_any(row)
+      })
+      .collect()
+}
+
 unsafe extern "C" fn section_detour(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
@@ -1090,11 +1164,15 @@ unsafe extern "C" fn section_detour(
       // SAFETY: `app` is a live `&mut gpui::App` on the UI thread.
       unsafe { crate::mana_theme::flush_pending(app) };
    }
-   if !host_state.is_null() && !sret.is_null() {
+   let page = if host_state.is_null() || sret.is_null() {
+      None
+   } else {
       let offset = PAGE_OFFSET.load(Ordering::Acquire);
       // SAFETY: `host_state` is Discord's live `&mut HostState` for this render
       // call.
-      let page = unsafe { *host_state.cast::<u8>().add(offset) };
+      Some(unsafe { *host_state.cast::<u8>().add(offset) })
+   };
+   if let Some(page) = page {
       let show = match MODE.get().copied() {
          Some(Mode::Entry) => OPEN.load(Ordering::Acquire),
          Some(Mode::TakeOver) => page == phoenix_page(),
@@ -1107,10 +1185,42 @@ unsafe extern "C" fn section_detour(
             return sret;
          }
       }
+      remember_name(page);
    }
    let Some(orig) = ORIG_SECTION.get().copied() else {
       return sret;
    };
    // SAFETY: forwards all arguments verbatim to the original `host::section`.
-   unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) }
+   let out = unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) };
+   if let Some(page) = page {
+      let rows = plugin_rows(page);
+      if !rows.is_empty() {
+         // SAFETY: the section render just wrote a whole `AnyElement` to `sret`.
+         unsafe { crate::views::insert(sret, rows, Vec::new(), false) };
+      }
+   }
+   out
+}
+
+#[cfg(test)]
+mod tests {
+   use super::text_name;
+
+   #[test]
+   fn a_page_name_is_read_from_a_texts_pointer_and_length() {
+      let text = b"Permissions";
+      let words = [text.as_ptr() as usize, text.len(), 1, 0];
+      assert_eq!(text_name(&words).as_deref(), Some("Permissions"));
+      let heap = [text.as_ptr() as usize, text.len(), 0, 0];
+      assert_eq!(text_name(&heap).as_deref(), Some("Permissions"));
+   }
+
+   #[test]
+   fn words_that_are_not_a_page_text_are_left_alone() {
+      let text = b"Permissions";
+      assert_eq!(text_name(&[0, 3, 1, 0]), None);
+      assert_eq!(text_name(&[text.as_ptr() as usize, text.len(), 1, 5]), None);
+      assert_eq!(text_name(&[text.as_ptr() as usize, 65, 1, 0]), None);
+      assert_eq!(text_name(&[text.as_ptr() as usize, 0, 1, 0]), None);
+   }
 }

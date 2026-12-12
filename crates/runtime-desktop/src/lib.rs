@@ -1241,6 +1241,10 @@ impl Platform for Desktop {
       composer::input::text()
    }
 
+   fn settings_page_name(&self, page: u8) -> Option<String> {
+      settings::page_name(page)
+   }
+
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       double_click::set_wasm_active(on);
       Ok(())
@@ -1898,7 +1902,8 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart
-      | Decoration::ChannelEnd => {
+      | Decoration::ChannelEnd
+      | Decoration::SettingsPage => {
          if let Some(place) = members::Place::of(decoration) {
             place.decorations().redecorate(id);
          }

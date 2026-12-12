@@ -264,6 +264,23 @@ fn wrap(entry: usize, out: *mut RawAnyElement) {
       return;
    };
    // SAFETY: `out` holds the element the render entry just wrote.
+   unsafe { insert(out, before, after, hidden) };
+}
+
+/// Draws `before` first and `after` last around the element at `out`, into the
+/// view's own root when that is a `Div`, which keeps its place and size, else
+/// around it in a column, the view hidden when `hidden`.
+///
+/// # Safety
+///
+/// `out` holds a live `AnyElement`.
+pub unsafe fn insert(
+   out: *mut RawAnyElement,
+   before: Vec<RawAnyElement>,
+   after: Vec<RawAnyElement>,
+   hidden: bool,
+) {
+   // SAFETY: the caller's guarantee.
    if let Some(root) = unsafe { root_div(out) } {
       // SAFETY: `root` is the live `Div` behind that element.
       unsafe { fill(root, before, after, hidden) };
@@ -275,8 +292,8 @@ fn wrap(entry: usize, out: *mut RawAnyElement) {
    for mut row in before {
       gpui::push_any(&mut column, &mut row);
    }
-   // SAFETY: the original wrote a whole `AnyElement` to `out`, which moves
-   // into the column and comes back as the column's element.
+   // SAFETY: the caller's guarantee: `out` holds a whole `AnyElement`, which
+   // moves into the column and comes back as the column's element.
    let mut view = unsafe { ptr::read(out) };
    if hidden {
       view = hide(view);

@@ -77,6 +77,8 @@ pub enum Place {
    Headers,
    /// Before channel names in the channel list, keyed by channel id.
    Channels,
+   /// At the top of Discord's settings pages, keyed by page number.
+   Settings,
 }
 
 impl Place {
@@ -90,6 +92,7 @@ impl Place {
          },
          Self::Headers => crate::accessories::redraw(),
          Self::Channels => crate::channels::redraw_soon(),
+         Self::Settings => crate::settings::refresh(),
       }
    }
 
@@ -101,6 +104,7 @@ impl Place {
          Self::Channels => {
             &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
          },
+         Self::Settings => &[(Decoration::SettingsPage, Side::Start)],
       }
    }
 
@@ -110,6 +114,7 @@ impl Place {
          Decoration::MemberName => Some(Self::Members),
          Decoration::AuthorName => Some(Self::Headers),
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
+         Decoration::SettingsPage => Some(Self::Settings),
          Decoration::MessageContent
          | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
@@ -124,6 +129,7 @@ impl Place {
          Self::Members => &MEMBERS,
          Self::Headers => &HEADERS,
          Self::Channels => &CHANNELS,
+         Self::Settings => &SETTINGS,
       }
    }
 }
@@ -142,6 +148,7 @@ pub struct Decorations {
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
 pub static HEADERS: Decorations = Decorations::new(Place::Headers);
 pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
+pub static SETTINGS: Decorations = Decorations::new(Place::Settings);
 
 impl Decorations {
    const fn new(place: Place) -> Self {
@@ -232,6 +239,7 @@ impl Decorations {
             Place::Members => "sunbird-members",
             Place::Headers => "sunbird-headers",
             Place::Channels => "sunbird-channels",
+            Place::Settings => "sunbird-settings",
          };
          let _ = std::thread::Builder::new()
             .name(name.to_owned())
