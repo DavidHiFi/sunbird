@@ -176,6 +176,9 @@ names! {
       /// A GIF chosen in the picker goes into the message box as its link instead of being
       /// sent. Desktop.
       GifPaste = "gif-paste",
+      /// Changes nothing; taking it succeeds only where `open-url` takes music app and Steam
+      /// store links and opens `discord.com/channels` links in Discord.
+      AppLinks = "app-links",
    }
 }
 

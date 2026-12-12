@@ -313,7 +313,8 @@ impl Platform for Mobile {
          | Tweak::NoAnimationMessageFade
          | Tweak::NoAnimationTypingDots
          | Tweak::CtrlEnterSend
-         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::GifPaste
+         | Tweak::AppLinks => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 
