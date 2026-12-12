@@ -318,7 +318,8 @@ impl Platform for Mobile {
          | Tweak::StreamerMode => Err(UiRefusal::NotOnThisPlatform),
          | Tweak::AppLinks
          | Tweak::VolumeBoost
-         | Tweak::AlwaysTrust => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::AlwaysTrust
+         | Tweak::OriginalImages => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 

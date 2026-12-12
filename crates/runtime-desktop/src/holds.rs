@@ -67,6 +67,7 @@ pub enum Hold {
    AppLinks,
    VolumeBoost,
    AlwaysTrust,
+   OriginalImages,
 }
 
 struct Held {
@@ -107,6 +108,7 @@ impl Hold {
          Self::AppLinks => "app links",
          Self::VolumeBoost => "user volume",
          Self::AlwaysTrust => "link prompts",
+         Self::OriginalImages => "image size",
       }
    }
 }
@@ -184,6 +186,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::AlwaysTrust => crate::link_trust::ready(),
       #[cfg(not(all(windows, x86_desktop)))]
       Hold::AlwaysTrust => false,
+      #[cfg(all(windows, x86_desktop))]
+      Hold::OriginalImages => crate::image_size::ready(),
+      #[cfg(not(all(windows, x86_desktop)))]
+      Hold::OriginalImages => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -266,6 +272,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::AppLinks
          | Hold::VolumeBoost
          | Hold::AlwaysTrust
+         | Hold::OriginalImages
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls
@@ -320,6 +327,8 @@ fn apply(held: &[Held]) {
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
    #[cfg(all(windows, x86_desktop))]
    crate::link_trust::enable(held.iter().any(|entry| entry.hold == Hold::AlwaysTrust));
+   #[cfg(all(windows, x86_desktop))]
+   crate::image_size::enable(held.iter().any(|entry| entry.hold == Hold::OriginalImages));
    crate::user_volume::boost(held.iter().any(|entry| entry.hold == Hold::VolumeBoost));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
    composer::hide_rows(held.iter().filter_map(|entry| {
