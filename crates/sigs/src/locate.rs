@@ -101,6 +101,8 @@ pub mod user_link;
 #[cfg(desktop_locators)]
 pub mod user_panel;
 #[cfg(desktop_locators)]
+pub mod user_volume;
+#[cfg(desktop_locators)]
 pub mod video;
 #[cfg(desktop_locators)]
 pub mod views;
@@ -1493,6 +1495,24 @@ pub const LOCATORS: &[Locator] = &[
             found.create,
             hookable(ix, found.ctl)?,
             hookable(ix, found.encode_float)?
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "user volume",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = user_volume::user_volume(ix)?;
+         Ok(format!(
+            "menu {}, slider {} in {:#x}..{:#x}, get {}, set {}, connections {:x?}",
+            hookable(ix, found.menu)?,
+            hookable(ix, found.slider)?,
+            found.builder.0,
+            found.builder.1,
+            hookable(ix, found.get)?,
+            hookable(ix, found.set)?,
+            found.connections
          ))
       },
    },
