@@ -221,7 +221,13 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    }
    // A row whose start slot call didn't run leaves nothing for the next.
    LEADING.set(None);
-   if !CHANNELS.active() || item.is_null() || frame.is_null() {
+   let capture = {
+      #[cfg(windows)]
+      { crate::channel_sidebar_rows::capturing() }
+      #[cfg(not(windows))]
+      { false }
+   };
+   if (!CHANNELS.active() && !capture) || item.is_null() || frame.is_null() {
       return;
    }
    // SAFETY: the decoded slot holding the channel id is addressed from
@@ -234,6 +240,10 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    };
    if channel_id < MIN_SNOWFLAKE {
       return;
+   }
+   #[cfg(windows)]
+   if capture {
+      crate::channel_sidebar_rows::record(channel_id);
    }
    let Some(mut pieces) = pieces_for(channel_id) else {
       return;
