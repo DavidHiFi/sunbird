@@ -37,7 +37,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static COUNTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -51,6 +51,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::ProfileSection => 7,
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
+      Decoration::HomeButton => 10,
    }
 }
 
@@ -68,6 +69,7 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-start" => Decoration::ChannelStart,
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
+      "home-button" => Decoration::HomeButton,
       _ => return None,
    })
 }
@@ -211,5 +213,46 @@ impl From<ui::Glyph> for Glyph {
          color: glyph.color,
          uri: glyph.uri,
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      named,
+      slot,
+   };
+   use crate::Decoration;
+
+   #[test]
+   fn every_named_place_has_its_own_slot() {
+      let places = [
+         ("message-content", Decoration::MessageContent),
+         ("message-content-markup", Decoration::MessageContentMarkup),
+         ("message-header", Decoration::MessageHeader),
+         ("message-text", Decoration::MessageText),
+         ("member-name", Decoration::MemberName),
+         ("author-name", Decoration::AuthorName),
+         ("channel-start", Decoration::ChannelStart),
+         ("channel-end", Decoration::ChannelEnd),
+         ("server-tooltip", Decoration::ServerTooltip),
+         ("home-button", Decoration::HomeButton),
+      ];
+      let mut slots = places
+         .iter()
+         .map(|&(name, decoration)| {
+            assert_eq!(named(name), Some(decoration), "{name}");
+            slot(decoration)
+         })
+         .collect::<Vec<_>>();
+      slots.sort_unstable();
+      slots.dedup();
+      assert_eq!(slots.len(), places.len());
+      assert!(slots.iter().all(|&at| at < 11));
+   }
+
+   #[test]
+   fn an_unknown_name_is_refused() {
+      assert_eq!(named("no-such-place"), None);
    }
 }

@@ -1876,7 +1876,8 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MemberName
       | Decoration::AuthorName
       | Decoration::ChannelStart
-      | Decoration::ChannelEnd => {
+      | Decoration::ChannelEnd
+      | Decoration::HomeButton => {
          if let Some(place) = members::Place::of(decoration) {
             place.decorations().redecorate(id);
          }

@@ -206,6 +206,12 @@ pub fn invalidate() {
    crate::accessories::invalidate_discord_windows();
 }
 
+/// Redraws the list after something under Home changed its height.
+pub fn invalidate_decorations() {
+   REMEASURE.store(true, Ordering::Release);
+   invalidate();
+}
+
 extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: Rail::render receives the live Window on GPUI's UI thread.
@@ -267,7 +273,8 @@ fn decorate(sret: *mut RawAnyElement) {
    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
    let pills = buttons.iter().filter_map(pill).collect::<Vec<_>>();
    drop(buttons);
-   if pills.is_empty() {
+   let decorations = home_decorations();
+   if pills.is_empty() && decorations.is_none() {
       return;
    }
    let Some(mut column) = v_stack(GAP_PX) else {
@@ -288,7 +295,24 @@ fn decorate(sret: *mut RawAnyElement) {
    for pill in pills {
       column = push_div(column, pill);
    }
+   if let Some(row) = decorations {
+      column = push_div(column, row);
+   }
    write_any(column, sret);
+}
+
+/// What plugins drew for Home as one row, or none.
+fn home_decorations() -> Option<RawDiv> {
+   let items = crate::members::HOME.lookup(0)?;
+   let pieces = items
+      .iter()
+      .map(crate::accessories::RenderedAccessory::piece)
+      .collect::<Vec<_>>();
+   let mut row = h_row(4.0, false)?;
+   if !crate::gpui::append_pieces((&raw mut row).cast(), &pieces, 0.0) {
+      return None;
+   }
+   Some(row)
 }
 
 /// A button as wide as a server's icon, its icon and label small and centered
