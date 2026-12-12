@@ -72,6 +72,8 @@ mod observers;
 mod onboarding;
 mod os;
 mod pending_delete;
+#[cfg(any(x86_desktop, arm64_desktop))]
+mod place_watch;
 mod reactions;
 mod ready;
 mod recovery;
@@ -491,6 +493,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   feature("place_watch", place_watch::start);
    feature("builtin_commands", || builtins::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));

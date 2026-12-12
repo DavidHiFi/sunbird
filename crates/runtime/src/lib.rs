@@ -749,6 +749,14 @@ pub fn refresh_settings() {
    }
 }
 
+/// Tells plugins that export `place-handler` that the chat on screen is now
+/// `channel`'s.
+pub fn place_changed(channel: u64) {
+   if let Some(host) = crate::wasm::host() {
+      host.place_changed(channel);
+   }
+}
+
 pub fn toast(message: &str) {
    if let Some(platform) = platform() {
       platform.toast(message);

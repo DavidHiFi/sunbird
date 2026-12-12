@@ -500,6 +500,24 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "place-handler",
+         grant:   None,
+         methods: &["place_changed"],
+         items:   quote! {
+            /// The message box on screen moved to `place`'s channel. Told
+            /// once it has stayed there for a moment, at most once a second.
+            /// Desktop only.
+            async fn place_changed(_place: #imports::types::Place) {}
+         },
+         forward: quote! {
+            impl #handlers::place_handler::Guest for SunbirdExports {
+               async fn changed(place: #imports::types::Place) {
+                  <#ty as Plugin>::place_changed(place).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "commands-handler",
          grant:   None,
          methods: &["command"],
