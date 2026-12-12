@@ -521,6 +521,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
+   composer::buttons::read_layout(home);
    if X86_CODE {
       views::install(&ix);
    }
