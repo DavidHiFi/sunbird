@@ -1848,6 +1848,9 @@ declare namespace Phoenix {
     patchView?(name: string, patch: ViewPatch): ViewPatchHandle;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
+    /// The device clipboard's text. Needs `clipboard`. Desktop on Linux only for now; it waits up
+    /// to two seconds for the clipboard's owner, and rejects when there is no text.
+    paste?(): Promise<string>;
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
     /// anything else. Links off Discord need `http`. Desktop only for now.
     openUrl?(url: string): void;

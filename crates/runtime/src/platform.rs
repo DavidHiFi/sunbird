@@ -959,6 +959,11 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   /// The clipboard's text, for a plugin with the `clipboard` grant.
+   fn paste(&self) -> Result<String, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    fn open_url(&self, _url: &str) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }

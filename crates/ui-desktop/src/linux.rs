@@ -7,6 +7,7 @@ use std::{
    io::{
       BufRead as _,
       BufReader,
+      Read as _,
       Write as _,
    },
    path::PathBuf,
@@ -24,6 +25,10 @@ use std::{
       PoisonError,
    },
    thread,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use crate::{
@@ -262,6 +267,111 @@ fn pipe_to(mut command: Command, text: &str) -> bool {
    child.wait().is_ok_and(|status| status.success()) && written
 }
 
+/// Most text a paste returns.
+const MOST_PASTE: usize = 1 << 20;
+/// How long a paste may take in all, every clipboard tool it tries together,
+/// waiting on the clipboard's owner.
+const PASTE_WAIT: Duration = Duration::from_secs(2);
+
+/// Paste readers still running: one stays only while a tool's child keeps
+/// its stdout open after the whole group was killed. Past this many, pastes
+/// are refused rather than leave more threads behind.
+static READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MOST_READERS: usize = 4;
+
+/// One of [`READERS`], given back when dropped.
+struct Counted;
+
+impl Drop for Counted {
+   fn drop(&mut self) {
+      READERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+   }
+}
+
+/// Kills the process group `pgid` (the tool and any child it started).
+fn kill_group(pgid: u32) {
+   let _ = Command::new("kill")
+      .args(["-KILL", "--", &format!("-{pgid}")])
+      .stdin(Stdio::null())
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status();
+}
+
+/// What `command` prints when it succeeds with UTF-8 text of at most
+/// [`MOST_PASTE`] bytes before `deadline`. It runs in a process group of its
+/// own, killed whole (before it is reaped) at the deadline, so no child of it
+/// keeps the pipe, and its reader, open.
+fn read_from(mut command: Command, deadline: Instant) -> Option<String> {
+   use std::{
+      os::unix::process::CommandExt as _,
+      sync::atomic::Ordering,
+   };
+   if Instant::now() >= deadline {
+      return None;
+   }
+   if READERS
+      .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+         (count < MOST_READERS).then_some(count + 1)
+      })
+      .is_err()
+   {
+      return None;
+   }
+   let counted = Counted;
+   let Ok(mut child) = command
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null())
+      .process_group(0)
+      .spawn()
+   else {
+      return None;
+   };
+   let pgid = child.id();
+   let Some(out) = child.stdout.take() else {
+      kill_group(pgid);
+      let _ = child.wait();
+      return None;
+   };
+   // The reader answers through a channel waited on only until the deadline,
+   // and holds the count until it ends.
+   let (sent, read) = std::sync::mpsc::sync_channel(1);
+   let reader = thread::Builder::new()
+      .name("sunbird-paste".to_owned())
+      .spawn(move || {
+         let _counted = counted;
+         let mut bytes = Vec::new();
+         let _ = sent.send(
+            out.take(MOST_PASTE as u64 + 1)
+               .read_to_end(&mut bytes)
+               .map(|_| bytes),
+         );
+      });
+   let status = loop {
+      match child.try_wait() {
+         Ok(Some(status)) => break Some(status),
+         Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+         _ => break None,
+      }
+   };
+   if status.is_none() {
+      kill_group(pgid);
+      let _ = child.wait();
+   }
+   // A tool that ended by itself is reaped, so its group id may be free and is
+   // never signalled; a child it left holding the pipe keeps one counted reader.
+   reader.ok()?;
+   let bytes = read
+      .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+      .ok()?
+      .ok()?;
+   if !status?.success() || bytes.len() > MOST_PASTE {
+      return None;
+   }
+   String::from_utf8(bytes).ok()
+}
+
 /// Spawns `command` and waits for it on a background thread, so it never
 /// lingers as a zombie on Unix.
 fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
@@ -397,6 +507,30 @@ impl DesktopHost for Host {
       }
       Err(Error::Platform {
          message: "no clipboard tool worked (wl-copy, xclip, xsel)".to_owned(),
+      })
+   }
+
+   fn paste() -> Result<String, Error> {
+      let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
+      let mut tools = Vec::with_capacity(3);
+      if wayland {
+         let mut wl_paste = Command::new("wl-paste");
+         wl_paste.args(["--no-newline", "--type", "text"]);
+         tools.push(wl_paste);
+      }
+      let mut xclip = Command::new("xclip");
+      xclip.args(["-selection", "clipboard", "-o"]);
+      let mut xsel = Command::new("xsel");
+      xsel.args(["--clipboard", "--output"]);
+      tools.extend([xclip, xsel]);
+      let deadline = Instant::now() + PASTE_WAIT;
+      tools
+         .into_iter()
+         .find_map(|tool| read_from(tool, deadline))
+         .ok_or_else(|| {
+         Error::Platform {
+            message: "no clipboard tool gave text (wl-paste, xclip, xsel)".to_owned(),
+         }
       })
    }
 

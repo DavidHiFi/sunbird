@@ -35,7 +35,10 @@ use phoenix_runtime::{
       granted,
       restart_budget,
    },
-   permissions::url_host,
+   permissions::{
+      Permission,
+      url_host,
+   },
    store::{
       self,
       Cell,
@@ -2556,6 +2559,29 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| {
          phoenix_ui_desktop::copy(&text)
             .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
+      })?,
+   )?;
+   let paste_owner = plugin.to_owned();
+   ui.set(
+      "paste",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         if !granted(&ctx, &paste_owner)
+            .is_some_and(|permissions| permissions.allows(Permission::Clipboard))
+         {
+            return Err(Exception::throw_message(
+               &ctx,
+               "paste: add clipboard to the plugin's // @permissions line",
+            ));
+         }
+         // A promise, read on its own thread: the engine's thread may be Discord's UI thread.
+         in_background(&ctx, &paste_owner, || {
+            Settlement::Text(phoenix_ui_desktop::paste().map_err(|err| {
+               phoenix_runtime::discord::DiscordError::Command {
+                  name:    "paste".to_owned(),
+                  message: err.to_string(),
+               }
+            }))
+         })
       })?,
    )?;
    let link_owner = plugin.to_owned();

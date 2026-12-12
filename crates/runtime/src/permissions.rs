@@ -31,7 +31,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, voice, hooks, native"
+       discord-write, http, messages, voice, clipboard, hooks, native"
    )]
    Unknown(String),
 }
@@ -59,6 +59,9 @@ pub enum Permission {
    /// channel and how loud, per-person volume and mute on this device, and
    /// joining, leaving, muting and deafening.
    Voice,
+   /// Reading the device clipboard's text, which can hold anything the user
+   /// copied anywhere.
+   Clipboard,
    /// Host modules and the raw view tree. Implies the rest but `Native`.
    Hooks,
    /// `phoenix.native` and the plugin's own native library, which reaches
@@ -78,6 +81,7 @@ impl Permission {
          Self::Http => "Web requests",
          Self::Messages => "Messages",
          Self::Voice => "Voice",
+         Self::Clipboard => "Clipboard",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
       }
@@ -94,6 +98,7 @@ impl Permission {
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
          Self::Voice => "your calls: who talks, volumes, join, leave, mute",
+         Self::Clipboard => "read what you copied",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
       }
@@ -111,6 +116,7 @@ impl fmt::Display for Permission {
          Self::Http => "http",
          Self::Messages => "messages",
          Self::Voice => "voice",
+         Self::Clipboard => "clipboard",
          Self::Hooks => "hooks",
          Self::Native => "native",
       })
@@ -130,6 +136,7 @@ impl FromStr for Permission {
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
          "voice" => Ok(Self::Voice),
+         "clipboard" => Ok(Self::Clipboard),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),

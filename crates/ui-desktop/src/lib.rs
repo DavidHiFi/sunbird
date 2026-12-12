@@ -201,6 +201,11 @@ trait DesktopHost {
       Err(Error::Unsupported)
    }
 
+   /// The clipboard's text.
+   fn paste() -> Result<String, Error> {
+      Err(Error::Unsupported)
+   }
+
    /// Opens a URL or local path with the system handler. Callers have
    /// already checked the URL scheme.
    fn open(_target: &str) -> Result<(), Error> {
@@ -360,6 +365,12 @@ fn open_page(url: &str) {
 /// Copies `text` to the system clipboard.
 pub fn copy(text: &str) -> Result<(), Error> {
    Os::copy(text)
+}
+
+/// The system clipboard's text. Linux only for now; it waits up to a couple
+/// of seconds for the clipboard's owner, so call it off Discord's UI thread.
+pub fn paste() -> Result<String, Error> {
+   Os::paste()
 }
 
 /// What a native file picker asks for.

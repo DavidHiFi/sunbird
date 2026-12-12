@@ -1317,6 +1317,18 @@ impl Platform for Desktop {
       })
    }
 
+   fn paste(&self) -> Result<String, UiRefusal> {
+      phoenix_ui_desktop::paste().map_err(|err| {
+         match err {
+            phoenix_ui_desktop::Error::Unsupported => UiRefusal::NotOnThisPlatform,
+            phoenix_ui_desktop::Error::Platform { .. } => {
+               log::warn!("paste: {err}");
+               UiRefusal::Failed
+            },
+         }
+      })
+   }
+
    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
       phoenix_ui_desktop::open_url(url).map_err(|err| {
          log::warn!("open {url}: {err}");
