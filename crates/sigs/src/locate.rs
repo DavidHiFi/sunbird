@@ -1040,6 +1040,22 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "titlebar rows",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format != phoenix_hook::image::Format::Pe {
+            return Ok(titlebar::WINDOWS_ONLY.to_owned());
+         }
+         Ok(format!(
+            "strip {}, row {}, buttons {}",
+            hookable(ix, titlebar::strip(ix)?)?,
+            hookable(ix, titlebar::row(ix)?)?,
+            hookable(ix, titlebar::controls(ix)?)?
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "window decorations",
       families: DESKTOP,
       run:      |ix| {
