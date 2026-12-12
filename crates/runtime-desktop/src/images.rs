@@ -65,10 +65,10 @@ pub fn install(new: usize, takes_cx: bool) {
 
 /// Forgets every answer, so a changed set of rewriters is asked again.
 pub fn clear() {
-   if let Ok(mut cache) = CACHE.lock() {
-      if let Some(map) = cache.as_mut() {
-         map.clear();
-      }
+   if let Ok(mut cache) = CACHE.lock()
+      && let Some(map) = cache.as_mut()
+   {
+      map.clear();
    }
    crate::accessories::invalidate_discord_windows();
 }
