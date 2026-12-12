@@ -66,6 +66,7 @@ pub enum Hold {
    StreamerMode,
    AppLinks,
    VolumeBoost,
+   AlwaysTrust,
 }
 
 struct Held {
@@ -105,6 +106,7 @@ impl Hold {
          Self::StreamerMode => "Streamer Mode",
          Self::AppLinks => "app links",
          Self::VolumeBoost => "user volume",
+         Self::AlwaysTrust => "link prompts",
       }
    }
 }
@@ -178,6 +180,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::StreamerMode => false,
       Hold::AppLinks => true,
       Hold::VolumeBoost => crate::user_volume::ready(),
+      #[cfg(all(windows, x86_desktop))]
+      Hold::AlwaysTrust => crate::link_trust::ready(),
+      #[cfg(not(all(windows, x86_desktop)))]
+      Hold::AlwaysTrust => false,
       Hold::QuickReactions(_) => reactions::ready(),
       Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
@@ -259,6 +265,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::StreamerMode
          | Hold::AppLinks
          | Hold::VolumeBoost
+         | Hold::AlwaysTrust
          | Hold::StreamQuality
          | Hold::SuperReactions
          | Hold::HiddenCalls
@@ -311,6 +318,8 @@ fn apply(held: &[Held]) {
    crate::streamer_mode::hold(held.iter().any(|entry| entry.hold == Hold::StreamerMode));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
    super_reactions::enable(held.iter().any(|entry| entry.hold == Hold::SuperReactions));
+   #[cfg(all(windows, x86_desktop))]
+   crate::link_trust::enable(held.iter().any(|entry| entry.hold == Hold::AlwaysTrust));
    crate::user_volume::boost(held.iter().any(|entry| entry.hold == Hold::VolumeBoost));
    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
    composer::hide_rows(held.iter().filter_map(|entry| {

@@ -57,6 +57,8 @@ mod js;
 mod krisp;
 #[cfg(target_os = "linux")]
 mod linux_calls;
+#[cfg(all(windows, x86_desktop))]
+mod link_trust;
 mod links;
 mod located;
 mod looks;
@@ -556,6 +558,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("message_fade", || message_fade::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
    feature("typing_dots", || typing_dots::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("link_trust", || link_trust::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1107,6 +1111,7 @@ impl Platform for Desktop {
          Tweak::StreamerMode if cfg!(all(target_os = "linux", x86_desktop)) => Hold::StreamerMode,
          Tweak::AppLinks => Hold::AppLinks,
          Tweak::VolumeBoost => Hold::VolumeBoost,
+         Tweak::AlwaysTrust if cfg!(all(windows, x86_desktop)) => Hold::AlwaysTrust,
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },
@@ -1118,7 +1123,8 @@ impl Platform for Desktop {
          | Tweak::NoAnimationMessageFade
          | Tweak::NoAnimationTypingDots
          | Tweak::CtrlEnterSend
-         | Tweak::StreamerMode => {
+         | Tweak::StreamerMode
+         | Tweak::AlwaysTrust => {
             return Err(UiRefusal::NotOnThisPlatform);
          },
          Tweak::NoF1 => Hold::NoF1,

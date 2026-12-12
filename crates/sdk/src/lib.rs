@@ -188,6 +188,9 @@ names! {
       AppLinks = "app-links",
       /// The User Volume slider goes to 400%.
       VolumeBoost = "volume-boost",
+      /// Links open without the Leaving Discord prompt for untrusted domains and the
+      /// suspicious download prompt (Windows).
+      AlwaysTrust = "always-trust",
    }
 }
 

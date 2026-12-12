@@ -171,6 +171,9 @@ pub enum Tweak {
    /// The User Volume slider goes to 400%, past the 200% the media engine
    /// plays.
    VolumeBoost,
+   /// Links open without the Leaving Discord prompt for untrusted domains
+   /// and the suspicious download prompt. Windows only.
+   AlwaysTrust,
    /// The message hover bar shows this many quick reactions.
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
@@ -214,6 +217,7 @@ impl FromStr for Tweak {
          "streamer-mode" => Self::StreamerMode,
          "app-links" => Self::AppLinks,
          "volume-boost" => Self::VolumeBoost,
+         "always-trust" => Self::AlwaysTrust,
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
