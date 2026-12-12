@@ -3161,6 +3161,13 @@ impl ui::Host for Guest {
       self.add_decorator(tag, decoration, priority, String::new())
    }
 
+   fn add_image_rewrite(
+      &mut self,
+      tag: u32,
+   ) -> Result<Resource<crate::wasm::images::Rewrite>, ui::UiError> {
+      self.register_image_rewrite(tag)
+   }
+
    fn add_profile_section(
       &mut self,
       tag: u32,

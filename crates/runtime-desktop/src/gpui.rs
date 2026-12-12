@@ -2251,7 +2251,7 @@ struct ImgSymbols {
    style_box: usize,
 }
 
-type RawImg = Scratch<{ layout::IMG_CAP }>;
+pub(crate) type RawImg = Scratch<{ layout::IMG_CAP }>;
 type ImgNewFn = unsafe extern "C" fn(*mut RawImg, *const u8, usize) -> *mut RawImg;
 /// `img(out, ptr, len, cx)` on builds that pass it `&mut App`.
 type ImgNewCxFn = unsafe extern "C" fn(*mut RawImg, *const u8, usize, *mut c_void) -> *mut RawImg;
@@ -2313,6 +2313,7 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
       );
       return;
    }
+   crate::images::install(found.new, found.takes_cx);
    let entries = sret_wrap(found.new).and_then(|new| Ok((new, sret_wrap(found.into_any)?)));
    let (new, into_any) = match entries {
       Ok(entries) => entries,

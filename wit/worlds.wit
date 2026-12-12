@@ -84,6 +84,7 @@ world plugin {
    export settings-handler;
    export ui-handler;
    export menu-handler;
+   export image-handler;
    export commands-handler;
    export arguments-handler;
    export suggestions-handler;

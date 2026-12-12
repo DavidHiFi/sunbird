@@ -462,6 +462,26 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "image-handler",
+         grant:   None,
+         methods: &["image_rewrite"],
+         items:   quote! {
+            /// The URL to load in place of an image URL, or none to keep it.
+            fn image_rewrite(_tag: Tag, _url: &str) -> Option<String> {
+               None
+            }
+         },
+         forward: quote! {
+            impl #handlers::image_handler::Guest for SunbirdExports {
+               fn rewrite(tag: u32, url: String) -> Option<String> {
+                  Tag::try_from(tag)
+                     .ok()
+                     .and_then(|tag| <#ty as Plugin>::image_rewrite(tag, &url))
+               }
+            }
+         },
+      },
+      Handler {
          export:  "gif-handler",
          grant:   None,
          methods: &["gif_action"],

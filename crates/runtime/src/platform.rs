@@ -1176,6 +1176,10 @@ pub trait Platform: Sync {
 
    fn decorator_removed(&self, _decorator: &WasmDecorator) {}
 
+   /// A plugin's image URL rewriter came or went, so anything cached for them
+   /// is stale.
+   fn image_rewrites_changed(&self) {}
+
    /// Adds `tab` to profiles. Opening it reaches [`crate::wasm_tab_opened`].
    fn tab_added(&self, _tab: &WasmTab) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
