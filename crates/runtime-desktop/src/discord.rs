@@ -1720,6 +1720,43 @@ fn front_session(
    session_request(account, path, headers)
 }
 
+/// The URL and headers of a plugin's request to `path`, with the session of
+/// the signed-in account `user`, and never another's.
+fn account_session(
+   user: &str,
+   path: &str,
+   headers: Vec<(String, String)>,
+) -> Result<(String, Vec<(String, String)>), DiscordError> {
+   if !client_commands::clients_kept() {
+      return Err(DiscordError::NoSession);
+   }
+   // Only the account's login Discord still holds: one signed out never
+   // lends its credential.
+   let held = client_commands::signed_in_credentials_of(user);
+   if held.is_empty() {
+      return Err(DiscordError::NoSession);
+   }
+   let holds = |credential: &str| {
+      held
+         .iter()
+         .any(|own| own.as_slice() == credential.as_bytes())
+   };
+   session_request(Account::Holding(&holds), path, headers)
+}
+
+/// Sends `method path` as the signed-in account `user`, through Discord's API
+/// transport.
+pub fn send_as(
+   user: &str,
+   method: &str,
+   path: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
+   let (url, merged) = account_session(user, path, headers)?;
+   outgoing::send(method, &url, merged, body)
+}
+
 /// Sends `method path` as the account in front, through Discord's API transport.
 pub fn send(
    method: &str,

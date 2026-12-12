@@ -1606,13 +1606,25 @@ async fn api(
    path: String,
    body: Option<String>,
 ) -> Result<discord::Response, discord::RequestError> {
-   let body = body.map(|body| ("application/json".to_owned(), body.into_bytes()));
-   api_bytes(plugin, method, path, body).await
+   api_as(plugin, None, method, path, body).await
 }
 
-/// `api` with a body of any content type.
+/// [`api`] as the signed-in account `account`, or the one in front.
+async fn api_as(
+   plugin: &Arc<Shared>,
+   account: Option<u64>,
+   method: &'static str,
+   path: String,
+   body: Option<String>,
+) -> Result<discord::Response, discord::RequestError> {
+   let body = body.map(|body| ("application/json".to_owned(), body.into_bytes()));
+   api_bytes(plugin, account, method, path, body).await
+}
+
+/// [`api_as`] with a body of any content type.
 async fn api_bytes(
    plugin: &Arc<Shared>,
+   account: Option<u64>,
    method: &'static str,
    path: String,
    body: Option<(String, Vec<u8>)>,
@@ -1626,8 +1638,10 @@ async fn api_bytes(
          Some((kind, body)) => (vec![("Content-Type".to_owned(), kind)], body),
          None => (Vec::new(), Vec::new()),
       };
-      platform
-         .discord(method, &path, headers, body)
+      match account {
+         Some(account) => platform.discord_as(&account.to_string(), method, &path, headers, body),
+         None => platform.discord(method, &path, headers, body),
+      }
          .map_err(|err| {
             match err {
                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
@@ -1719,7 +1733,7 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
          .ok_or(discord::RequestError::BadPath)?;
       drop(files);
       let kind = format!("multipart/form-data; boundary={boundary}");
-      api_bytes(&owner(accessor), method, request.path, Some((kind, body))).await
+      api_bytes(&owner(accessor), None, method, request.path, Some((kind, body))).await
    }
 
    async fn command(
@@ -1730,6 +1744,33 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       let deadline = blocking(accessor).then(|| Instant::now() + HOOK_COMMAND_WAIT);
       off_thread(&owner(accessor), move || {
          let run = || crate::discord::command(&name, &args).map_err(|err| err.to_string());
+         deadline.map_or_else(run, |deadline| crate::discord::with_command_deadline(deadline, run))
+      })
+      .await
+      .ok_or("no thread")?
+   }
+
+   async fn send_as(
+      accessor: &Accessor<T, Self>,
+      account: u64,
+      request: discord_write::Write,
+   ) -> Result<discord::Response, discord::RequestError> {
+      let method = write_method(request.method);
+      api_as(&owner(accessor), Some(account), method, request.path, request.body).await
+   }
+
+   async fn command_as(
+      accessor: &Accessor<T, Self>,
+      account: u64,
+      name: String,
+      args: String,
+   ) -> Result<String, String> {
+      let deadline = blocking(accessor).then(|| Instant::now() + HOOK_COMMAND_WAIT);
+      off_thread(&owner(accessor), move || {
+         let run = || {
+            crate::discord::command_as(&account.to_string(), &name, &args)
+               .map_err(|err| err.to_string())
+         };
          deadline.map_or_else(run, |deadline| crate::discord::with_command_deadline(deadline, run))
       })
       .await

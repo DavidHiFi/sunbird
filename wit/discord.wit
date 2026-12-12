@@ -124,6 +124,12 @@ interface discord-write {
    /// Runs one of the client's own named commands, like `list_guilds`, with a JSON object of
    /// arguments, and returns its JSON result. Desktop only. Many act as the account.
    command: async func(name: string, args: string) -> result<string, string>;
+   /// `send` as the signed-in account `account` (a user id) instead of the one in front, and
+   /// never as another: `no-session-yet` when that account isn't signed in here. Desktop only.
+   send-as: async func(account: snowflake, request: write) -> result<response, request-error>;
+   /// `command` on the client of the signed-in account `account`, and never another's. Desktop
+   /// only.
+   command-as: async func(account: snowflake, name: string, args: string) -> result<string, string>;
    /// Opens Discord's own authorize screen for OAuth2 application `client-id` and returns the
    /// redirect URL (`redirect-uri?code=...`) once the user approves, within 10 minutes. The URL
    /// holds a credential.

@@ -98,11 +98,11 @@ static ORIG_GET: OnceLock<GetFn> = OnceLock::new();
 static ORIG_CLIENT_POLL: OnceLock<ClientPollFn> = OnceLock::new();
 /// The chat bar's client once it has drawn.
 static ON_SCREEN: AtomicUsize = AtomicUsize::new(0);
-/// Every client seen, each holding one strong count. Every signed-in account
-/// has its own.
+/// Every client seen, oldest first, each holding one strong count. Every
+/// signed-in account has its own, and a login signed out stays here (nothing
+/// is ever freed), so who is signed in is read from [`held_by_discord`] and
+/// the newest login of an account wins.
 static KEPT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-/// Desktop's main account and its client, matched by asking each.
-static MAIN: Mutex<Option<(String, usize)>> = Mutex::new(None);
 /// Each client's user, which never changes: a client is one account's login.
 static USERS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
@@ -116,6 +116,8 @@ pub enum Error {
    Timeout,
    /// The reply is not UTF-8.
    Reply,
+   /// No client is signed in as the account asked for.
+   NoAccount,
 }
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -261,15 +263,67 @@ const MAX_CREDENTIAL: usize = 0x400;
 /// after it. Nothing assumes where the pair sits, and a build that splits it
 /// pairs no credential, so plugin requests get no session rather than another
 /// account's.
+///
+/// Only the account's current login counts: its newest client Discord still
+/// holds, else (for the account in front, whose requests must keep working
+/// if Discord's own count can't be told) its newest client. A login signed
+/// out and replaced never lends its credential.
 pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
-   let Ok(user) = user.parse::<u64>() else {
-      return Vec::new();
-   };
    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
-   kept
-      .into_iter()
-      .flat_map(|arc| credentials_in(arc, user))
-      .collect()
+   front_login(&kept, user).map_or_else(Vec::new, |arc| credentials_of_client(arc, user))
+}
+
+/// The credentials of `user`'s login that Discord still holds, and none when
+/// that account has none signed in: for acting as a chosen account, where a
+/// login signed out must never be used.
+pub fn signed_in_credentials_of(user: &str) -> Vec<Vec<u8>> {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   signed_in_login(&kept, user).map_or_else(Vec::new, |arc| credentials_of_client(arc, user))
+}
+
+fn credentials_of_client(arc: usize, user: &str) -> Vec<Vec<u8>> {
+   user.parse::<u64>()
+      .map_or_else(|_| Vec::new(), |user| credentials_in(arc, user))
+}
+
+/// Whether Discord itself still holds the client `arc`: its strong count is
+/// above the one [`keep`] added. A login signed out is dropped by Discord, and
+/// only that count is left.
+fn held_by_discord(arc: usize) -> bool {
+   // SAFETY: `arc` is in `KEPT`, whose strong count keeps its `ArcInner`
+   // alive; the strong count is its first word.
+   let strong = unsafe { (*(arc as *const AtomicUsize)).load(Ordering::Acquire) };
+   held_beyond_ours(strong)
+}
+
+const fn held_beyond_ours(strong: usize) -> bool {
+   strong > 1
+}
+
+/// The newest client in `kept` signed in as `user` that Discord still holds.
+/// Clients Discord let go are never asked who they are.
+fn signed_in_login(kept: &[usize], user: &str) -> Option<usize> {
+   newest_of(kept, user, held_by_discord, user_of)
+}
+
+/// [`signed_in_login`], else the newest client in `kept` signed in as `user`.
+fn front_login(kept: &[usize], user: &str) -> Option<usize> {
+   signed_in_login(kept, user).or_else(|| newest_of(kept, user, |_| true, user_of))
+}
+
+/// The newest client in `kept` (oldest first) that passes `live` and that
+/// `user_of` names as `user`.
+fn newest_of(
+   kept: &[usize],
+   user: &str,
+   live: impl Fn(usize) -> bool,
+   user_of: impl Fn(usize) -> Option<String>,
+) -> Option<usize> {
+   kept.iter()
+      .rev()
+      .copied()
+      .filter(|&arc| live(arc))
+      .find(|&arc| user_of(arc).as_deref() == Some(user))
 }
 
 /// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds
@@ -317,25 +371,11 @@ fn shared_string(inner: usize) -> Option<Vec<u8>> {
    phoenix_hook::x86::read_memory(ptr, len).filter(|bytes| bytes.len() == len)
 }
 
-/// The client in `kept` signed in as Desktop's main account, cached until the
-/// main account changes.
+/// The client in `kept` of Desktop's main account's current login: never one
+/// cached from a login since signed out and signed in again.
 fn main_client(kept: &[usize]) -> Option<usize> {
    let main = phoenix_runtime::store::main_account(&phoenix_runtime::state()?.files_dir())?;
-   let cached = MAIN
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .filter(|(id, _)| *id == main)
-      .map(|&(_, arc)| arc);
-   if cached.is_some() {
-      return cached;
-   }
-   let arc = kept
-      .iter()
-      .copied()
-      .find(|&arc| user_of(arc).as_deref() == Some(main.as_str()))?;
-   *MAIN.lock().unwrap_or_else(PoisonError::into_inner) = Some((main, arc));
-   Some(arc)
+   front_login(kept, &main)
 }
 
 /// The user `arc` is signed in as, asked once per client.
@@ -413,7 +453,7 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
 /// client shows up, for up to [`CLIENT_WAIT`].
 pub fn run(request: &str) -> Result<String, Error> {
    let arc = wait_for_client().ok_or_else(unavailable)?;
-   let reply = run_on(arc, request)?;
+   let reply = run_on(arc, request, false)?;
    if let Some(channel) = reply_invalidation(request, &reply) {
       invalidate_reply(arc, channel);
    }
@@ -454,6 +494,18 @@ fn unavailable() -> Error {
 fn deadline_within(wait: Duration) -> Instant {
    let own = Instant::now() + wait;
    phoenix_runtime::discord::command_deadline().map_or(own, |deadline| deadline.min(own))
+}
+
+/// Runs `request` on the login of `user` Discord still holds, and never
+/// another account's or a login signed out.
+pub fn run_as(user: &str, request: &str) -> Result<String, Error> {
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   let arc = signed_in_login(&kept, user).ok_or(Error::NoAccount)?;
+   let reply = run_on(arc, request, true)?;
+   if let Some(channel) = reply_invalidation(request, &reply) {
+      invalidate_reply(arc, channel);
+   }
+   Ok(reply)
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -518,9 +570,14 @@ thread_local! {
 /// Runs `request` on `arc`: polled once in place on Discord's own threads,
 /// which never wait on its runtime, and on the UI thread's Reply; else on
 /// the command thread inside Discord's runtime, or refused without one.
-fn run_on(arc: usize, request: &str) -> Result<String, Error> {
+/// With `signed_in_only`, the login must still be held by Discord when the
+/// command starts, which the command thread checks again after any wait.
+fn run_on(arc: usize, request: &str, signed_in_only: bool) -> Result<String, Error> {
    let runner = *RUNNER.get().ok_or(Error::Unavailable)?;
    if IN_PLACE.get() || crate::discord::on_runtime_thread() {
+      if signed_in_only && !held_by_discord(arc) {
+         return Err(Error::NoAccount);
+      }
       return run_here(runner, arc, request);
    }
    let startup = deadline_within(STARTUP_WAIT).saturating_duration_since(Instant::now());
@@ -528,11 +585,16 @@ fn run_on(arc: usize, request: &str) -> Result<String, Error> {
       .then(worker)
       .flatten()
       .ok_or_else(unavailable)?;
-   run_there(thread, arc, request)
+   run_there(thread, arc, request, signed_in_only)
 }
 
 /// Hands `request` to the command thread and waits for its answer.
-fn run_there(thread: &Sender<Message>, arc: usize, request: &str) -> Result<String, Error> {
+fn run_there(
+   thread: &Sender<Message>,
+   arc: usize,
+   request: &str,
+   signed_in_only: bool,
+) -> Result<String, Error> {
    // One deadline for both sides: the command thread never starts a command
    // past it and drops one still running there. A plugin hook Discord's own
    // thread waits on gives its commands far less.
@@ -552,6 +614,7 @@ fn run_there(thread: &Sender<Message>, arc: usize, request: &str) -> Result<Stri
       .send(Message::Job(Box::new(Job {
          client: arc,
          request: request.to_owned(),
+         signed_in_only,
          reply,
          deadline,
          _slot: slot,
@@ -630,6 +693,9 @@ unsafe fn take_reply(polled: &RawPoll) -> Result<String, Error> {
 struct Job {
    client:   usize,
    request:  String,
+   /// Started only while Discord still holds the client (a login not signed
+   /// out meanwhile).
+   signed_in_only: bool,
    reply:    SyncSender<Result<String, Error>>,
    /// Past it the command is never started, and is dropped if it runs.
    deadline: Instant,
@@ -773,6 +839,7 @@ fn start(job: Job) -> Option<Flight> {
    let Job {
       client,
       request,
+      signed_in_only,
       reply,
       deadline,
       _slot: slot,
@@ -780,6 +847,11 @@ fn start(job: Job) -> Option<Flight> {
    // Its caller has given up, or is about to: never start it.
    if Instant::now() >= deadline {
       let _ = reply.send(Err(Error::Timeout));
+      return None;
+   }
+   // The account signed out while it waited: never run it on that login.
+   if signed_in_only && !held_by_discord(client) {
+      let _ = reply.send(Err(Error::NoAccount));
       return None;
    }
    let Some(&runner) = RUNNER.get() else {
@@ -879,6 +951,30 @@ mod tests {
       assert_eq!(credentials_in(arc, 43), vec![b"a-1".to_vec()]);
       assert_eq!(credentials_in(arc, 7), Vec::<Vec<u8>>::new());
       assert_eq!(credentials_in(arc, 1), Vec::<Vec<u8>>::new());
+   }
+
+   #[test]
+   fn an_account_acts_only_through_its_newest_login_discord_holds() {
+      // Logins oldest first: 1 and 3 are one account's, 1 signed out (Discord
+      // let go of it), 2 another account's.
+      let kept = [1, 2, 3];
+      let user = |arc: usize| Some(if arc == 2 { "b" } else { "a" }.to_owned());
+      let held = |live: &'static [usize]| move |arc: usize| live.contains(&arc);
+      assert_eq!(newest_of(&kept, "a", held(&[1, 2, 3]), user), Some(3));
+      assert_eq!(newest_of(&kept, "a", held(&[1, 2]), user), Some(1));
+      assert_eq!(newest_of(&kept, "a", held(&[2]), user), None);
+      assert_eq!(newest_of(&kept, "b", held(&[1, 3]), user), None);
+      assert_eq!(newest_of(&kept, "c", held(&[1, 2, 3]), user), None);
+      // A client Discord let go is never asked who it is.
+      let asked = std::cell::RefCell::new(Vec::new());
+      let asking = |arc: usize| {
+         asked.borrow_mut().push(arc);
+         user(arc)
+      };
+      assert_eq!(newest_of(&kept, "b", held(&[2]), asking), Some(2));
+      assert_eq!(*asked.borrow(), vec![2]);
+      assert!(!held_beyond_ours(1));
+      assert!(held_beyond_ours(2));
    }
 
    #[test]
