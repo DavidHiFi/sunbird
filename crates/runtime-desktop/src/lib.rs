@@ -54,6 +54,8 @@ mod icons;
 mod js;
 #[cfg(target_os = "macos")]
 mod krisp;
+#[cfg(target_os = "linux")]
+mod linux_calls;
 mod located;
 mod looks;
 pub mod mana_theme;
@@ -1342,8 +1344,15 @@ impl Platform for Desktop {
       channel: u64,
       message: Option<u64>,
    ) -> Result<(), UiRefusal> {
-      let link = navigate::link(guild, channel, message).ok_or(UiRefusal::Failed)?;
-      if navigate::open(link) { Ok(()) } else { Err(UiRefusal::Failed) }
+      // Linux: Discord's own commands open it in this window. A discord://
+      // link handed to a new process may reach another Discord client.
+      #[cfg(target_os = "linux")]
+      return if navigate::select(guild, channel, message) { Ok(()) } else { Err(UiRefusal::Failed) };
+      #[cfg(not(target_os = "linux"))]
+      {
+         let link = navigate::link(guild, channel, message).ok_or(UiRefusal::Failed)?;
+         if navigate::open(link) { Ok(()) } else { Err(UiRefusal::Failed) }
+      }
    }
 
    fn set_app_icon(&self, png: Option<&[u8]>) -> Result<(), UiRefusal> {
