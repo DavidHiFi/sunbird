@@ -319,7 +319,8 @@ impl Platform for Mobile {
          | Tweak::AppLinks
          | Tweak::VolumeBoost
          | Tweak::AlwaysTrust
-         | Tweak::OriginalImages => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::OriginalImages
+         | Tweak::GifQuality(_) => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 

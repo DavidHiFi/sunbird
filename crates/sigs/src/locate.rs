@@ -42,6 +42,8 @@ pub mod gif_menu;
 #[cfg(desktop_locators)]
 pub mod gif_picker;
 #[cfg(desktop_locators)]
+pub mod gif_quality;
+#[cfg(desktop_locators)]
 pub mod header;
 #[cfg(desktop_locators)]
 pub mod hosted;
@@ -1089,6 +1091,27 @@ pub const LOCATORS: &[Locator] = &[
                "trusted domain {}, suspicious download {}",
                hookable(ix, found.trusted_domain)?,
                hookable(ix, found.suspicious_download)?
+            ))
+         } else {
+            Ok("Windows x86-64 only".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "gif quality",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == (crate::index::Isa::X86_64 { win64: true }) {
+            let found = gif_quality::gif_quality(ix)?;
+            Ok(format!(
+               "media_format added at {}",
+               found
+                  .sites
+                  .iter()
+                  .map(|site| format!("{site:#x}"))
+                  .collect::<Vec<_>>()
+                  .join(", ")
             ))
          } else {
             Ok("Windows x86-64 only".to_owned())

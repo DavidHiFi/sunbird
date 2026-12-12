@@ -58,6 +58,8 @@ mod krisp;
 #[cfg(target_os = "linux")]
 mod linux_calls;
 #[cfg(all(windows, x86_desktop))]
+mod gif_quality;
+#[cfg(all(windows, x86_desktop))]
 mod image_size;
 #[cfg(all(windows, x86_desktop))]
 mod link_trust;
@@ -564,6 +566,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("link_trust", || link_trust::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
    feature("image_size", || image_size::install(&image, &ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("gif_quality", || gif_quality::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -1122,6 +1126,14 @@ impl Platform for Desktop {
          },
          Tweak::SoundVolume(percent) if percent <= 100 => Hold::SoundVolume(percent),
          Tweak::QuickReactions(_) | Tweak::SoundVolume(_) => return Err(UiRefusal::Failed),
+         #[cfg(all(windows, x86_desktop))]
+         Tweak::GifQuality(level) if (1..=gif_quality::MOST).contains(&level) => {
+            Hold::GifQuality(level)
+         },
+         #[cfg(all(windows, x86_desktop))]
+         Tweak::GifQuality(_) => return Err(UiRefusal::Failed),
+         #[cfg(not(all(windows, x86_desktop)))]
+         Tweak::GifQuality(_) => return Err(UiRefusal::NotOnThisPlatform),
          Tweak::NoHaptics
          | Tweak::WheelLineHeight
          | Tweak::NativeTitlebar

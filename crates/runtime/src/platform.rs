@@ -181,12 +181,16 @@ pub enum Tweak {
    QuickReactions(u8),
    /// Discord's own sounds play at this percentage of their volume.
    SoundVolume(u8),
+   /// The GIF picker asks Discord for smaller GIFs: Discord's `tiny` size at
+   /// level 1, `nano` at level 2. Windows only.
+   GifQuality(u8),
 }
 
 /// The name of [`Tweak::QuickReactions`] before its count, like
 /// `quick-reactions-5`.
 const QUICK_REACTIONS: &str = "quick-reactions-";
 const SOUND_VOLUME: &str = "sound-volume-";
+const GIF_QUALITY: &str = "gif-quality-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -225,6 +229,9 @@ impl FromStr for Tweak {
          _ => {
             if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
                return percent.parse().map(Self::SoundVolume).map_err(drop);
+            }
+            if let Some(level) = name.strip_prefix(GIF_QUALITY) {
+               return level.parse().map(Self::GifQuality).map_err(drop);
             }
             let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
             return count.parse().map(Self::QuickReactions).map_err(drop);
