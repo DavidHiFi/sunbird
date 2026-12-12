@@ -286,5 +286,8 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+      /// At the top of Discord's settings page, on Desktop. The id is the page's
+      /// number, which `platform::settings_page_name` names.
+      SettingsPage = "settings-page",
    }
 }

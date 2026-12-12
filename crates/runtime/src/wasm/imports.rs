@@ -3215,6 +3215,10 @@ impl ui::Host for Guest {
       place_here()
    }
 
+   fn settings_page_name(&mut self, page: u8) -> Option<String> {
+      crate::platform()?.settings_page_name(page)
+   }
+
    fn insert_composer(&mut self, text: String) -> Result<(), ui::UiError> {
       crate::platform()
          .ok_or(ui::UiError::NotOnThisPlatform)?

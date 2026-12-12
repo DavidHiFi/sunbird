@@ -265,6 +265,9 @@ pub enum Decoration {
    /// Under a message's content like [`Self::MessageContent`], its text
    /// taken as Discord markup in the message's server and channel.
    MessageContentMarkup,
+   /// At the top of Discord's settings page, by page number, which
+   /// [`crate::platform::Platform::settings_page_name`] names. Desktop only.
+   SettingsPage,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -991,6 +994,11 @@ pub trait Platform: Sync {
 
    /// The open channel's message box as it last drew.
    fn composer_text(&self) -> Option<ComposerText> {
+      None
+   }
+
+   /// The name Discord shows for settings page `page`, once that page drew.
+   fn settings_page_name(&self, _page: u8) -> Option<String> {
       None
    }
 

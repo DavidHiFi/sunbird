@@ -435,6 +435,7 @@ const fn api_name(place: Place) -> &'static str {
       Place::Members => "addMemberDecoration",
       Place::Headers => "addMessageHeaderDecoration",
       Place::Channels => "addChannelDecoration",
+      Place::Settings => "addSettingsPageDecoration",
    }
 }
 
