@@ -143,12 +143,18 @@ fn hook_all(image: &Image<'static>, found: &UserVolume) -> Option<()> {
    // SAFETY: as above, and the detour takes the setter's arguments.
    let set = unsafe { crate::hook::<SetFn>(image, found.set, set as *const () as usize, "set") }?;
    let _ = SET.set(set);
-   let [first, second] = found.connections[..] else {
-      log::warn!("user volume: {} media connections", found.connections.len());
-      return None;
-   };
-   hook_connection::<0>(image, first)?;
-   hook_connection::<1>(image, second)
+   // Windows Discord 2.0 builds have the helper's proxy alone.
+   match found.connections[..] {
+      [first, second] => {
+         hook_connection::<0>(image, first)?;
+         hook_connection::<1>(image, second)
+      },
+      [only] => hook_connection::<0>(image, only),
+      _ => {
+         log::warn!("user volume: {} media connections", found.connections.len());
+         None
+      },
+   }
 }
 
 fn hook_connection<const K: usize>(image: &Image<'static>, found: Connection) -> Option<()> {

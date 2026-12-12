@@ -37,6 +37,9 @@ const X86_MAX_REACH: usize = 3;
 /// Steps the menu may put between the getter's call and the wrapper's, like a
 /// `nop` or the argument's move.
 const WRAPPER_REACH: usize = 3;
+/// The amplitude-to-position wrapper's size at most: a thunk elsewhere, and
+/// 0x6e bytes on Windows Discord 2.0 builds, which inline its curve.
+const WRAPPER_MAX: usize = 0x80;
 /// `fmov s1, w8`, how the slider's outlined call passes its maximum.
 const FMOV_S1_W8: u32 = 0x1E27_0101;
 /// Instructions from an inline `fmov s1, w8` to the slider's call.
@@ -74,7 +77,9 @@ pub struct UserVolume {
    pub get:         usize,
    /// `set(store, _, user, amplitude)`, which caps, saves and sends it.
    pub set:         usize,
-   /// The in-process engine's connection, then the helper's proxy.
+   /// The in-process engine's connection, then the helper's proxy. Windows
+   /// Discord 2.0 builds link no engine into the main program, so there they
+   /// hold the proxy alone.
    pub connections: Vec<Connection>,
 }
 
@@ -241,7 +246,7 @@ fn getter(ix: &Index<'_>, menu: &Func<'_>) -> Found<usize> {
       let Ok(wrapper) = ix.func(wrapper) else {
          continue;
       };
-      if wrapper.size() > 0x40 {
+      if wrapper.size() > WRAPPER_MAX {
          continue;
       }
       let caps = wrapper
@@ -298,7 +303,10 @@ fn connections(ix: &Index<'_>) -> Found<Vec<Connection>> {
    }
    in_process.dedup();
    proxies.dedup();
-   let mut found = vec![crate::one("in-process media connection", &in_process)?];
+   let mut found = Vec::new();
+   if !in_process.is_empty() {
+      found.push(crate::one("in-process media connection", &in_process)?);
+   }
    found.push(crate::one("media connection proxy", &proxies)?);
    Ok(found)
 }
