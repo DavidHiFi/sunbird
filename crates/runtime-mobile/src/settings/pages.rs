@@ -6,20 +6,24 @@ use phoenix_runtime::{
 };
 use phoenix_ui_mobile::{
    Prop,
+   prop,
    templates,
 };
 use phoenix_wire::Value;
 
 use crate::settings::{
    Field,
+   ICON_CHECK,
    ICON_CONSOLE,
    ICON_FILE,
    ICON_PLUGIN,
    ICON_RELOAD,
+   ICON_THEMES,
    Press,
    cards::{
       BLURPLE,
       GREEN,
+      RED,
       badge,
       bar,
       card,
@@ -89,6 +93,7 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
          true,
       ),
       button_row("Install plugin", ICON_FILE, Some(Press::OpenInstall), true),
+      button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
       button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
    ]);
    std::iter::once(actions)
@@ -312,8 +317,10 @@ fn discord_item() -> Option<Tree> {
    None
 }
 
-/// The site's plugins, each with a switch that installs or uninstalls it.
-fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+/// The site's plugins, each with an Install button, or Uninstall once
+/// downloaded, under a switch that leaves out the ones already installed when
+/// `hide_installed`. One bundled in the APK cannot go.
+fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bool) -> Vec<Tree> {
    let listed = match phoenix_runtime::update::catalog() {
       Catalog::Unfetched | Catalog::Loading => {
          return vec![button_row(
@@ -333,29 +340,71 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
       },
       Catalog::Loaded(listed) => listed,
    };
-   listed
-      .iter()
-      .enumerate()
-      .map(|(index, plugin)| {
-         let present = plugins.iter().find(|other| other.name == plugin.name);
-         if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
-            return value_row(&plugin.name, "Unsupported");
-         }
-         let on = present.is_some_and(|other| other.installed || other.state.is_on());
-         let subtitle = plugin.warning.as_ref().map_or_else(
-            || plugin.description.clone(),
-            |warning| format!("{} \u{26A0} {warning}", plugin.description),
-         );
-         switch_row(
-            Some(ICON_PLUGIN),
-            &plugin.name,
-            Some(&subtitle),
-            on,
-            Press::Listed(index),
-            Press::Listed(index),
-         )
-      })
-      .collect()
+   let mut rows = vec![switch_row(
+      None,
+      "Hide installed plugins",
+      None,
+      hide_installed,
+      Press::ToggleHideInstalled,
+      Press::ToggleHideInstalled,
+   )];
+   // A row keeps its index in the catalog, which its press names it by.
+   rows.extend(listed.iter().enumerate().filter_map(|(index, plugin)| {
+      let present = plugins.iter().find(|other| other.name == plugin.name);
+      if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
+         return Some(value_row(&plugin.name, "Unsupported"));
+      }
+      if present.is_some() && hide_installed {
+         return None;
+      }
+      let subtitle = plugin.warning.as_ref().map_or_else(
+         || plugin.description.clone(),
+         |warning| format!("{} \u{26A0} {warning}", plugin.description),
+      );
+      let trailing = match present {
+         None if installing.contains(&plugin.name) => {
+            label("Installing...", 14.0, 600, Color::Muted.argb())
+         },
+         None => pill("Install", Press::Listed(index)),
+         Some(other) if other.installed => {
+            let mut button = pill("Uninstall", Press::Listed(index));
+            button.set(prop!("background"), Some(Value::I64(RED)));
+            button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
+            button
+         },
+         Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+      };
+      Some(listed_row(&plugin.name, &subtitle, trailing))
+   }));
+   if hide_installed && rows.len() == 1 {
+      rows.push(button_row(
+         "Every listed plugin is installed",
+         ICON_CHECK,
+         None,
+         false,
+      ));
+   }
+   rows
+}
+
+/// A switch row's layout with `trailing` in the switch's place.
+fn listed_row(title: &str, subtitle: &str, trailing: Tree) -> Tree {
+   let mut root = switch_row(
+      Some(ICON_PLUGIN),
+      title,
+      Some(subtitle),
+      false,
+      Press::Back,
+      Press::Back,
+   );
+   root.press = None;
+   root.set(Prop::ACCESSIBILITY_CHECKED, None);
+   root.set(Prop::ON, None);
+   root.set(Prop::ROLE, None);
+   if let Some(slot) = root.kids.first_mut().and_then(|row| row.kids.get_mut(2)) {
+      *slot = trailing;
+   }
+   root
 }
 
 fn debug_section() -> Tree {
@@ -387,9 +436,14 @@ fn debug_section() -> Tree {
    section("Debug", debug_rows)
 }
 
-pub fn install_sections(status: Option<&(String, i64)>, plugins: &[PluginInfo]) -> Vec<Tree> {
+pub fn install_sections(
+   status: Option<&(String, i64)>,
+   plugins: &[PluginInfo],
+   installing: &[String],
+   hide_installed: bool,
+) -> Vec<Tree> {
    let mut sections = vec![
-      section("From Sunbird", listed_rows(plugins)),
+      section("From Sunbird", listed_rows(plugins, installing, hide_installed)),
       section("From a URL", vec![text_field(
          Field::Install,
          Some(ICON_PLUGIN),

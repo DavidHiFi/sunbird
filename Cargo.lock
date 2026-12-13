@@ -1170,8 +1170,11 @@ dependencies = [
 name = "phoenix-inject"
 version = "0.8.1"
 dependencies = [
+ "brotli-decompressor",
  "crc32fast",
  "misstep",
+ "sha2 0.11.3",
+ "tar",
 ]
 
 [[package]]
@@ -1247,6 +1250,7 @@ dependencies = [
  "phoenix-hook",
  "phoenix-runtime",
  "phoenix-sigs",
+ "phoenix-themes",
  "phoenix-ui-mobile",
  "phoenix-wire",
  "rquickjs",
@@ -1349,6 +1353,7 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
+ "sha1_smol",
  "syn 3.0.10",
 ]
 
@@ -1711,6 +1716,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1761,6 +1772,7 @@ dependencies = [
  "misstep",
  "phoenix-hook",
  "phoenix-sigs",
+ "phoenix-themes",
 ]
 
 [[package]]

@@ -60,6 +60,12 @@ interface settings {
    /// `none` puts the default back. False when `key` isn't defined or `value` doesn't fit its
    /// kind: a switch takes a switch, a select one of its options, and text at most 64 KiB.
    set: func(key: string, value: value) -> bool;
+   /// Offers to restart Discord once the user leaves Sunbird's settings, for a change that
+   /// applies only after a restart. A plugin whose every change does declares `restart` instead.
+   request-restart: func();
+   /// Takes back this plugin's restart request, as when a setting is flipped back before the
+   /// user leaves.
+   cancel-restart: func();
 }
 
 interface settings-handler {

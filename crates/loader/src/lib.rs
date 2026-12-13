@@ -689,6 +689,7 @@ fn logging() {
    if log::set_logger(&Tee(Syslog)).is_ok() {
       log::set_max_level(log::LevelFilter::Info);
    }
+   std::panic::set_hook(Box::new(|info| log::error!("{info}")));
 }
 
 #[cfg(target_os = "android")]

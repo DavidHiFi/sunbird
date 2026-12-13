@@ -30,6 +30,9 @@ mod discord_pins;
 #[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "../../inject/src/distro.rs"]
+mod distro;
 mod edge_scroll;
 mod double_click;
 mod emoji;
@@ -129,6 +132,8 @@ mod channel;
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;
+#[cfg(any(x86_desktop, arm64_desktop))]
+mod voice_join;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 mod window;
 
@@ -566,6 +571,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sticker", || sticker::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("gif_paste", || gif_paste::install(&image, &ix));
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   feature("voice_join", || voice_join::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
@@ -1269,6 +1276,22 @@ impl Platform for Desktop {
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       double_click::set_wasm_active(on);
       Ok(())
+   }
+
+   fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      {
+         if on && !voice_join::ready() {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         }
+         voice_join::set_wasm_active(on);
+         Ok(())
+      }
+      #[cfg(not(any(x86_desktop, arm64_desktop)))]
+      {
+         let _ = on;
+         Err(UiRefusal::NotOnThisPlatform)
+      }
    }
 
    fn command_added(

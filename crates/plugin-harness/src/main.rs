@@ -24,7 +24,11 @@
 //! that is on started, and the client's answers fit those contracts. It only
 //! reads, and exits 1 when one of them does not hold. With `read-state` after
 //! the address it instead pings the account in a muted channel of its test
-//! server and checks that the client shows what the harness's Discord plays.
+//! server, as the bot whose token is in `SUNBIRD_PROBE_BOT`, and checks that
+//! the client shows what the harness's Discord plays. With `read-all
+//! <read-all.wasm>` it installs the built `plugins/read-all`, pings the same
+//! way and presses the plugin's server list button, which must clear the
+//! ping.
 //! With `canary <canary.wasm>` it installs the built `plugins/canary` for a
 //! moment and fails on a place the client refused it or when Discord drew
 //! none of its decorations, which needs a channel with messages on screen.
@@ -72,7 +76,8 @@ use plugin_harness::{
 
 const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
                      [plugin]\n       plugin-harness contract <command>\n       plugin-harness probe \
-                     <host:port> [read-state | canary <canary.wasm>]";
+                     <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm> | buttons]\n       \
+                     plugin-harness serve <host:port>\n       plugin-harness sign-in <data folder>";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
@@ -83,8 +88,22 @@ fn main() -> misstep::Result<ExitCode> {
       [probe, shell, rules] if probe == "probe" && rules == "read-state" => {
          live(shell, &Probe::ReadState)
       },
+      [probe, shell, buttons] if probe == "probe" && buttons == "buttons" => {
+         live(shell, &Probe::Buttons)
+      },
+      [probe, shell, plugin, wasm] if probe == "probe" && plugin == "read-all" => {
+         live(shell, &Probe::ReadAll(fs::read(wasm).with_context(|| wasm.clone())?))
+      },
       [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
          live(shell, &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?))
+      },
+      [serve, address] if serve == "serve" => {
+         plugin_harness::serve(address).with_context(|| address.clone())?;
+         Ok(ExitCode::SUCCESS)
+      },
+      [account, data] if account == "sign-in" => {
+         plugin_harness::sign_in(Path::new(data)).with_context(|| data.clone())?;
+         Ok(ExitCode::SUCCESS)
       },
       [_, _, plugins, host] => every(&args, Path::new(plugins), host),
       [stand_in, events, plugins, host, name] => {
@@ -124,18 +143,25 @@ fn check(command: &str) -> misstep::Result<ExitCode> {
 enum Probe {
    Shapes,
    ReadState,
+   /// With the built read-all plugin.
+   ReadAll(Vec<u8>),
    /// With the built canary plugin.
    Canary(Vec<u8>),
+   /// Only on the harness's account, since the presses act as it.
+   Buttons,
 }
 
 /// Probes the client whose debug shell is at `shell`.
 fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
    let token = env::var("SUNBIRD_DEBUG_TOKEN").context("SUNBIRD_DEBUG_TOKEN is not set")?;
    let token = token.trim();
+   let bot = || env::var("SUNBIRD_PROBE_BOT").context("SUNBIRD_PROBE_BOT is not set");
    let report = match probe {
       Probe::Shapes => plugin_harness::probe(shell, token)?,
-      Probe::ReadState => plugin_harness::read_state(shell, token)?,
+      Probe::ReadState => plugin_harness::read_state(shell, token, bot()?.trim())?,
+      Probe::ReadAll(wasm) => plugin_harness::read_all(shell, token, bot()?.trim(), wasm)?,
       Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
+      Probe::Buttons => plugin_harness::buttons(shell, token)?,
    };
    for note in &report.notes {
       println!("note  {note}");

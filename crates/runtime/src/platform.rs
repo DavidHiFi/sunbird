@@ -11,6 +11,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 use rquickjs::{
    Ctx,
    Object,
@@ -41,7 +45,8 @@ use crate::{
 };
 
 /// Where a wasm plugin's button goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum MountSlot {
    ComposerActions,
    /// The account row at the foot of the channel list, ahead of Mute.
@@ -1148,6 +1153,12 @@ pub trait Platform: Sync {
 
    /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Turns voice channel join interception on or off. On, each user-initiated
+   /// join reaches [`crate::wasm_voice_join`].
+   fn voice_joins(&self, _on: bool) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

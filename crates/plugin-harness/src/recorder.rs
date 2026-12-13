@@ -749,6 +749,14 @@ impl Platform for Recorder {
       Ok(())
    }
 
+   fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
+      if !self.asked("voice_joins", format!("voice_joins {on:?}")) {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      self.set("voice joins".to_owned(), on);
+      Ok(())
+   }
+
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
       if !self.asked("themes", "themes".to_owned()) {
          return Err(LookError::NotOnThisPlatform);

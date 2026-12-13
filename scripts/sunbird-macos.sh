@@ -17,7 +17,9 @@
 # Running this again with --channel stable is how a prerelease that won't
 # start goes back.
 #
-# SUNBIRD_SITE points it at a local server for testing.
+# SUNBIRD_SITE points it at a local server for testing. SUNBIRD_APP names
+# the existing Sunbird.app a --launcher-only refresh rewrites, for when
+# both install locations exist.
 #
 # Phoenix is signed with the hardened runtime, which ignores
 # DYLD_INSERT_LIBRARIES and refuses libraries Discord did not sign. The copy is
@@ -49,15 +51,36 @@ case $channel in
       ;;
 esac
 # /Applications is writable by admin accounts only. A refresh keeps Sunbird.app
-# where it is.
-if [ -n "$launcher_only" ] && [ -d /Applications/Sunbird.app ]; then
-   app=/Applications/Sunbird.app
-elif [ -n "$launcher_only" ] && [ -d "$HOME/Applications/Sunbird.app" ]; then
-   app="$HOME/Applications/Sunbird.app"
-elif [ -w /Applications ]; then
-   app=/Applications/Sunbird.app
-else
-   app="$HOME/Applications/Sunbird.app"
+# where it is, or where SUNBIRD_APP names when both locations exist.
+app=
+if [ -n "$launcher_only" ] && [ -n "${SUNBIRD_APP:-}" ]; then
+   # An explicit destination fails closed: never rewrite a different
+   # bundle than the one the caller selected and checked.
+   case $SUNBIRD_APP in
+      /Applications/Sunbird.app | "$HOME"/Applications/Sunbird.app)
+         if [ -d "$SUNBIRD_APP" ]; then
+            app=$SUNBIRD_APP
+         else
+            echo "Sunbird.app is gone from $SUNBIRD_APP; not refreshing another bundle." >&2
+            exit 1
+         fi
+         ;;
+      *)
+         echo "SUNBIRD_APP must name /Applications/Sunbird.app or ~/Applications/Sunbird.app, not $SUNBIRD_APP" >&2
+         exit 1
+         ;;
+   esac
+fi
+if [ -z "$app" ]; then
+   if [ -n "$launcher_only" ] && [ -d /Applications/Sunbird.app ]; then
+      app=/Applications/Sunbird.app
+   elif [ -n "$launcher_only" ] && [ -d "$HOME/Applications/Sunbird.app" ]; then
+      app="$HOME/Applications/Sunbird.app"
+   elif [ -w /Applications ]; then
+      app=/Applications/Sunbird.app
+   else
+      app="$HOME/Applications/Sunbird.app"
+   fi
 fi
 
 if [ "${1:-}" = --uninstall ]; then
@@ -328,7 +351,7 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
    tmp=\$(mktemp "\$home/installer.XXXXXX")
    if fetch --max-time 30 -o "\$tmp" "\$base/plugins/sunbird-macos.sh" &&
       [ "\$(head -c 9 "\$tmp")" = '#!/bin/sh' ] && [ "\$(crc32 "\$tmp")" = "\$crc" ] &&
-      SUNBIRD_SITE=\$site sh "\$tmp" --launcher-only "\$discord" >/dev/null 2>&1; then
+      SUNBIRD_SITE=\$site SUNBIRD_APP=\$app sh "\$tmp" --launcher-only "\$discord" >/dev/null 2>&1; then
       rm -f "\$tmp"
       exec env SUNBIRD_SELF_UPDATED=1 "\$app/Contents/MacOS/sunbird" "\$@"
    fi

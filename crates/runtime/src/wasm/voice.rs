@@ -674,7 +674,7 @@ fn deliver(target: Due, levels: &[Level]) {
    target.session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          let _busy = busy;
-         match exports.voice.as_ref() {
+         match exports.voice_full.as_ref() {
             Some(handler) => handler.call_on_levels(accessor, tag, levels).await,
             None => Ok(()),
          }
