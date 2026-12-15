@@ -10,13 +10,16 @@
 //! command runner only earns an unknown-variant error, which is why this
 //! hook intercepts the request here instead.
 //!
-//! Dispatching the op is not landed yet. What is still missing is the op
-//! runner: the function Discord calls to hand an op to the voice engine,
-//! the layout of the op value it takes, and the thread it must be called
-//! from. Until those are located in the binary this refuses every request
-//! with [`Error::Unavailable`] rather than guessing at a call that could
-//! crash Discord or share the wrong screen silently. Callers see that as a
-//! command that is not up yet, so they fall back to starting the stream
+//! Dispatching the op is not landed yet. The op value is known:
+//! SetVideoSource is `ConnectionRequest` variant tag 32 (`0x20`),
+//! niche-encoded as `0x8000_0000_0000_0020`, and it is dispatched through the
+//! media connection trait object (12 slots after `set_user_volume`), whose
+//! method the engine thread executes. What is still missing is the static
+//! slot address and the thread that owns the handle, so this refuses every
+//! request with [`Error::Unavailable`] rather than guessing at a call that
+//! could crash Discord or share the wrong screen silently. The evidence is
+//! with the op locator in `phoenix_sigs::locate::stream`. Callers see that as
+//! a command that is not up yet, so they fall back to starting the stream
 //! with no source set (the primary screen) and retry on the next press.
 
 use serde::Deserialize;

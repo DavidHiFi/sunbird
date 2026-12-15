@@ -220,6 +220,33 @@ fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
 /// runner's call and the op value's layout) is the remaining piece, so this
 /// is deliberately not registered in the checks table until a runtime hook
 /// uses it: a check nobody runs would claim more than is proven.
+///
+/// What is known about the value, read from Discord 2.0.101321's
+/// DiscordDevelopment.exe (image base 0x140000000, RVAs below):
+///
+/// - SetVideoSource is `ConnectionRequest` variant tag 32 (`0x20`). The
+///   variant registry stores `(group, name, tag)` triples of `&str` + `u64`
+///   in `.rdata`: the triple at RVA 0x161a48e8 holds the name
+///   `set_video_source` (RVA 0x161a48d8, 16 bytes) and tag 32 at RVA
+///   0x161a4908. `crate::locate::user_volume::variant_tags` reads the same
+///   layout (tag at the name slot + `2 * pointer_width`) and gets 14, 20 and
+///   25 for `connect_user`, `set_user_volume` and `set_user_source_gain`.
+/// - The tag word is niche-encoded as `0x8000_0000_0000_0000 | tag` (the
+///   niche bit `user_volume` documents), so SetVideoSource's is
+///   `0x8000_0000_0000_0020`.
+/// - The Debug/name match at RVA 0xcf48d80 flips that bit (`btc`) and jumps
+///   through RVA 0x161bf840; index 32 lands on RVA 0xcf49747, which loads
+///   `SetVideoSource id kind`. The same table's arms hold the three
+///   variants above at indexes 14, 20 and 25, so index equals tag.
+/// - The payload behind the tag is `id` (a Rust `String`) and `kind` (a
+///   tagged value and a trailing byte); the field offsets and `kind`'s
+///   values are not pinned yet.
+/// - Dispatch is a media connection trait object whose slots follow the
+///   variant tags: SetVideoSource is `set_user_volume`'s slot + 12 slots
+///   (or `set_user_source_gain`'s + 7), and the engine thread that owns the
+///   connection executes it. Trait object slots live in a runtime vtable, so
+///   no static address is proven for the call, nor which thread owns the
+///   handle; those are what a hook needs before it may call it.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VideoSourceOp {
    /// The `SetVideoSource id kind` op table entry.
