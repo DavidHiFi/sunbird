@@ -2470,6 +2470,12 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
    image_sized(source, gpui_px(width), gpui_px(height), gpui_px(radius))
 }
 
+/// [`image_any`] with its sizes given in px at 100% zoom, so the image
+/// follows Discord's zoom like the text beside it ([`zoomed`]).
+pub fn image_zoomed(source: &str, width: f32, height: f32, radius: f32) -> Option<RawAnyElement> {
+   image_sized(source, zoomed(width), zoomed(height), zoomed(radius))
+}
+
 /// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
 fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;

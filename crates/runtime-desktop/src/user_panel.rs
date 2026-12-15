@@ -41,7 +41,7 @@ use crate::{
       gpui_rems,
       zoomed,
       h_row,
-      image_any,
+      image_zoomed,
       push_any,
       push_div,
       raw_div,
@@ -439,14 +439,14 @@ fn heading(panel: &Panel) -> Option<RawDiv> {
    };
    let mut row = h_row(IMAGE_GAP_PX, false)?;
    style_div(&mut row, |s| s.length(s.at.size[0], W_FULL));
-   if let Some(mut image) = image_any(url, TEXT_PX, TEXT_PX, 0.0) {
+   if let Some(mut image) = image_zoomed(url, TEXT_PX, TEXT_PX, 0.0) {
       let mut frame = raw_div()?;
       style_div(&mut frame, |s| {
          s.length(s.at.size[0], zoomed(TEXT_PX));
          s.length(s.at.size[1], zoomed(TEXT_PX));
          s.float(s.at.flex_shrink, 0.0);
          s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-         s.lengths(&s.at.corner_radii, gpui_px(IMAGE_RADIUS_PX));
+         s.lengths(&s.at.corner_radii, zoomed(IMAGE_RADIUS_PX));
       });
       push_any(&mut frame, &mut image);
       row = push_div(row, frame);

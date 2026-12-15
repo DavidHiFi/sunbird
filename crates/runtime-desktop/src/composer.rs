@@ -177,6 +177,7 @@ pub mod buttons {
          style_div,
          svg_any,
          write_any,
+         zoomed,
       },
       js,
       modal,
@@ -701,8 +702,8 @@ pub mod buttons {
       } else {
          let mut label = raw_div()?;
          style_div(&mut label, |s| {
-            s.length(s.at.font_size, gpui_px(13.0));
-            s.length(s.at.line_height, gpui_px(18.0));
+            s.length(s.at.font_size, zoomed(13.0));
+            s.length(s.at.line_height, zoomed(18.0));
             s.hsla(s.at.text_color, color);
          });
          let mut text = str_to_any(&button.label)?;
