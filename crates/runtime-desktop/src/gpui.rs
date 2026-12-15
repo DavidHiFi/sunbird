@@ -1699,16 +1699,103 @@ pub fn hover_style(div: &mut RawDiv, id: &str, f: impl FnOnce(&Style)) -> bool {
       if !slot.read_unaligned().is_null() {
          return false;
       }
-      let hover = (sym.alloc_or_oom)(8, sym.layout.style.bytes);
-      if let Some(init) = init {
-         init(hover);
-      } else if let Some(unset) = unset {
-         std::ptr::copy_nonoverlapping(unset.as_ptr(), hover, unset.len());
-      }
+      let hover = fresh_refinement(sym, init, unset);
       f(&Style { ptr: hover, at: &sym.layout.style });
       slot.write_unaligned(hover);
    }
    true
+}
+
+/// A new unset `StyleRefinement` on Discord's heap, which the `Div` whose
+/// slot takes it owns and drops.
+///
+/// # Safety
+///
+/// `init` or `unset` builds a `StyleRefinement` of `style.bytes` bytes.
+#[cfg(x86_desktop)]
+unsafe fn fresh_refinement(
+   sym: &GpuiSymbols,
+   init: Option<StyleDefaultFn>,
+   unset: Option<&[u8]>,
+) -> *mut u8 {
+   // SAFETY: Discord's allocator, sized and aligned for a `StyleRefinement`,
+   // which `init` or the unset copy fills.
+   unsafe {
+      let style = (sym.alloc_or_oom)(8, sym.layout.style.bytes);
+      if let Some(init) = init {
+         init(style);
+      } else if let Some(unset) = unset {
+         std::ptr::copy_nonoverlapping(unset.as_ptr(), style, unset.len());
+      }
+      style
+   }
+}
+
+/// Where a built `Div` keeps its styles: its boxed base `StyleRefinement`,
+/// and the `Interactivity` that holds its hover style. Both stay put while
+/// the `Div` moves on into its parent, so [`restyle`] can style it after the
+/// render that built it has set everything else.
+#[cfg(x86_desktop)]
+#[derive(Clone, Copy)]
+pub struct Styled {
+   base:  *mut u8,
+   inter: *mut u8,
+}
+
+/// The [`Styled`] of the `Div` at `div`.
+///
+/// # Safety
+///
+/// `div` is a live `Div`.
+#[cfg(x86_desktop)]
+pub unsafe fn styled(div: *mut RawDiv) -> Option<Styled> {
+   let sym = SYMBOLS.get()?;
+   // SAFETY: the caller's live `Div`, which `div_style_mut` takes and which
+   // holds its `Interactivity` pointer at the decoded offset.
+   unsafe {
+      let inter = (*div)
+         .as_ptr()
+         .add(sym.layout.div.interactivity)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      let base = (sym.div_style_mut)(div);
+      (!inter.is_null() && !base.is_null()).then_some(Styled { base, inter })
+   }
+}
+
+/// Styles a `Div` noted by [`styled`] through `base`, and its hover style
+/// through `hover`, made when the `Div` has none.
+///
+/// # Safety
+///
+/// The `Div` behind `styled` is still alive, not dropped, and no one else
+/// touches it during the call.
+#[cfg(x86_desktop)]
+pub unsafe fn restyle(styled: Styled, base: impl FnOnce(&Style), hover: impl FnOnce(&Style)) {
+   let Some(sym) = SYMBOLS.get() else { return };
+   base(&Style {
+      ptr: styled.base,
+      at:  &sym.layout.style,
+   });
+   let Some((slot, init)) = sym.hover_style else { return };
+   let unset = if init.is_some() { None } else { unset_refinement() };
+   if init.is_none() && unset.is_none() {
+      return;
+   }
+   // SAFETY: the caller's live `Interactivity`, with the hover slot the
+   // locator bounded inside it, which owns a fresh box written there.
+   unsafe {
+      let slot = styled.inter.add(slot).cast::<*mut u8>();
+      let mut hover_box = slot.read_unaligned();
+      if hover_box.is_null() {
+         hover_box = fresh_refinement(sym, init, unset);
+         slot.write_unaligned(hover_box);
+      }
+      hover(&Style {
+         ptr: hover_box,
+         at:  &sym.layout.style,
+      });
+   }
 }
 
 pub fn v_stack(gap_px: f32) -> Option<RawDiv> {

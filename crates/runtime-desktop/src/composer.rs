@@ -448,6 +448,8 @@ pub mod buttons {
          // SAFETY: `out` holds the div `Div::id` just returned.
          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
       }
+      #[cfg(x86_desktop)]
+      crate::voice_panel::note(id, out);
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]

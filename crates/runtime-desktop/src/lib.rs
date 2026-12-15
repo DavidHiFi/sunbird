@@ -127,6 +127,8 @@ mod toolbar;
 mod typing_dots;
 mod user_link;
 mod user_panel;
+#[cfg(x86_desktop)]
+mod voice_panel;
 mod user_volume;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
@@ -550,6 +552,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("voice_panel", || voice_panel::install(&image, &ix, home));
    composer::buttons::read_layout(home);
    if X86_CODE {
       views::install(&ix);
