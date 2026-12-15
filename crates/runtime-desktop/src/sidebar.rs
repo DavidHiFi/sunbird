@@ -41,6 +41,9 @@ type CoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 
 /// The server rail's right border, which the column's width leaves out.
 const RAIL_BORDER: f32 = 1.0;
+/// The last real sidebar width the getter answered (the rail, its border and
+/// the channel column), so the user panel can size itself to the column.
+static LAST_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 static COLLAPSED: AtomicBool = AtomicBool::new(false);
 static WIDTH: OnceLock<WidthFn> = OnceLock::new();
@@ -200,6 +203,28 @@ pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }
 
+/// The server rail's width, for laying the user panel out inside the channel
+/// column instead of under both columns. Zero before the rail is located.
+pub fn rail_width() -> f32 {
+   RAIL
+      .get()
+      // SAFETY: the rail width reads only Discord's density setting.
+      .map_or(0.0, |rail| unsafe { rail() })
+}
+
+/// The rail and its border: how far right the channel column starts.
+pub fn inset() -> f32 {
+   let rail = rail_width();
+   if rail > 0.0 { rail + RAIL_BORDER } else { 0.0 }
+}
+
+/// The sidebar's last measured width at 100% zoom, the rail and its border
+/// included. None before layout has measured it.
+pub fn sidebar_width() -> Option<f32> {
+   let width = f32::from_bits(LAST_WIDTH.load(Ordering::Acquire));
+   (width >= 1.0).then_some(width)
+}
+
 unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32 {
    if COLLAPSED.load(Ordering::Acquire)
       && LAYOUT.get()
@@ -210,7 +235,9 @@ unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32
    }
    let width = *WIDTH.wait();
    // SAFETY: forwards the getter's own arguments.
-   unsafe { width(root, cx) }
+   let width = unsafe { width(root, cx) };
+   LAST_WIDTH.store(width.to_bits(), Ordering::Release);
+   width
 }
 
 unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f32 {

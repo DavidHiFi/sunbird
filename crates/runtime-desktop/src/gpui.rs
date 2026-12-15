@@ -1148,6 +1148,19 @@ impl Style {
       self.put(field, value);
    }
 
+   /// The pixels of a length field set to [`gpui_px`], None when it is unset
+   /// or any other kind of length.
+   pub fn px(&self, field: usize) -> Option<f32> {
+      if field + size_of::<u64>() > self.at.bytes {
+         return None;
+      }
+      // SAFETY: as in `put`, and the read is inside the refinement.
+      let raw = unsafe { self.ptr.add(field).cast::<u64>().read_unaligned() };
+      #[expect(clippy::cast_possible_truncation, reason = "the low half is the tag, the high half the f32")]
+      let (tag, bits) = (raw as u32, (raw >> 32) as u32);
+      (tag == 0).then(|| f32::from_bits(bits))
+   }
+
    pub fn lengths(&self, fields: &[usize], value: u64) {
       for &field in fields {
          self.length(field, value);
