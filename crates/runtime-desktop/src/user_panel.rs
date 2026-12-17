@@ -8,7 +8,8 @@
 //! spacer per panel first in it. The account area's background is a later
 //! child that paints over the whole stack, so the panels themselves go in at
 //! the render's last call, which wraps the finished stack: [`wrap_detour`]
-//! appends them there, laid over their spacers.
+//! appends them there, laid over their spacers. It also puts the account
+//! buttons' row in the finished stack, right before the account row.
 
 use std::{
    cell::{
@@ -44,6 +45,7 @@ use crate::{
       zoomed,
       h_row,
       image_any,
+      insert_child,
       push_any,
       push_div,
       raw_div,
@@ -152,6 +154,9 @@ const IMAGE_RADIUS_PX: f32 = 4.0;
 const PAD_PX: f32 = 8.0;
 /// The account buttons' row wraps: `FlexWrap::Wrap`.
 const FLEX_WRAP: u8 = 1;
+/// The stack's last children, which the account buttons go before: the account
+/// row, then the element the render adds after it.
+const AFTER_BUTTONS: usize = 2;
 /// The room the Quest bar takes at the top of the stack, from its card on
 /// screen: its padding around the icon and two text lines.
 const QUEST_PX: f32 = 72.0;
@@ -167,6 +172,7 @@ type QuestFn =
 static QUEST_ORIG: OnceLock<QuestFn> = OnceLock::new();
 static QUEST_OUTSIDE: std::sync::Once = std::sync::Once::new();
 static FIT_TOLD: std::sync::Once = std::sync::Once::new();
+static ABOVE_TOLD: std::sync::Once = std::sync::Once::new();
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
@@ -349,6 +355,16 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
          } else {
             fit_column(&mut div)
          };
+         // First, while the account row is still next to last.
+         if crate::composer::buttons::above()
+            && let Some(buttons) =
+               panic::catch_unwind(AssertUnwindSafe(account_buttons)).unwrap_or_default()
+         {
+            let placed = insert_child(&mut div, buttons, AFTER_BUTTONS);
+            ABOVE_TOLD.call_once(|| {
+               log::info!("user panel: account buttons above the account row: {placed}");
+            });
+         }
          let quest = quest_holder(pad);
          if quest.is_none() {
             QUEST_SEEN.set(false);
@@ -516,16 +532,11 @@ pub fn join(stack: *mut RawDiv) {
       }
       let count = cards.len();
       drop(panels);
-      let above = crate::composer::buttons::above();
-      if above && let Some((card, spacer)) = account_card(top).zip(account_spacer()) {
-         room.push(spacer);
-         cards.push(card);
-      }
       if room.is_empty() {
          return;
       }
       TOLD.call_once(|| {
-         log::info!("user panel: drew {count} panels, account buttons above: {above}");
+         log::info!("user panel: drew {count} panels");
       });
       // SAFETY: `stack` holds the div `Div::id` just returned, and gets back
       // the div it becomes.
@@ -547,49 +558,22 @@ fn spacer(px: f32) -> Option<RawDiv> {
    Some(spacer)
 }
 
-/// The account buttons' row, laid over the last spacer, right above the
-/// account row, set off by a line like the panels. The row wraps onto as
-/// many rows as the column takes, and takes the height that gives it, which
-/// [`account_spacer`] matches.
-fn account_card(top: f32) -> Option<RawDiv> {
-   let row = crate::composer::buttons::account_row()?;
-   let line = mana_theme::color_to_hsla(mana_theme::sunbird_palette().border, None);
-   let mut card = account_frame(row)?;
-   style_div(&mut card, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], zoomed(top));
-      s.length(s.at.inset[1], gpui_px(0.0));
-      s.length(s.at.inset[3], gpui_px(0.0));
-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
-      s.hsla(s.at.border_color, line);
-   });
-   Some(card)
-}
-
-/// The room the account buttons take: the same frame around boxes the size of
-/// theirs, so it wraps onto as many rows as they do at any width and text
-/// size. Discord's account area paints over it.
-fn account_spacer() -> Option<RawDiv> {
-   let mut spacer = account_frame(crate::composer::buttons::account_shape()?)?;
-   style_div(&mut spacer, |s| {
-      s.length(s.at.size[0], W_FULL);
-      s.float(s.at.flex_shrink, 0.0);
-   });
-   Some(spacer)
-}
-
-/// `row` wrapping across the width, in the padding and bottom line the
-/// account buttons' card and its spacer share.
-fn account_frame(mut row: RawDiv) -> Option<RawDiv> {
+/// The account buttons' row, wrapping onto as many lines as the column takes.
+/// It sits in the stack's own flow, so Discord makes room for it. It has no
+/// line of its own: Discord already draws one between the voice panel and the
+/// account row.
+fn account_buttons() -> Option<RawDiv> {
+   let mut row = crate::composer::buttons::account_row()?;
    style_div(&mut row, |s| {
       s.length(s.at.size[0], W_FULL);
       s.set(s.at.flex_wrap, FLEX_WRAP);
    });
    let mut frame = h_row(0.0, false)?;
    style_div(&mut frame, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.float(s.at.flex_shrink, 0.0);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.lengths(&s.at.padding, zoomed(PAD_PX));
-      s.length(s.at.border_widths[2], gpui_px(1.0));
    });
    Some(push_div(frame, row))
 }

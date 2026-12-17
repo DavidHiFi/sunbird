@@ -446,7 +446,7 @@ fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, 
 }
 
 /// `Div::id(out, div, id, len)`, called with `game-server-shop-carousel`.
-fn div_id(ix: &Index<'_>) -> Found<usize> {
+pub(crate) fn div_id(ix: &Index<'_>) -> Found<usize> {
    const ID: &[u8] = b"game-server-shop-carousel";
    let (Some(id_arg), Some(len_arg)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
       return Err("no argument registers".to_owned());
