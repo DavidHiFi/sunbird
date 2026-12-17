@@ -1221,7 +1221,8 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
       .filter(|theme| filter.keeps(active.as_deref() == Some(theme.file.as_str())))
       .map(|theme| card(b, theme, active.as_deref(), supported))
       .collect();
-   b.push_div(root, grid(b, "Themes", cards, filter.empty_text()))
+   let total = cards.len();
+   b.push_div(root, grid(b, "Themes", cards, filter.empty_text(), total))
 }
 
 /// Quick CSS's status over the theme showing, its editor button, and its

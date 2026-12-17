@@ -121,6 +121,7 @@ pub(super) fn render_tab(
          item_card(b, item, ours)
       })
       .collect();
+   let total = cards.len();
    b.push_div(
       root,
       super::plugins::grid(
@@ -128,6 +129,7 @@ pub(super) fn render_tab(
          "Plugin Catalog",
          cards,
          "No plugins match the current filters.",
+         total,
       ),
    )
 }

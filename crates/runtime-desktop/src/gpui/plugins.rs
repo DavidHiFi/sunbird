@@ -82,7 +82,9 @@ pub(super) fn render_tab(
    let (root, query) =
       super::page::toolbar(b, root, search, &dropdowns, toolbar_actions(b));
 
-   let cards = plugins
+   // Only the first window of cards is built; building every card on every
+   // draw stalls the page at a few hundred installed plugins.
+   let kept: Vec<&PluginInfo> = plugins
       .iter()
       .filter(|plugin| {
          ui.filter.keeps(plugin)
@@ -105,6 +107,12 @@ pub(super) fn render_tab(
                &query,
             )
       })
+      .collect();
+   let total = kept.len();
+   let shown = ui.plugins_shown.min(total);
+   let cards: Vec<RawDiv> = kept
+      .into_iter()
+      .take(shown)
       .map(|plugin| card(b, plugin))
       .collect();
    let empty = if plugins.is_empty() {
@@ -112,7 +120,20 @@ pub(super) fn render_tab(
    } else {
       "No plugins match the current filters."
    };
-   b.push_div(root, grid(b, "Plugins", cards, empty))
+   let mut root = b.push_div(root, grid(b, "Plugins", cards, empty, total));
+   if shown < total {
+      let mut row = b.h_row(6.0, false);
+      row = b.push_button(
+         row,
+         "sunbird-plugins-show-more",
+         &format!("Show more ({shown} of {total})"),
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::ShowMorePlugins,
+      );
+      root = b.push_div(root, row);
+   }
+   root
 }
 
 /// The source and developer filter dropdowns, each only when some plugin
@@ -324,13 +345,20 @@ pub(super) fn card_text(b: &Builder, name: &str, desc: &str, badge: Option<RawDi
    }
 }
 
-/// `title` and its count over `cards`, two to a row and as tall as the
-/// tallest in their row, or `empty` when there are none.
-pub(super) fn grid(b: &Builder, title: &str, cards: Vec<RawDiv>, empty: &str) -> RawDiv {
+/// `title` and `total` over `cards`, two to a row and as tall as the
+/// tallest in their row, or `empty` when there are none. `total` may exceed
+/// `cards.len()` when the caller builds only a window of them.
+pub(super) fn grid(
+   b: &Builder,
+   title: &str,
+   cards: Vec<RawDiv>,
+   empty: &str,
+   total: usize,
+) -> RawDiv {
    const ALIGN_STRETCH: u8 = 6;
    let mut body = b.v_stack(10.0);
    if let Some(label) = b.text_line_weighted(
-      &format!("{title} ({})", cards.len()),
+      &format!("{title} ({total})"),
       b.theme.text,
       16.0,
       Some(600.0),
