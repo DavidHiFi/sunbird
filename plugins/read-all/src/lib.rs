@@ -40,6 +40,13 @@ struct Options {
       default = ""
    )]
    blacklisted_guild_ids: String,
+   #[setting(
+      key = "compact",
+      title = "Compact",
+      description = "Show a small text button instead of a server list icon",
+      default = false
+   )]
+   compact:               bool,
 }
 
 #[derive(sunbird_sdk::ToJson)]
@@ -54,6 +61,7 @@ struct GuildArg {
 
 thread_local! {
    static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static NODE: RefCell<Option<Node>> = const { RefCell::new(None) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -63,10 +71,16 @@ const BELL_SVG: &str = concat!(
    r#"<path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>"#,
 );
 
-fn look() -> Component {
+fn look(compact: bool) -> Component {
+   // Compact is the original's small "Read All" text button.
+   let (label, icon) = if compact {
+      ("Read All".to_owned(), None)
+   } else {
+      (String::new(), Some(Icon::Svg(BELL_SVG.to_owned())))
+   };
    Component::Button(Button {
-      label:    String::new(),
-      icon:     Some(Icon::Svg(BELL_SVG.to_owned())),
+      label,
+      icon,
       style:    ButtonStyle::Secondary,
       active:   false,
       disabled: false,
@@ -199,14 +213,17 @@ struct ReadAll;
    grants: [discord_write],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.1.3",
+   version: "1.2.0",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {
    async fn init() -> Result<(), String> {
-      let node = Node::create(0, &look())?;
+      let node = Node::create(0, &look(Options::load().compact))?;
       match mount(Slot::ServerList.name(), &node) {
-         Ok(mounted) => BUTTON.set(Some(mounted)),
+         Ok(mounted) => {
+            BUTTON.set(Some(mounted));
+            NODE.set(Some(node));
+         },
          Err(err) => {
             write(
                Level::Info,
@@ -215,6 +232,19 @@ impl Plugin for ReadAll {
          },
       }
       Ok(())
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if !matches!(key, OptionsKey::Compact) {
+         return;
+      }
+      NODE.with_borrow(|node| {
+         if let Some(node) = node
+            && let Err(err) = node.update(&look(options.compact))
+         {
+            write(Level::Warn, &format!("read-all: compact look: {}", err.name()));
+         }
+      });
    }
 
    async fn ui_event(_tag: u32, event: ui_handler::Event, _place: sunbird::plugin::types::Place) {
