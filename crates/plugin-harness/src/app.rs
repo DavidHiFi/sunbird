@@ -1006,6 +1006,13 @@ impl App {
       }
    }
 
+   /// The labels of every button the plugins mounted in `slot`, in the order
+   /// they were mounted.
+   #[must_use]
+   pub fn button_labels(&self, slot: MountSlot) -> Vec<String> {
+      RECORDER.button_labels(slot)
+   }
+
    /// A new server the account is in, with no channels.
    #[must_use]
    pub fn server(&self) -> Server {

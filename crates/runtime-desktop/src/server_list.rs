@@ -114,6 +114,10 @@ const CURSOR_POINTING_HAND: u8 = 5;
 const BUTTON_PX: f32 = 48.0;
 const FONT_PX: f32 = 11.0;
 const ICON_PX: f32 = 20.0;
+/// Beside a label the icon shrinks to what Vencord's ServerListIndicators
+/// draws, so a three-digit count still fits the pill.
+const LABELLED_ICON_PX: f32 = 12.0;
+const OVERFLOW_HIDDEN: u8 = 2;
 const SEMIBOLD: f32 = 600.0;
 
 static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
@@ -298,9 +302,10 @@ fn pill(button: &Button) -> Option<RawDiv> {
    let palette = sunbird_palette();
    let color = color_to_hsla(palette.text_muted, None);
    // A build that cannot draw SVGs shows the label alone, or nothing.
+   let icon_px = if parts.text.is_some() { LABELLED_ICON_PX } else { ICON_PX };
    let mut icon = button
       .icon
-      .and_then(|path| svg_any(path, gpui_px(ICON_PX), color));
+      .and_then(|path| svg_any(path, gpui_px(icon_px), color));
    if icon.is_none() {
       parts.icon = false;
       parts.text?;
@@ -314,6 +319,9 @@ fn pill(button: &Button) -> Option<RawDiv> {
       s.set(s.at.justify_content, JUSTIFY_CENTER);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+      // A label wider than the pill clips at its edges instead of spilling
+      // over the rail.
+      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.solid_background(color_to_hsla(palette.bg_surface, None));
    });
    #[cfg(all(windows, x86_desktop))]

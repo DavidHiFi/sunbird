@@ -269,6 +269,17 @@ impl Recorder {
       })
    }
 
+   pub fn button_labels(&self, slot: MountSlot) -> Vec<String> {
+      self.with(|state| {
+         state
+            .buttons
+            .iter()
+            .filter(|(known, ..)| *known == slot)
+            .map(|(_, label, _)| label.clone())
+            .collect()
+      })
+   }
+
    /// Runs `run` on the Discord the plugins talk to.
    pub fn discord<R>(&self, run: impl FnOnce(&mut Discord) -> R) -> R {
       self.with(|state| run(&mut state.discord))

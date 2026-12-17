@@ -7,17 +7,24 @@ scenario!(counts_online_friends, |app| {
 
    app.button(MountSlot::ServerList).press();
 
-   assert_eq!(app.button(MountSlot::ServerList).label(), "2 online");
+   assert_eq!(app.button_labels(MountSlot::ServerList), ["2", ""]);
 });
 
 scenario!(counts_servers_when_set_to, |app| {
    let _server = app.server();
    app.user().befriend();
 
+   app.setting("mode").pick("servers");
+
+   assert_eq!(app.button_labels(MountSlot::ServerList), ["", "1"]);
+});
+
+scenario!(puts_each_count_on_its_own_line, |app| {
+   let _first = app.server();
+   let _second = app.server();
+   app.user().befriend();
+
    app.setting("mode").pick("both");
 
-   assert_eq!(
-      app.button(MountSlot::ServerList).label(),
-      "1 online\n1 server"
-   );
+   assert_eq!(app.button_labels(MountSlot::ServerList), ["1", "2"]);
 });
