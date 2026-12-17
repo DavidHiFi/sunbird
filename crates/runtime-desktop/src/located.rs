@@ -387,6 +387,8 @@ pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
    });
 pub static STREAM_QUALITY: Locator<StreamQuality> =
    Locator::new("stream::stream_quality", |ix| stream::stream_quality(ix));
+pub static VIDEO_PICK: Locator<usize> =
+   Locator::new("stream::pick_apply", |ix| stream::pick_apply(ix));
 pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static MESSAGE_ROW: Locator<MessageRow> =
@@ -465,6 +467,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
       &STREAM_QUALITY,
+      &VIDEO_PICK,
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,

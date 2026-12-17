@@ -452,6 +452,11 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
 /// command can switch the active account. Before sign-in it blocks until a
 /// client shows up, for up to [`CLIENT_WAIT`].
 pub fn run(request: &str) -> Result<String, Error> {
+   // A plugin's video source ask (see `video_source`): Discord's runner has
+   // no such command, and the ask must not wait for a client to be refused.
+   if let Some(asked) = crate::video_source::parse(request) {
+      return asked.and_then(|asked| crate::video_source::set(&asked));
+   }
    let arc = wait_for_client().ok_or_else(unavailable)?;
    let reply = run_on(arc, request, false)?;
    if let Some(channel) = reply_invalidation(request, &reply) {
@@ -499,6 +504,11 @@ fn deadline_within(wait: Duration) -> Instant {
 /// Runs `request` on the login of `user` Discord still holds, and never
 /// another account's or a login signed out.
 pub fn run_as(user: &str, request: &str) -> Result<String, Error> {
+   // As in `run`: refused here until the pick hook is installed, at which
+   // point it applies to the next start on any login, like a UI pick.
+   if let Some(asked) = crate::video_source::parse(request) {
+      return asked.and_then(|asked| crate::video_source::set(&asked));
+   }
    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
    let arc = signed_in_login(&kept, user).ok_or(Error::NoAccount)?;
    let reply = run_on(arc, request, true)?;
