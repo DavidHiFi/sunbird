@@ -538,6 +538,11 @@ enum OpenMenu {
    Developer,
 }
 
+/// Cards the Plugins tab builds on one draw. Every card calls Discord's
+/// GPUI builders, so building all of them stalls the page at a few hundred
+/// installed plugins; the rest wait behind Show more.
+const PLUGINS_PAGE: usize = 40;
+
 #[derive(Clone)]
 struct UiState {
    tab:                 Tab,
@@ -545,6 +550,7 @@ struct UiState {
    open_menu:           OpenMenu,
    source_filter:       Option<String>,
    developer_filter:    Option<String>,
+   plugins_shown:       usize,
    catalog_filter:      Option<CatalogGroup>,
    catalog_filter_open: bool,
    #[cfg(any(windows, target_os = "linux"))]
@@ -571,6 +577,7 @@ impl Default for UiState {
          open_menu:           OpenMenu::None,
          source_filter:       None,
          developer_filter:    None,
+         plugins_shown:       PLUGINS_PAGE,
          catalog_filter:      None,
          catalog_filter_open: false,
          #[cfg(any(windows, target_os = "linux"))]
@@ -636,6 +643,7 @@ enum Action {
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
    TogglePlugin(String),
+   ShowMorePlugins,
    EditPluginCode(String),
    OpenInstallUrl,
    InstallFromFile,
@@ -817,6 +825,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::SetFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter = filter;
+            ui.plugins_shown = PLUGINS_PAGE;
             ui.open_menu = OpenMenu::None;
          },
          Action::ToggleFilterMenu => {
@@ -830,6 +839,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::SetSourceFilter(source) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.source_filter = source;
+            ui.plugins_shown = PLUGINS_PAGE;
             ui.open_menu = OpenMenu::None;
          },
          Action::ToggleSourceMenu => {
@@ -843,6 +853,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::SetDeveloperFilter(developer) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.developer_filter = developer;
+            ui.plugins_shown = PLUGINS_PAGE;
             ui.open_menu = OpenMenu::None;
          },
          Action::ToggleDeveloperMenu => {
@@ -861,6 +872,10 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ToggleCatalogFilterMenu => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter_open = !ui.catalog_filter_open;
+         },
+         Action::ShowMorePlugins => {
+            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            ui.plugins_shown = ui.plugins_shown.saturating_add(PLUGINS_PAGE);
          },
          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
@@ -3082,6 +3097,11 @@ fn developer_of(plugin: &phoenix_runtime::PluginInfo) -> Option<&str> {
 /// names, so "message logger" and "messagelogger" both find
 /// `message-logger`.
 fn matches_query(name: &str, texts: &[Option<&str>], query: &str) -> bool {
+   // This runs per plugin per draw; the common empty search must not
+   // allocate a folded haystack for every plugin.
+   if query.trim().is_empty() {
+      return true;
+   }
    let fold = |text: &str| text.to_lowercase().replace(['-', '_'], " ");
    let mut haystack = fold(name);
    for text in texts.iter().flatten() {
@@ -3139,6 +3159,8 @@ mod tests {
    fn search_ignores_dashes_and_word_order() {
       let desc = [Some("Keeps deleted messages and edit history")];
       for query in [
+         "",
+         "   ",
          "message logger",
          "messagelogger",
          "Message-Logger",

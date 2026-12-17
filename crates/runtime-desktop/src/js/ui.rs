@@ -2199,6 +2199,7 @@ fn add_server_list_button<'js>(
       drop(registry);
       server_list::remove(&[id]);
    })?;
+   let owner = plugin.to_owned();
    remove.set(
       "update",
       Function::new(
@@ -2213,6 +2214,7 @@ fn add_server_list_button<'js>(
                   id,
                   label,
                   icon: None,
+                  name: owner.clone(),
                });
             }
             Ok(())
@@ -2232,6 +2234,7 @@ fn add_server_list_button<'js>(
       id,
       label,
       icon: None,
+      name: plugin.to_owned(),
    });
    Ok(remove)
 }

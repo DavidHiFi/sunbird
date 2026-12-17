@@ -218,6 +218,10 @@ pub(super) fn toolbar(
    }
 
    let mut row = b.h_row(10.0, true);
+   // The pickers plus the actions are wider than the page, so the actions
+   // fold onto their own line instead of running off the card.
+   const FLEX_WRAP: u8 = 1;
+   b.style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
    let mut menus = Vec::new();
    for dropdown in dropdowns {
       // Discord's own select, where this build has one.

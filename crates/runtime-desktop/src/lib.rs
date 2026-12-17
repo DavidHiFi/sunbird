@@ -235,7 +235,7 @@ use crate::os::{
 struct Desktop;
 
 /// The slot each mounted wasm button is drawn in, by its id.
-static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::default);
+static MOUNTED: LazyLock<Mutex<HashMap<u64, (MountSlot, String)>>> = LazyLock::new(Mutex::default);
 
 /// The modal each open wasm page is drawn in, by the page's id.
 static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
@@ -914,7 +914,7 @@ impl Platform for Desktop {
 
    fn mount_button(
       &self,
-      _plugin: &str,
+      plugin: &str,
       slot: MountSlot,
       id: u64,
       button: &ButtonSpec,
@@ -932,7 +932,7 @@ impl Platform for Desktop {
       MOUNTED
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
-         .insert(id, slot);
+         .insert(id, (slot, plugin.to_owned()));
       self.update_button(id, button);
       Ok(())
    }
@@ -944,11 +944,11 @@ impl Platform for Desktop {
       // holds it).
       const DIMMED: u32 = 0x3800_0000;
 
-      let slot = MOUNTED
+      let (slot, owner) = MOUNTED
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .get(&id)
-         .copied();
+         .map_or((None, String::new()), |(slot, name)| (Some(*slot), name.clone()));
       let label = button.label.clone();
       let danger = button.style == ButtonStyle::Danger;
       let tint = if danger {
@@ -992,6 +992,7 @@ impl Platform for Desktop {
             id,
             label,
             icon: button.icon.as_ref().and_then(icons::path),
+            name: owner,
          }),
          Some(MountSlot::GifPicker) => gif_picker::set_button(
             buttons::Button {
@@ -1011,7 +1012,8 @@ impl Platform for Desktop {
       let slot = MOUNTED
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
-         .remove(&id);
+         .remove(&id)
+         .map(|(slot, _)| slot);
       match slot {
          Some(MountSlot::ComposerActions | MountSlot::AccountActions) => buttons::remove(&[id]),
          Some(MountSlot::HeaderActions) => toolbar::remove(id),

@@ -15,6 +15,7 @@ use sunbird::plugin::{
       Button,
       ButtonStyle,
       Component,
+      Icon,
       Mounted,
       Node,
       mount,
@@ -56,10 +57,16 @@ thread_local! {
    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
+/// A bell, the way HaloCord's Read All wore one.
+const BELL_SVG: &str = concat!(
+   r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">"#,
+   r#"<path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>"#,
+);
+
 fn look() -> Component {
    Component::Button(Button {
-      label:    "Read All".to_owned(),
-      icon:     None,
+      label:    String::new(),
+      icon:     Some(Icon::Svg(BELL_SVG.to_owned())),
       style:    ButtonStyle::Secondary,
       active:   false,
       disabled: false,
@@ -192,7 +199,7 @@ struct ReadAll;
    grants: [discord_write],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.1.1",
+   version: "1.1.3",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {

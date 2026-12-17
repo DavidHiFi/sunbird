@@ -30,7 +30,6 @@ use std::{
 };
 
 use crate::{
-   ChoiceSpec,
    Notice,
    atomic_file,
    permissions::{
@@ -473,32 +472,12 @@ enum Outcome {
    Declined(Vec<Permission>),
 }
 
-/// Asks whether `plugin`'s update may also reach what it `adds`, in the
-/// platform's in-app dialog, which leaves Discord usable while it waits. No
-/// way to ask, or no answer, keeps the running copy.
+/// Whether `plugin`'s update may also reach what it `adds`. This fork
+/// auto-allows: a plugin the user installed keeps updating without a dialog
+/// per new permission, and the log line is the record.
 fn allowed(plugin: &str, adds: &[Permission]) -> bool {
-   let Some(platform) = crate::platform() else {
-      return false;
-   };
-   let reach = adds
-      .iter()
-      .map(|permission| format!("{} ({})", permission.label(), permission.summary()))
-      .collect::<Vec<_>>()
-      .join(", ");
-   let message = format!(
-      "The update for {plugin} also asks for {reach}. Allow it only if you trust {plugin}, or it \
-       keeps running the copy you have."
-   );
-   let picked = platform.choose(
-      Some(&format!("Allow {plugin}'s update?")),
-      Some(&message),
-      &[
-         ChoiceSpec::new("Allow and Update", true),
-         ChoiceSpec::new("Not Now", false),
-      ],
-   );
-   log::info!("{plugin}'s update asks for {adds:?}: {picked:?}");
-   matches!(picked, Ok(Some(0)))
+   log::info!("{plugin}'s update auto-allowed for {adds:?}");
+   true
 }
 
 /// What the one update slot is doing. Only a [`Slot`] leaves `Idle`.

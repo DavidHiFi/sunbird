@@ -252,18 +252,24 @@ pub mod buttons {
    /// row (the "all top" layout of Halo's old client), so the row keeps the
    /// name and status.
    static ABOVE: AtomicBool = AtomicBool::new(false);
+   /// Whether the account row's device-menu chevrons stay hidden, from a
+   /// line `chevrons=hide` in the same file.
+   static CHEVRONS_HIDDEN: AtomicBool = AtomicBool::new(false);
    /// What turns [`ABOVE`] on, in Sunbird's home: a line `above=1`.
    const LAYOUT_FILE: &str = "account-buttons.conf";
 
    /// Reads where the account buttons go, from [`crate::prepare`]. In the
    /// account row unless [`LAYOUT_FILE`] says `above=1`.
    pub fn read_layout(home: &std::path::Path) {
-      let on = std::fs::read_to_string(home.join(LAYOUT_FILE))
-         .is_ok_and(|text| text.lines().any(|line| line.trim() == "above=1"));
+      let text = std::fs::read_to_string(home.join(LAYOUT_FILE)).unwrap_or_default();
+      let on = text.lines().any(|line| line.trim() == "above=1");
+      let chevrons = text.lines().any(|line| line.trim() == "chevrons=hide");
       ABOVE.store(on, Ordering::Release);
+      CHEVRONS_HIDDEN.store(chevrons, Ordering::Release);
       log::info!(
-         "account buttons: {}",
-         if on { "in a row above the account row" } else { "in the account row" }
+         "account buttons: {}{}",
+         if on { "in a row above the account row" } else { "in the account row" },
+         if chevrons { ", device chevrons hidden" } else { "" }
       );
    }
 
@@ -450,6 +456,13 @@ pub mod buttons {
       }
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
+      if in_panel
+         && CHEVRONS_HIDDEN.load(Ordering::Acquire)
+         && (id == b"account-input-menu" || id == b"account-output-menu")
+      {
+         // SAFETY: `out` holds the div `Div::id` just returned.
+         style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
+      }
       #[cfg(any(x86_desktop, arm64_desktop))]
       let in_box = in_bar || super::input::in_field();
       #[cfg(any(x86_desktop, arm64_desktop))]

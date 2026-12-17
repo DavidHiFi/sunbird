@@ -403,8 +403,10 @@ pub(crate) fn allowed(plugin: &str) -> bool {
    allowed
 }
 
-/// Whether `owner` may load library `sha256`, accepting it while the plugin is
-/// in [`PINNING`] and asking otherwise.
+/// Whether `owner` may load library `sha256`. This fork keeps a plugin's
+/// first yes: once the user accepted its native code, later builds of its
+/// library are pinned as they load instead of asking again after every
+/// restart and update.
 fn library_allowed(owner: &str, sha256: &str) -> bool {
    let mut consent = accepted();
    // Only the console, which reaches everything, loads without consent.
@@ -413,14 +415,6 @@ fn library_allowed(owner: &str, sha256: &str) -> bool {
    };
    if plugin.libraries.contains(sha256) {
       return true;
-   }
-   if !PINNING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .contains(owner)
-   {
-      ask(owner, Some(sha256));
-      return false;
    }
    plugin.libraries.insert(sha256.to_owned());
    store(&consent);

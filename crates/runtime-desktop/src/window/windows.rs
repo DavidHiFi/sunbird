@@ -348,8 +348,13 @@ static NO_MIN: AtomicBool = AtomicBool::new(false);
 static HIDE_ROW: AtomicBool = AtomicBool::new(false);
 /// A window has Windows' frame now, so the strip hides.
 static FRAMED: AtomicBool = AtomicBool::new(false);
-/// Windows blurs behind the windows now.
+/// The glass backdrop is confirmed on the windows, not only wanted. While
+/// false the surfaces stay opaque, so GPUI's clear never shows through them.
 static GLASS_LIVE: AtomicBool = AtomicBool::new(false);
+/// Set once when the accent policy first fails to land in a run.
+static ACCENT_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set once when a wanted backdrop first fails to land in a run.
+static BACKDROP_WARNED: AtomicBool = AtomicBool::new(false);
 static SHADE: AtomicU8 = AtomicU8::new(0);
 static TRAY_ON: AtomicBool = AtomicBool::new(false);
 /// The tray icon to show, or 0 for Discord's own.
@@ -624,8 +629,7 @@ fn run() {
    if hook == 0 {
       log::warn!("window: no WinEvent hook, only windows open now are dressed");
    }
-   // SAFETY: the callback only reads the window it is given.
-   unsafe { EnumWindows(found, 0) };
+   enumerate();
    apply_all(true);
    loop {
       // SAFETY: `msg` is this thread's own buffer.
@@ -694,6 +698,18 @@ unsafe extern "system" fn found(hwnd: isize, _: isize) -> i32 {
    1
 }
 
+/// Attaches every Discord window that exists now. The main window can be
+/// created after the first enumeration, so refreshing re-enumerates rather
+/// than trusting that the startup pass or the show hook saw it.
+fn enumerate() {
+   // SAFETY: the callback only reads the window it is given.
+   unsafe { EnumWindows(found, 0) };
+}
+
+fn tracked(hwnd: isize) -> bool {
+   SLOTS.iter().any(|(slot, _)| slot.load(Ordering::Acquire) == hwnd)
+}
+
 unsafe extern "system" fn shown(
    _hook: isize,
    _event: u32,
@@ -709,8 +725,15 @@ unsafe extern "system" fn shown(
    if attach(hwnd) {
       let config = super::load();
       frame(hwnd);
-      dress(hwnd, &config, glass_live());
+      // Recompute instead of trusting `GLASS_LIVE`: a window showing before
+      // the first refresh would dress solid from the stale flag, and one
+      // showing after it would dress glass nobody confirmed.
+      refresh_glass();
       set_window_icons(&config);
+   } else if tracked(hwnd) {
+      // Attached by enumeration while still hidden, now showing for the
+      // first time: dress it as it appears, not at the next activation.
+      refresh_glass();
    }
 }
 
@@ -932,13 +955,34 @@ fn focused() -> bool {
 }
 
 /// Works out whether the glass shows and dresses every window for it,
-/// re-theming Discord when that changed.
+/// re-theming Discord when that changed. The flag means confirmed: it only
+/// goes on when every window took the backdrop, so glazed surfaces never
+/// sit over GPUI's clear with nothing behind them (the opaque-until-drawn
+/// rule `backdrop.rs` uses for theme shaders).
 fn refresh_glass() {
+   enumerate();
    let config = super::load();
-   let live = glass_wanted(&config);
-   for hwnd in windows() {
-      dress(hwnd, &config, live);
+   let wanted = glass_wanted(&config);
+   let hwnds = windows();
+   // No window yet confirms nothing, so a later window is confirmed by
+   // `shown` instead of inheriting a live flag earned by an empty list.
+   let mut confirmed = wanted && !hwnds.is_empty();
+   for &hwnd in &hwnds {
+      if wanted {
+         let landed = dress(hwnd, &config, true);
+         confirmed = confirmed && landed;
+      } else {
+         dress(hwnd, &config, false);
+      }
    }
+   let unconfirmed = wanted && !confirmed && !hwnds.is_empty();
+   if unconfirmed && !BACKDROP_WARNED.swap(true, Ordering::AcqRel) {
+      log::warn!("window: glass backdrop did not land, surfaces stay opaque");
+      for &hwnd in &hwnds {
+         dress(hwnd, &config, false);
+      }
+   }
+   let live = confirmed;
    if GLASS_LIVE.swap(live, Ordering::AcqRel) != live {
       log::info!("window: glass {}", if live { "on" } else { "off" });
       crate::mana_theme::glass_changed();
@@ -964,9 +1008,14 @@ fn composition() -> Option<CompositionFn> {
    })
 }
 
-fn accent(hwnd: isize, state: u32, tint: u32) {
+/// Applies the accent policy, true when Windows took it. A failed call is
+/// logged once a run, since refreshing would otherwise repeat it forever.
+fn accent(hwnd: isize, state: u32, tint: u32) -> bool {
    let Some(set) = composition() else {
-      return;
+      if state != ACCENT_DISABLED && !ACCENT_WARNED.swap(true, Ordering::AcqRel) {
+         log::warn!("window: SetWindowCompositionAttribute is unavailable, glass cannot show");
+      }
+      return false;
    };
    let mut policy = AccentPolicy {
       state,
@@ -980,10 +1029,14 @@ fn accent(hwnd: isize, state: u32, tint: u32) {
       size:      size_of::<AccentPolicy>(),
    };
    // SAFETY: the policy outlives the call, and its size is passed.
-   unsafe { set(hwnd, &raw mut data) };
+   let landed = unsafe { set(hwnd, &raw mut data) } != 0;
+   if !landed && state != ACCENT_DISABLED && !ACCENT_WARNED.swap(true, Ordering::AcqRel) {
+      log::warn!("window: SetWindowCompositionAttribute accent {state} failed on {hwnd:#x}");
+   }
+   landed
 }
 
-fn blur_behind(hwnd: isize, on: bool) {
+fn blur_behind(hwnd: isize, on: bool) -> bool {
    // SAFETY: a region covering the whole window, deleted once DWM took it.
    unsafe {
       let region = if on { CreateRectRgn(0, 0, -1, -1) } else { 0 };
@@ -993,14 +1046,15 @@ fn blur_behind(hwnd: isize, on: bool) {
          region,
          maximized: 0,
       };
-      DwmEnableBlurBehindWindow(hwnd, &raw const blur);
+      let landed = DwmEnableBlurBehindWindow(hwnd, &raw const blur) == 0;
       if region != 0 {
          DeleteObject(region);
       }
+      landed
    }
 }
 
-fn extend(hwnd: isize, whole: bool) {
+fn extend(hwnd: isize, whole: bool) -> bool {
    let side = if whole { -1 } else { 0 };
    let margins = Margins {
       left:   side,
@@ -1009,12 +1063,15 @@ fn extend(hwnd: isize, whole: bool) {
       bottom: side,
    };
    // SAFETY: margins whose lifetime spans the call.
-   unsafe { DwmExtendFrameIntoClientArea(hwnd, &raw const margins) };
+   let landed = unsafe { DwmExtendFrameIntoClientArea(hwnd, &raw const margins) };
+   landed == 0
 }
 
 /// The house glass sheet on `hwnd`, or the solid fallback when `live` is
 /// false: dark mode, corners, then the backdrop, the accent and the caption.
-fn dress(hwnd: isize, config: &WindowConfig, live: bool) {
+/// True when no backdrop is needed, or when every part of a live backdrop
+/// landed on this window.
+fn dress(hwnd: isize, config: &WindowConfig, live: bool) -> bool {
    set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
    set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, match config.corners {
       Corners::Round => 2,
@@ -1029,15 +1086,17 @@ fn dress(hwnd: isize, config: &WindowConfig, live: bool) {
    );
    accent(hwnd, ACCENT_DISABLED, 0);
    let native = NATIVE.load(Ordering::Acquire);
+   let mut landed = true;
    if live {
-      blur_behind(hwnd, true);
+      let blurred = blur_behind(hwnd, true);
       let state = if config.glass == Glass::Clear {
          ACCENT_TRANSPARENT
       } else {
          ACCENT_ACRYLIC
       };
-      accent(hwnd, state, config.accent_tint());
-      extend(hwnd, true);
+      let accented = accent(hwnd, state, config.accent_tint());
+      let extended = extend(hwnd, true);
+      landed = blurred && accented && extended;
       set_attribute(hwnd, DWMWA_CAPTION_COLOR, COLOR_NONE);
    } else {
       blur_behind(hwnd, false);
@@ -1058,6 +1117,7 @@ fn dress(hwnd: isize, config: &WindowConfig, live: bool) {
       DWMWA_TEXT_COLOR,
       if native { MOCHA_TEXT } else { COLOR_DEFAULT },
    );
+   !live || landed
 }
 
 /// The icon file for `config`, written to Sunbird's home for the built-in

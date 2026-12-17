@@ -1216,12 +1216,13 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
    let root = b.push_div(root, toolbar(b, supported, installed.len(), on));
    let root = b.push_div(root, quick_css_card(b, supported));
    let filter = theme_filter();
-   let cards = installed
+   let cards: Vec<super::RawDiv> = installed
       .into_iter()
       .filter(|theme| filter.keeps(active.as_deref() == Some(theme.file.as_str())))
       .map(|theme| card(b, theme, active.as_deref(), supported))
       .collect();
-   b.push_div(root, grid(b, "Themes", cards, filter.empty_text()))
+   let total = cards.len();
+   b.push_div(root, grid(b, "Themes", cards, filter.empty_text(), total))
 }
 
 /// Quick CSS's status over the theme showing, its editor button, and its
@@ -1272,6 +1273,9 @@ fn quick_css_card(b: &Builder, supported: bool) -> RawDiv {
 fn toolbar(b: &Builder, supported: bool, count: usize, on: usize) -> RawDiv {
    let mut bar = b.card(10.0, 12.0, 10.0, 0.22);
    let mut row = b.h_row(10.0, true);
+   // The buttons fold under the text instead of running off the card.
+   const FLEX_WRAP: u8 = 1;
+   b.style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
    if let Some(about) = b.text_line(
       "One theme shows at a time. Turning it off brings back Discord's colors.",
       b.theme.muted,
