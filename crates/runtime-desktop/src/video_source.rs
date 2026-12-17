@@ -218,7 +218,7 @@ pub fn set(asked: &Request) -> Result<String, Error> {
       kind: kind_byte(&asked.kind),
       at:   Instant::now(),
    });
-   Ok("{}".to_owned())
+   Ok(r#"{"ok":null}"#.to_owned())
 }
 
 /// Runs before the pick function copies the pick: writes an asked source
