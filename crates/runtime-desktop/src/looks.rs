@@ -54,10 +54,25 @@ pub fn apply_file(owner: Owner, file: &str) -> Result<(), String> {
    Ok(())
 }
 
+/// Whether `owner` replacing or dropping its look also drops the file saved in
+/// `themes.json`: only when that file is the one `owner` applied. A colour
+/// plugin's CSS over a file another plugin or the Themes tab saved leaves that
+/// file saved, so it is still on at the next start.
+fn drops_saved(theme: Option<&Theme>, owner: &Owner) -> bool {
+   theme.is_some_and(|theme| &theme.owner == owner && theme.file.is_some())
+}
+
 /// Shows `css` until something replaces it. Returns whether it themes anything.
 pub fn set_css(owner: Owner, css: &str) -> bool {
-   *THEME.lock().unwrap_or_else(PoisonError::into_inner) = Some(Theme { owner, file: None });
-   mana_theme::forget_saved();
+   let forget = {
+      let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+      let forget = drops_saved(theme.as_ref(), &owner);
+      *theme = Some(Theme { owner, file: None });
+      forget
+   };
+   if forget {
+      mana_theme::forget_saved();
+   }
    gpui_theme::set_css(css)
 }
 
@@ -95,13 +110,19 @@ pub fn clear_fonts() {
 
 /// Brings back Discord's theme and fonts where `owner` set them last.
 pub fn release(owner: &Owner) {
-   let theme = THEME
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .is_some_and(|theme| &theme.owner == owner);
-   if theme {
+   let (owned, forget) = {
+      let mut theme = THEME.lock().unwrap_or_else(PoisonError::into_inner);
+      let owned = theme.as_ref().is_some_and(|theme| &theme.owner == owner);
+      let forget = drops_saved(theme.as_ref(), owner);
+      if owned && !forget {
+         *theme = None;
+      }
+      (owned, forget)
+   };
+   if forget {
       clear_theme();
+   } else if owned {
+      mana_theme::restore_persisted();
    }
    let fonts = FONTS.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(owner);
    if fonts {
@@ -176,9 +197,23 @@ pub fn follow_theme_plugins() {
 mod tests {
    use super::{
       Owner,
+      Theme,
       any_theme_plugin,
+      drops_saved,
       saved_showing,
    };
+
+   #[test]
+   fn only_the_plugin_that_saved_a_file_drops_it() {
+      let file = Theme { owner: Owner::Wasm(1), file: Some("MochaCord.theme.css".to_owned()) };
+      let css = Theme { owner: Owner::Wasm(2), file: None };
+      assert!(drops_saved(Some(&file), &Owner::Wasm(1)));
+      assert!(!drops_saved(Some(&file), &Owner::Wasm(2)));
+      assert!(!drops_saved(Some(&css), &Owner::Wasm(2)));
+      assert!(!drops_saved(None, &Owner::Wasm(2)));
+      let tab = Theme { owner: Owner::Settings, file: Some("MochaCord.theme.css".to_owned()) };
+      assert!(!drops_saved(Some(&tab), &Owner::Wasm(2)));
+   }
 
    #[test]
    fn only_an_enabled_theme_plugin_shows_themes() {
