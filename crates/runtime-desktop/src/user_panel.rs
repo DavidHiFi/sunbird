@@ -143,7 +143,7 @@ const BUTTONS_PX: f32 = 28.0;
 const IMAGE_GAP_PX: f32 = 8.0;
 const IMAGE_RADIUS_PX: f32 = 4.0;
 const PAD_PX: f32 = 8.0;
-/// The row the account buttons take above the account row: its padding
+/// The row the account buttons take below the account row: its padding
 /// (twice [`PAD_PX`]) and 1 px line around one 2rem (32 px) button box.
 const ACCOUNT_ROW_PX: f32 = 49.0;
 
@@ -332,15 +332,14 @@ pub fn join(stack: *mut RawDiv) {
       let count = cards.len();
       drop(panels);
       let above = crate::composer::buttons::above();
-      if above && let Some(card) = account_card(top) {
-         room.push(ACCOUNT_ROW_PX);
+      if above && let Some(card) = account_card() {
          cards.push(card);
       }
       if cards.is_empty() {
          return;
       }
       TOLD.call_once(|| {
-         log::info!("user panel: drew {count} panels, account buttons above: {above}");
+         log::info!("user panel: drew {count} panels, account buttons below: {above}");
       });
       // SAFETY: `stack` holds the div `Div::id` just returned, and gets back
       // the div it becomes.
@@ -367,22 +366,21 @@ fn spacer(px: f32) -> Option<RawDiv> {
    Some(spacer)
 }
 
-/// The account buttons' row, laid over the last spacer, right above the
-/// account row, set off by a line like the panels.
-fn account_card(top: f32) -> Option<RawDiv> {
+/// The account buttons' row, appended after Discord's stack children by
+/// [`wrap_detour`], so it sits in the flow under the call buttons and the
+/// account row, in a row of its own that the muted and deafened boxes in the
+/// account row cannot cover. Set off by a line above it, like the panels.
+fn account_card() -> Option<RawDiv> {
    let row = crate::composer::buttons::account_row()?;
    let line = mana_theme::color_to_hsla(mana_theme::sunbird_palette().border, None);
    let mut card = h_row(0.0, false)?;
    style_div(&mut card, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], zoomed(top));
-      s.length(s.at.inset[1], gpui_px(0.0));
-      s.length(s.at.inset[3], gpui_px(0.0));
+      s.length(s.at.size[0], W_FULL);
       s.length(s.at.size[1], zoomed(ACCOUNT_ROW_PX));
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.lengths(&s.at.padding, zoomed(PAD_PX));
-      s.length(s.at.border_widths[2], gpui_px(1.0));
+      s.length(s.at.border_widths[0], gpui_px(1.0));
       s.hsla(s.at.border_color, line);
    });
    Some(push_div(card, row))
@@ -423,7 +421,15 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       for button in &panel.buttons {
          let color = if button.active { accent } else { icon };
          if let Some(cell) = button_cell(button, color) {
-            row = push_div(row, cell);
+            if crate::composer::buttons::tooltips_ready() {
+               if let Some(mut any) =
+                  crate::composer::buttons::wrap_tooltip(cell, button.id, &button.label, "sunbird-panel")
+               {
+                  push_any(&mut row, &mut any);
+               }
+            } else {
+               row = push_div(row, cell);
+            }
          }
       }
       card = push_div(card, row);
@@ -509,7 +515,18 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
    style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       s.lengths(&s.at.padding, zoomed(4.0));
+      // The hover box is rounded like the chat bar buttons' own.
+      s.lengths(&s.at.corner_radii, gpui_px(6.0));
    });
+   #[cfg(all(windows, x86_desktop))]
+   {
+      let palette = mana_theme::sunbird_palette();
+      crate::gpui::hover_background(
+         &mut cell,
+         &format!("sunbird-panel-button-{}", button.id),
+         mana_theme::color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
+      );
+   }
    if let Some(mut icon) = button
       .icon
       .and_then(|path| svg_any(path, gpui_rems(ICON_REMS), color))

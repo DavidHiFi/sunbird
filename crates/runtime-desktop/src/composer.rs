@@ -248,9 +248,10 @@ pub mod buttons {
       ORIG_ID.get().is_some() && crate::user_panel::hooked()
    }
 
-   /// Whether the account buttons go in a row of their own above the account
-   /// row (the "all top" layout of Halo's old client), so the row keeps the
-   /// name and status.
+   /// Whether the account buttons go in a row of their own under the call
+   /// buttons and the account row (the "all top" layout of Halo's old
+   /// client), so the row keeps the name and status and the muted and
+   /// deafened boxes cannot cover the buttons.
    static ABOVE: AtomicBool = AtomicBool::new(false);
    /// What turns [`ABOVE`] on, in Sunbird's home: a line `above=1`.
    const LAYOUT_FILE: &str = "account-buttons.conf";
@@ -263,12 +264,12 @@ pub mod buttons {
       ABOVE.store(on, Ordering::Release);
       log::info!(
          "account buttons: {}",
-         if on { "in a row above the account row" } else { "in the account row" }
+         if on { "in their own row below the account row" } else { "in the account row" }
       );
    }
 
-   /// Whether this frame draws the account buttons in a row above the account
-   /// row: the layout says so and a plugin has one.
+   /// Whether this frame draws the account buttons in their own row below
+   /// the account row: the layout says so and a plugin has one.
    pub fn above() -> bool {
       ABOVE.load(Ordering::Acquire)
          && !ACCOUNT
@@ -661,6 +662,24 @@ pub mod buttons {
       }
    }
 
+   /// Whether button tooltips were found in this build.
+   pub fn tooltips_ready() -> bool {
+      CLICKABLE.get().is_some()
+   }
+
+   /// `cell` in a tooltip labeled `label`, where Mana's `Clickable` was
+   /// found, for buttons other modules draw themselves.
+   pub fn wrap_tooltip(
+      cell: RawDiv,
+      id: u64,
+      label: &str,
+      prefix: &str,
+   ) -> Option<RawAnyElement> {
+      let found = CLICKABLE.get()?;
+      let button = Button { id, label: label.to_owned(), tint: None, background: None, icon: None };
+      Some(tooltipped(cell, &button, found, prefix))
+   }
+
    /// A button drawn like the chat bar's own: its icon in Discord's
    /// interactive icon color, or the plugin's tint while it has one, with
    /// `pad_rems` around it.
@@ -672,14 +691,24 @@ pub mod buttons {
       let mut cell = h_row(0.0, false)?;
       style_div(&mut cell, |s| {
          s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+         // The hover box is rounded like a sounding button's background.
+         s.lengths(&s.at.corner_radii, gpui_rems(0.5));
          if pad_rems > 0.0 {
             s.lengths(&s.at.padding, gpui_rems(pad_rems));
          }
          if let Some(background) = button.background {
             s.solid_background(gpui::argb_to_hsla(background));
-            s.lengths(&s.at.corner_radii, gpui_rems(0.5));
          }
       });
+      #[cfg(all(windows, x86_desktop))]
+      {
+         let palette = crate::mana_theme::sunbird_palette();
+         crate::gpui::hover_background(
+            &mut cell,
+            &format!("sunbird-icon-button-{}", button.id),
+            crate::mana_theme::color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
+         );
+      }
       if let Some(mut icon) = button
          .icon
          .and_then(|path| svg_any(path, gpui_rems(ICON_REMS), color))
