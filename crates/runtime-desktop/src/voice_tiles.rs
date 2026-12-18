@@ -6,8 +6,13 @@
 
 use std::{
    cell::Cell,
+   collections::HashMap,
    ffi::c_void,
-   sync::OnceLock,
+   sync::{
+      LazyLock,
+      Mutex,
+      OnceLock,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -57,8 +62,15 @@ const SIDE_ROOM: f32 = 12.0;
 const SMALLEST: f32 = 8.0;
 /// The width of the line around a hovered tile.
 const HOVER: f32 = 2.0;
-/// A banner's width over its height is at least this.
+/// A banner's width over its height until the CDN has told its own.
 const BANNER: f32 = 2.5;
+/// The shapes a banner may have, width over height.
+const SHAPES: std::ops::RangeInclusive<f32> = 1.0..=6.0;
+/// How many banners' shapes are kept before they are all forgotten.
+const SHAPES_KEPT: usize = 256;
+
+/// Banners' shapes by path, `None` while asked for or when the CDN gave none.
+static SHAPE: LazyLock<Mutex<HashMap<String, Option<f32>>>> = LazyLock::new(Mutex::default);
 
 static FOUND: OnceLock<TilePicture> = OnceLock::new();
 static ORIG_CONTENT: OnceLock<ChildFn> = OnceLock::new();
@@ -217,16 +229,87 @@ fn path(value: &str) -> Option<String> {
 }
 
 /// The address of `path`'s picture, at least `px` pixels large where there is
-/// a choice.
-fn address(path: &str, px: f32) -> String {
+/// a choice. With `moving`, an animated picture (its name starts `a_`) comes
+/// as a GIF, a little smaller as every frame is kept decoded.
+fn address(path: &str, px: f32, moving: bool) -> String {
    if path.starts_with("embed/") {
       return format!("{CDN}{path}.png");
    }
+   let animated = moving && path.rsplit('/').next().is_some_and(|name| name.starts_with("a_"));
+   let (kind, px) = if animated { ("gif", px * 0.75) } else { ("png", px) };
    let size = [256u16, 512, 1024]
       .into_iter()
       .find(|&size| f32::from(size) >= px)
       .unwrap_or(1024);
-   format!("{CDN}{path}.png?size={size}")
+   format!("{CDN}{path}.{kind}?size={size}")
+}
+
+/// The banner at `path`'s width over its height. Until a tiny copy of it has
+/// come from the CDN, off Discord's thread, this guesses [`BANNER`] and the
+/// tiles redraw once it is known.
+fn shape(path: &str) -> f32 {
+   let Ok(mut shapes) = SHAPE.lock() else {
+      return BANNER;
+   };
+   if let Some(known) = shapes.get(path) {
+      return known.unwrap_or(BANNER);
+   }
+   if shapes.len() >= SHAPES_KEPT {
+      shapes.clear();
+   }
+   shapes.insert(path.to_owned(), None);
+   drop(shapes);
+   let path = path.to_owned();
+   let asked = std::thread::Builder::new()
+      .name("sunbird-banner-shape".to_owned())
+      .spawn(move || {
+         let request = phoenix_runtime::fetch::Request {
+            url:              format!("{CDN}{path}.png?size=64"),
+            method:           "GET".to_owned(),
+            headers:          Vec::new(),
+            body:             None,
+            follow_redirects: true,
+         };
+         let found = crate::fetch::send(&request)
+            .ok()
+            .filter(|answer| (200..300).contains(&answer.status))
+            .and_then(|answer| proportions(&answer.body));
+         if let Some(found) = found
+            && let Ok(mut shapes) = SHAPE.lock()
+            && let Some(slot) = shapes.get_mut(&path)
+         {
+            *slot = Some(found);
+            drop(shapes);
+            crate::accessories::invalidate_discord_windows();
+         }
+      });
+   if asked.is_err() {
+      log::warn!("voice tiles: no thread to learn a banner's shape");
+   }
+   BANNER
+}
+
+/// A PNG or GIF's width over its height, from its header.
+fn proportions(bytes: &[u8]) -> Option<f32> {
+   let [width, height] = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16)? == b"IHDR" {
+      let word = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+      [word(16)?, word(20)?]
+   } else if bytes.starts_with(b"GIF8") {
+      let half = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+      [half(6)?, half(8)?]
+   } else {
+      return None;
+   };
+   #[expect(clippy::cast_precision_loss, reason = "a picture's sides are far below 2^24")]
+   let shape = width as f32 / height as f32;
+   (height > 0 && SHAPES.contains(&shape)).then_some(shape)
+}
+
+/// The size that covers a tile of `width` by `height` with a banner of
+/// `shape`, cropping only what spills past it.
+fn covering(shape: f32, width: f32, height: f32) -> [f32; 2] {
+   let wide = width.max(height * shape);
+   [wide, wide / shape]
 }
 
 /// Hooks the two calls that fill a tile. Without them tiles keep Discord's
@@ -351,14 +434,11 @@ fn layer(look: &Look, user: u64, picture: Picture, width: f32, height: f32) -> O
    let (row, col) = (Along::Center, Along::Center);
    let mut layer = cover(gpui::v_stack(0.0)?, row, col, |_| {});
    if let Some(banner) = &look.banner {
-      let tall = height.max(width / BANNER);
-      // Wide enough for any banner, which keeps its shape inside.
-      let mut back = block([4.0 * tall, tall])?;
-      let source = address(banner, width.max(BANNER * tall));
-      let _ = gpui::push_any(
-         &mut back,
-         &mut gpui::image_any(&source, 4.0 * tall, tall, 0.0)?,
-      );
+      // Its own shape, so it fills the tile as CSS's `cover` would, centred.
+      let [wide, tall] = covering(shape(banner), width, height);
+      let mut back = block([wide, tall])?;
+      let source = address(banner, wide, true);
+      let _ = gpui::push_any(&mut back, &mut gpui::image_any(&source, wide, tall, 0.0)?);
       let holder = cover(gpui::v_stack(0.0)?, row, col, |s| {
          s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
          s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
@@ -376,7 +456,7 @@ fn layer(look: &Look, user: u64, picture: Picture, width: f32, height: f32) -> O
          square = gpui::push_div(square, glow);
       }
    }
-   let source = address(look.avatar.as_ref()?, picture.side);
+   let source = address(look.avatar.as_ref()?, picture.side, false);
    let mut image = gpui::image_any(&source, picture.side, picture.side, picture.radius)?;
    let _ = gpui::push_any(&mut square, &mut image);
    let Spot { row, col } = picture.spot;
@@ -640,17 +720,65 @@ mod tests {
       }
       assert!(path(&"a".repeat(300)).is_none());
       assert_eq!(
-         address("avatars/1/a", 270.0),
+         address("avatars/1/a", 270.0, false),
          "https://cdn.discordapp.com/avatars/1/a.png?size=512"
       );
       assert_eq!(
-         address("banners/1/a", 4000.0),
+         address("banners/1/a", 4000.0, true),
          "https://cdn.discordapp.com/banners/1/a.png?size=1024"
       );
       assert_eq!(
-         address("embed/avatars/3", 270.0),
+         address("embed/avatars/3", 270.0, false),
          "https://cdn.discordapp.com/embed/avatars/3.png"
       );
+   }
+
+   #[test]
+   fn an_animated_banner_comes_as_a_gif() {
+      assert_eq!(
+         address("banners/1/a_9ad5", 557.0, true),
+         "https://cdn.discordapp.com/banners/1/a_9ad5.gif?size=512"
+      );
+      assert_eq!(
+         address("banners/1/a_9ad5", 1600.0, true),
+         "https://cdn.discordapp.com/banners/1/a_9ad5.gif?size=1024"
+      );
+      assert_eq!(
+         address("avatars/1/a_b2", 80.0, false),
+         "https://cdn.discordapp.com/avatars/1/a_b2.png?size=256"
+      );
+      assert_eq!(
+         address("banners/a_1/b", 557.0, true),
+         "https://cdn.discordapp.com/banners/a_1/b.png?size=1024"
+      );
+   }
+
+   #[test]
+   fn a_banner_header_gives_its_shape() {
+      let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+      png.extend(64u32.to_be_bytes());
+      png.extend(31u32.to_be_bytes());
+      assert!(close(proportions(&png).unwrap(), 64.0 / 31.0));
+      let mut gif = b"GIF89a".to_vec();
+      gif.extend(750u16.to_le_bytes());
+      gif.extend(370u16.to_le_bytes());
+      assert!(close(proportions(&gif).unwrap(), 750.0 / 370.0));
+      let mut tall = b"GIF89a".to_vec();
+      tall.extend(10u16.to_le_bytes());
+      tall.extend(0u16.to_le_bytes());
+      assert_eq!(proportions(&tall), None);
+      assert_eq!(proportions(b"<html>"), None);
+      assert_eq!(proportions(&png[..20]), None);
+   }
+
+   #[test]
+   fn a_banner_covers_its_tile() {
+      // The owner's tile and banner: wider than the tile, cropped at the sides.
+      let [wide, tall] = covering(750.0 / 370.0, 493.0, 275.0);
+      assert!(wide >= 493.0 && close(tall, 275.0) && close(wide / tall, 750.0 / 370.0));
+      // A narrow tile crops the top and bottom instead.
+      let [wide, tall] = covering(2.5, 200.0, 40.0);
+      assert!(close(wide, 200.0) && close(tall, 80.0));
    }
 
    #[test]
