@@ -118,6 +118,8 @@ pub unsafe fn paint(scene: usize) -> Option<Painted> {
       // SAFETY: `ptr` holds `len` live quads.
       let items = unsafe { std::slice::from_raw_parts_mut(ptr as *mut Quad, len) };
       let mut hash = DefaultHasher::new();
+      // One moment for the whole scene, so a bar's parts agree.
+      let now = crate::gpui::now_ms();
       for quad in items {
          let Some(marker) = marker(quad) else {
             continue;
@@ -125,9 +127,9 @@ pub unsafe fn paint(scene: usize) -> Option<Painted> {
          let original = *quad;
          painted.saved.push((std::ptr::from_mut(quad), original));
          match marker.part {
-            Part::Glow(reach) => draw_glow(quad, reach, voice_meters::lit(marker.slot)),
-            Part::Ring => draw_ring(quad, voice_meters::lit(marker.slot)),
-            _ => draw(quad, marker, voice_meters::shown(marker.slot)),
+            Part::Glow(reach) => draw_glow(quad, reach, voice_meters::lit(marker.slot, now)),
+            Part::Ring => draw_ring(quad, voice_meters::lit(marker.slot, now)),
+            _ => draw(quad, marker, voice_meters::shown(marker.slot, now)),
          }
          hash.write(quad);
       }

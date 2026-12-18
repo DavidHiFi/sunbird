@@ -192,7 +192,8 @@ mod imp {
          .any(|window| window.shown)
    }
 
-   /// Notes whether the scene `window` just presented had voice meters.
+   /// Notes whether the scene `window` just presented had voice meters, and
+   /// keeps it presenting every frame while one of them glides.
    #[cfg(windows)]
    fn note_meters(window: usize) {
       let shown = crate::voice_meters::take_drawn();
@@ -205,6 +206,11 @@ mod imp {
       else {
          return;
       };
+      if shown && crate::voice_meters::moving() {
+         // SAFETY: as in `present_detour`, the window's own flag on the
+         // thread presenting it.
+         unsafe { std::ptr::with_exposed_provenance_mut::<u8>(flag).write(1) };
+      }
       let mut windows = METER_WINDOWS
          .lock()
          .unwrap_or_else(PoisonError::into_inner);

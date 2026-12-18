@@ -81,6 +81,9 @@ const GLOW_MS: f32 = 250.0;
 const SLOTS: usize = 4096;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// Whether any meter is still gliding, so windows showing meters present every
+/// frame until the next reading.
+static MOVING: AtomicBool = AtomicBool::new(false);
 static WATCHING: AtomicBool = AtomicBool::new(false);
 static REQUESTED: AtomicU64 = AtomicU64::new(0);
 static FLOOR: AtomicU32 = AtomicU32::new((-60.0f32).to_bits());
@@ -225,7 +228,9 @@ impl Spec {
    }
 }
 
-/// A bar's level and its peak line, as shares of its height.
+/// A bar's level and its peak line, as shares of its height, as of the last
+/// reading. [`Meter::at`] carries them on to any later moment, so a bar glides
+/// at the display's rate between readings instead of jumping at the sampler's.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Meter {
    level:   f32,
@@ -234,17 +239,19 @@ struct Meter {
    seen:    u64,
    /// How far the glow around a speaker's picture has come, `0.0..=1.0`.
    glow:    f32,
+   /// Where the bar is heading, as a share of its height.
+   target:  f32,
+   /// Whether the glow is coming or going.
+   lit:     bool,
+   /// The floor the reading was taken against, in dB.
+   floor:   f32,
 }
 
 impl Meter {
    /// Brings the glow closer to being `lit` by `passed` milliseconds.
    fn fade(&mut self, lit: bool, passed: u64) {
-      let step = millis(passed) / GLOW_MS;
-      self.glow = if lit {
-         (self.glow + step).min(1.0)
-      } else {
-         (self.glow - step).max(0.0)
-      };
+      self.lit = lit;
+      self.glow = faded(self.glow, lit, passed);
    }
 
    /// Moves towards `db` at `now`.
@@ -254,23 +261,77 @@ impl Meter {
       self.level = if self.seen == 0 {
          target
       } else {
-         let tau = if target >= self.level {
-            ATTACK_MS
-         } else {
-            RELEASE_MS
-         };
-         let left = (-millis(now.saturating_sub(before)) / tau).exp();
-         (self.level - target).mul_add(left, target)
+         glided(self.level, target, now.saturating_sub(before))
       };
       self.seen = now.max(1);
+      self.target = target;
+      self.floor = floor;
       if target >= self.peak {
          self.peak = target;
          self.peak_at = now;
       } else {
-         let held = before.max(self.peak_at + PEAK_HOLD_MS);
-         let fall = PEAK_FALL_DB_PER_S * millis(now.saturating_sub(held)) / (1000.0 * -floor);
-         self.peak = (self.peak - fall).max(self.level);
+         self.peak = fallen(self.peak, self.peak_at, before, now, floor).max(self.level);
       }
+   }
+
+   /// The bar, peak line and glow at `now`, carried on from the last reading
+   /// towards the same target. A reading at `now` with that target lands on
+   /// the same values, so the bar never jumps back.
+   fn at(&self, now: u64) -> Self {
+      if self.seen == 0 || now <= self.seen {
+         return *self;
+      }
+      let passed = now - self.seen;
+      let level = glided(self.level, self.target, passed);
+      let peak = if self.target >= self.peak {
+         self.peak
+      } else {
+         fallen(self.peak, self.peak_at, self.seen, now, self.floor).max(level)
+      };
+      Self {
+         level,
+         peak,
+         glow: faded(self.glow, self.lit, passed),
+         ..*self
+      }
+   }
+
+   /// Whether anything drawn of it changes between `now` and `later`.
+   fn moves(&self, now: u64, later: u64) -> bool {
+      let (a, b) = (self.at(now), self.at(later));
+      (a.level - b.level).abs() > STEP
+         || (a.peak - b.peak).abs() > STEP
+         || (a.glow - b.glow).abs() > STEP
+   }
+}
+
+/// A bar's level `passed` milliseconds on, rising and falling at their own
+/// pace towards `target`.
+fn glided(level: f32, target: f32, passed: u64) -> f32 {
+   let tau = if target >= level {
+      ATTACK_MS
+   } else {
+      RELEASE_MS
+   };
+   let left = (-millis(passed) / tau).exp();
+   (level - target).mul_add(left, target)
+}
+
+/// A peak line set at `peak_at` and last seen at `before`, at `now`: held,
+/// then falling.
+fn fallen(peak: f32, peak_at: u64, before: u64, now: u64, floor: f32) -> f32 {
+   let held = before.max(peak_at + PEAK_HOLD_MS);
+   let floor = if floor < 0.0 { floor } else { -60.0 };
+   peak - PEAK_FALL_DB_PER_S * millis(now.saturating_sub(held)) / (1000.0 * -floor)
+}
+
+/// A glow `passed` milliseconds on.
+fn faded(glow: f32, lit: bool, passed: u64) -> f32 {
+   let step = millis(passed) / GLOW_MS;
+   if lit {
+      (glow + step).min(1.0)
+   } else {
+      (glow - step).max(0.0)
    }
 }
 
@@ -288,13 +349,26 @@ struct Held {
    db:    f32,
    /// The tenths of a dB last written above the meter, `None` before any was.
    drawn: Option<i32>,
+   /// Whether it was written on a tile, in tenths, or on a row, in whole dB.
+   tile:  bool,
 }
 
 impl Held {
    const NONE: Self = Self {
       db:    f32::NEG_INFINITY,
       drawn: None,
+      tile:  false,
    };
+
+   /// What is written for `tenths`, so a change too small to show redraws
+   /// nothing.
+   const fn written(tenths: Option<i32>, tile: bool) -> i32 {
+      match tenths {
+         None => i32::MIN,
+         Some(tenths) if tile => tenths,
+         Some(tenths) => (tenths + 5).div_euclid(10),
+      }
+   }
 
    /// The held peak in tenths of a dB, `None` below the meter's floor.
    #[expect(clippy::cast_possible_truncation, reason = "a few hundred at most")]
@@ -418,7 +492,8 @@ impl State {
       }
       let held = self.held.get_mut(usize::from(slot))?;
       let tenths = held.tenths(spec.floor);
-      held.drawn = Some(tenths.unwrap_or(i32::MIN));
+      held.drawn = Some(Held::written(tenths, tile));
+      held.tile = tile;
       Some(number_of(tenths, tile))
    }
 
@@ -427,7 +502,7 @@ impl State {
    fn numbers_changed(&mut self, floor: f32) -> bool {
       let mut changed = false;
       for held in &mut self.held {
-         let now = held.tenths(floor).unwrap_or(i32::MIN);
+         let now = Held::written(held.tenths(floor), held.tile);
          if held.drawn.is_some_and(|drawn| drawn != now) {
             held.drawn = Some(now);
             changed = true;
@@ -502,6 +577,17 @@ impl State {
       }
       Seen { changed, moved }
    }
+
+   /// Whether anyone's meter changes between `now` and `later`.
+   fn moving(&self, now: u64, later: u64) -> bool {
+      let slots = self.slots.as_ref();
+      self.present.iter().any(|(key, _)| {
+         slots
+            .and_then(|slots| slots.get(key))
+            .and_then(|&slot| self.meters.get(usize::from(slot)))
+            .is_some_and(|meter| meter.moves(now, later))
+      })
+   }
 }
 
 /// The dB a meter moves to for `level`. The voice engine measures other people
@@ -545,11 +631,11 @@ pub fn armed() -> bool {
 
 /// What `slot`'s meter shows now, its peak line left out when off or too low
 /// to draw. `None` when the account left the call.
-pub fn shown(slot: u16) -> Option<(f32, Option<f32>)> {
+pub fn shown(slot: u16, now: u64) -> Option<(f32, Option<f32>)> {
    if !armed() {
       return None;
    }
-   let meter = *state().meters.get(usize::from(slot))?;
+   let meter = state().meters.get(usize::from(slot))?.at(now);
    let peak = PEAK.load(Ordering::Relaxed) && meter.peak > 0.01;
    Some((meter.level, peak.then_some(meter.peak)))
 }
@@ -592,13 +678,19 @@ pub fn glow_slot(user: u64, glow: Glow) -> Option<u16> {
 
 /// How lit `slot`'s glow is now, and its colors. `None` when the account left
 /// the call.
-pub fn lit(slot: u16) -> Option<(f32, [u32; 2])> {
+pub fn lit(slot: u16, now: u64) -> Option<(f32, [u32; 2])> {
    if !armed() {
       return None;
    }
    let state = state();
-   let lit = state.meters.get(usize::from(slot))?.glow;
+   let lit = state.meters.get(usize::from(slot))?.at(now).glow;
    Some((lit, state.glow.colors))
+}
+
+/// Whether a meter is still on its way, so a window that shows meters wants
+/// its next frame.
+pub fn moving() -> bool {
+   armed() && MOVING.load(Ordering::Acquire)
 }
 
 /// Whether the account deafened itself in its call.
@@ -628,12 +720,15 @@ fn heard(levels: &[Level], own: Own) -> Option<Duration> {
    let levels = if wanted { levels } else { &[] };
    let now = now_ms();
    let floor = f32::from_bits(FLOOR.load(Ordering::Relaxed));
-   let (seen, numbers) = {
+   let tick = voice::every(FPS.load(Ordering::Relaxed));
+   let (seen, numbers, moving) = {
       let mut state = state();
       let seen = state.take(levels, own, floor, now);
       let due = now.saturating_sub(NUMBERED.load(Ordering::Relaxed)) >= NUMBERS_MS;
-      (seen, due && state.numbers_changed(floor))
+      let later = now + u64::try_from(tick.as_millis()).unwrap_or(u64::MAX / 2);
+      (seen, due && state.numbers_changed(floor), state.moving(now, later))
    };
+   MOVING.store(moving, Ordering::Release);
    if numbers {
       NUMBERED.store(now, Ordering::Relaxed);
    }
@@ -651,10 +746,9 @@ fn heard(levels: &[Level], own: Own) -> Option<Duration> {
       WATCHING.store(false, Ordering::Release);
       return None;
    }
-   if seen.moved {
+   if seen.moved || moving {
       frames::present_meters();
    }
-   let tick = voice::every(FPS.load(Ordering::Relaxed));
    Some(if frames::meters_shown() {
       tick
    } else {
@@ -1202,6 +1296,62 @@ mod tests {
    }
 
    #[test]
+   fn a_bar_glides_between_readings_without_jumping() {
+      let mut meter = Meter::default();
+      meter.step(f32::NEG_INFINITY, QUIET, 1000);
+      meter.step(0.0, QUIET, 1001);
+      for later in [1005, 1013, 1026, 1066] {
+         let drawn = meter.at(later);
+         let mut read = meter;
+         read.step(0.0, QUIET, later);
+         assert!(close(drawn.level, read.level) && close(drawn.peak, read.peak), "{later}");
+      }
+      // Drawn twice inside one reading, the bar has moved on.
+      assert!(meter.at(1010).level > meter.at(1005).level);
+      assert!(meter.at(1005).level > meter.level);
+   }
+
+   #[test]
+   fn a_drawn_peak_falls_like_a_read_one() {
+      let mut meter = Meter::default();
+      meter.step(0.0, QUIET, 1000);
+      meter.step(f32::NEG_INFINITY, QUIET, 1100);
+      let mut read = meter;
+      read.step(f32::NEG_INFINITY, QUIET, 3500);
+      assert!(close(meter.at(3500).peak, 0.8) && close(read.peak, 0.8));
+      assert!(close(meter.at(2000).peak, 1.0));
+   }
+
+   #[test]
+   fn a_glow_fades_between_readings() {
+      let mut meter = Meter::default();
+      meter.step(-20.0, QUIET, 1000);
+      meter.fade(true, 0);
+      assert!(close(meter.at(1125).glow, 0.5) && close(meter.at(9000).glow, 1.0));
+      meter.glow = 1.0;
+      meter.fade(false, 0);
+      assert!(close(meter.at(1125).glow, 0.5) && close(meter.at(1000).glow, 1.0));
+   }
+
+   #[test]
+   fn only_a_meter_on_its_way_wants_frames() {
+      let mut meter = Meter::default();
+      meter.step(-30.0, QUIET, 1000);
+      assert!(!meter.moves(1000, 1066));
+      meter.step(0.0, QUIET, 1066);
+      assert!(meter.moves(1066, 1100));
+      // Settled at the top; the peak holds there.
+      assert!(!meter.moves(3000, 3066));
+      meter.step(f32::NEG_INFINITY, QUIET, 3066);
+      assert!(meter.moves(3066, 3132));
+      let mut state = State::new();
+      state.take(&[level(8, -20.0, false, false)], HEARD, QUIET, 1000);
+      assert!(!state.moving(1000, 1066));
+      state.take(&[level(8, -20.0, true, false)], HEARD, QUIET, 1066);
+      assert!(state.moving(1066, 1132));
+   }
+
+   #[test]
    fn a_peak_holds_then_falls_to_the_bar() {
       let mut meter = Meter::default();
       meter.step(0.0, QUIET, 1000);
@@ -1315,6 +1465,19 @@ mod tests {
       assert_eq!(text(&mut state).as_deref(), Some("-12.5"));
       assert!(state.reset(0) && !state.reset(5));
       assert_eq!(text(&mut state).as_deref(), Some("-inf"));
+   }
+
+   #[test]
+   fn a_row_number_redraws_only_when_its_whole_db_changes() {
+      let mut state = State::new();
+      let all = asks("number=all");
+      state.take(&[level(8, -20.4, true, false)], HEARD, QUIET, 1000);
+      let row = state.number(8, 0, &all, false).map(|number| number.text);
+      assert_eq!(row.as_deref(), Some("-20"));
+      state.take(&[level(8, -19.8, true, false)], HEARD, QUIET, 1066);
+      assert!(!state.numbers_changed(QUIET), "-19.8 still reads -20");
+      state.take(&[level(8, -19.2, true, false)], HEARD, QUIET, 1132);
+      assert!(state.numbers_changed(QUIET), "-19.2 reads -19");
    }
 
    #[test]
