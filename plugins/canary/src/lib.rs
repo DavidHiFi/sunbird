@@ -16,12 +16,19 @@ use sunbird::plugin::{
       Subscription,
       subscribe,
    },
+   host::{
+      now,
+      running_on,
+   },
    log::{
       Level,
       write,
    },
    stores::sql,
-   types::Place,
+   types::{
+      Place,
+      Platform,
+   },
    ui::{
       Action,
       Button,
@@ -138,6 +145,12 @@ struct Canary;
 )]
 impl Plugin for Canary {
    async fn init() -> Result<(), String> {
+      let client = match running_on() {
+         Platform::Android | Platform::Ios => "mobile",
+         Platform::Windows | Platform::Linux | Platform::Macos => "desktop",
+      };
+
+      say(format!("start {client} {}", now()));
       let mut held = Held::default();
       for (at, slot) in SLOTS.into_iter().enumerate() {
          held._buttons.extend(asked(slot.name(), button(at, slot)));

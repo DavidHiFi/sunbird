@@ -1,6 +1,6 @@
 //! Discord's own API requests and their responses for the network panel.
 //!
-//! Kept in memory only while the debug shell is on. Headers are kept with the
+//! Kept in memory only while the debug shell listens. Headers are kept with the
 //! credential ones (`CREDENTIALS`) masked, so the session's `authorization`
 //! value never reaches an entry.
 
@@ -109,12 +109,13 @@ impl Body {
 }
 
 /// Logins, MFA and `OAuth2` grants, and any body with a token or password
-/// field (like a password change and its reply, which holds the new token).
+/// field (like a password change and its reply, which holds the new token, or
+/// the connections list, which holds each linked account's access token).
 // ponytail: key match on compact JSON, misses a credential under another name.
-fn secret(path: &str, text: &str) -> bool {
+pub(crate) fn secret(path: &str, text: &str) -> bool {
    path.starts_with("/auth/")
       || path.starts_with("/oauth2/")
-      || ["\"token\"", "\"password\""]
+      || ["\"token\"", "\"password\"", "\"access_token\""]
          .iter()
          .any(|key| text.contains(key))
 }
@@ -136,10 +137,10 @@ fn log() -> MutexGuard<'static, VecDeque<Exchange>> {
    LOG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Logs a request to `path` when the debug shell is on, returning its id for
-/// [`finish`].
+/// Logs a request to `path` while the debug shell listens, returning its id
+/// for [`finish`].
 pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
-   if !remote::enabled() {
+   if !remote::listening() {
       return None;
    }
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -250,7 +251,9 @@ mod tests {
 
    #[test]
    fn logs_headers_but_never_credentials() {
+      let _shell = remote::testing::hold();
       remote::set_flag(true);
+      remote::testing::listen();
       let headers = vec![
          ("Authorization".to_owned(), TOKEN.to_owned()),
          ("X-Super-Properties".to_owned(), "props".to_owned()),
@@ -258,10 +261,12 @@ mod tests {
       let url = "https://discord.com/api/v9/channels/1/messages?limit=50";
       let _ = discord::observe_request("GET", url, &headers, b"");
       let watched = discord::watch_logged("GET", url, &headers, b"{\"q\":1}", None).unwrap();
-      discord::log_response_headers(&watched, &[
-         ("Set-Cookie".to_owned(), TOKEN.to_owned()),
-         ("X-RateLimit-Remaining".to_owned(), "4".to_owned()),
-      ]);
+      discord::log_response_headers(&watched, || {
+         vec![
+            ("Set-Cookie".to_owned(), TOKEN.to_owned()),
+            ("X-RateLimit-Remaining".to_owned(), "4".to_owned()),
+         ]
+      });
       let (status, _) = discord::run_response_hooks(watched, 200, b"[{\"id\":\"2\"}]".to_vec());
       assert_eq!(status, 200);
 
@@ -294,6 +299,11 @@ mod tests {
       assert!(Body::of("/users/@me", b"{\"token\":\"x\"}").text.is_none());
       assert!(
          Body::of("/users/@me", b"{\"password\":\"x\"}")
+            .text
+            .is_none()
+      );
+      assert!(
+         Body::of("/users/@me/connections", b"[{\"access_token\":\"x\"}]")
             .text
             .is_none()
       );

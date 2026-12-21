@@ -32,14 +32,14 @@ use crate::{
 
 /// The strip Discord's title row leaves, measured on the running client.
 pub const STRIP_PX: f32 = 32.0;
+/// Back and forward, above the DM button. The server rail is this wide.
+pub const NAV_PX: f32 = 72.0;
 /// The header bar's icons and the boxes around them.
 const ICON_PX: f32 = 18.0;
 const CELL_PX: f32 = 24.0;
 const GAP_PX: f32 = 8.0;
 /// Between the last button and the window's edge.
 const EDGE_PX: f32 = 8.0;
-/// `JustifyContent::FlexEnd`.
-const JUSTIFY_END: u8 = 3;
 
 struct Entry {
    button: buttons::Button,
@@ -110,36 +110,60 @@ pub fn reroute() {
    }
 }
 
-/// The strip's row with the buttons at its right end, or None while there are
-/// none to draw.
-pub fn bar() -> Option<RawDiv> {
-   let mut cells = ENTRIES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .filter_map(|entry| buttons::title_cell(&entry.button, ICON_PX, (CELL_PX - ICON_PX) / 2.0))
-      .collect::<Vec<_>>();
-   DRAWN.store(cells.len(), Ordering::Release);
-   if cells.is_empty() {
-      return None;
+/// Hides the app icon and everything after back and forward.
+///
+/// The title row's children are the app icon, back, forward, then the inbox
+/// and help. The icon and the later buttons stay hidden. Back and forward
+/// stay, in the rail above the DM button.
+pub fn retain_arrows(div: &mut RawDiv) {
+   let Some(items) = children(div) else {
+      return;
+   };
+   if items.len() < 3 {
+      return;
    }
-   let mut bar = h_row(GAP_PX, false)?;
-   style_div(&mut bar, |s| {
-      s.length(s.at.size[0], W_FULL);
-      s.length(s.at.size[1], gpui_px(STRIP_PX));
-      s.length(s.at.padding[1], gpui_px(EDGE_PX));
-      s.set(s.at.justify_content, JUSTIFY_END);
-      s.float(s.at.flex_shrink, 0.0);
-   });
-   for cell in &mut cells {
-      push_any(&mut bar, cell);
+   // SAFETY: each element is moved out and its holder written back.
+   unsafe {
+      let icon = std::ptr::read(&items[0]);
+      std::ptr::write(&mut items[0], crate::views::hide(icon));
+      for item in items.iter_mut().skip(3) {
+         let taken = std::ptr::read(item);
+         std::ptr::write(item, crate::views::hide(taken));
+      }
    }
-   Some(bar)
 }
 
-/// Nothing draws in the strip any more.
-pub fn cleared() {
+/// The title row's children, when this `Div` still holds them.
+fn children(div: &mut RawDiv) -> Option<&mut [crate::gpui::RawAnyElement]> {
+   let layout = crate::gpui::layout()?;
+   const INLINE: usize = 2;
+   // SAFETY: `div` is the live title row, and its children sit at the
+   // decoded offset as a `SmallVec<[AnyElement; 2]>`.
+   unsafe {
+      let children = div.as_mut_ptr().cast::<u8>().add(layout.div.children);
+      let capacity = children.add(8 * 8).cast::<usize>().read_unaligned();
+      if capacity <= INLINE {
+         Some(std::slice::from_raw_parts_mut(
+            children.cast::<crate::gpui::RawAnyElement>(),
+            capacity,
+         ))
+      } else {
+         let [heap, len] = children.cast::<[usize; 2]>().read_unaligned();
+         Some(std::slice::from_raw_parts_mut(
+            std::ptr::with_exposed_provenance_mut::<crate::gpui::RawAnyElement>(heap),
+            len,
+         ))
+      }
+   }
+}
+
+/// The title row above the DM button, holding only the arrows. `nav` is the
+/// row, already clipped to [`NAV_PX`]. The plugin buttons stay out of the
+/// strip: spreading them across the top read as scattered icons with huge
+/// gaps (owner, 21 Dec), and he never asked for them there.
+pub fn place(nav: RawDiv) -> RawDiv {
    DRAWN.store(0, Ordering::Release);
+   nav
 }
 
 /// Whether a press at `(x, y)` in a client area `width` wide drags the window:
@@ -167,6 +191,7 @@ fn drags_with(count: usize, x: i32, y: i32, width: i32, scale: f32) -> bool {
    count > 0
       && y >= 0
       && (y as f32) < STRIP_PX * scale
+      && (x as f32) >= NAV_PX * scale
       && (x as f32) < cluster_px(count).mul_add(-scale, width as f32)
 }
 
@@ -211,10 +236,19 @@ mod tests {
 
    #[test]
    fn the_strip_follows_the_display_scale() {
-      assert!(drags_with(2, 100, 47, 1920, 1.5));
-      assert!(!drags_with(2, 100, 48, 1920, 1.5));
+      assert!(drags_with(2, 108, 47, 1920, 1.5));
+      assert!(!drags_with(2, 108, 48, 1920, 1.5));
       assert!(drags_with(2, 1823, 10, 1920, 1.5));
       assert!(!drags_with(2, 1824, 10, 1920, 1.5));
+   }
+
+   #[test]
+   fn the_arrows_above_the_dm_button_do_not_drag() {
+      assert!(!drags_with(6, 0, 10, 1280, 1.0));
+      assert!(!drags_with(6, 71, 31, 1280, 1.0));
+      assert!(drags_with(6, 72, 10, 1280, 1.0));
+      assert!(!drags_with(2, 107, 10, 1920, 1.5));
+      assert!(drags_with(2, 108, 10, 1920, 1.5));
    }
 
    #[test]

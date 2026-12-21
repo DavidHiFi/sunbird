@@ -22,7 +22,6 @@ use rquickjs::{
 use crate::{
    accessories,
    context_menu,
-   double_click,
    emoji,
    holds,
    js::{
@@ -39,10 +38,61 @@ use crate::{
    },
    members::Place,
    server_tooltip,
-   shortcuts,
    sticker,
    toolbar,
 };
+
+/// What a floating panel's plugin asked to hear about it. The panel itself
+/// lives in `crate::floating_panels`, which only knows ids.
+pub struct PanelHandlers<'js> {
+   /// The plugin that opened it, so unloading one takes its panels with it.
+   pub plugin:      String,
+   pub on_close:    Option<Function<'js>>,
+   pub on_move:     Option<Function<'js>>,
+   pub on_minimize: Option<Function<'js>>,
+}
+
+/// The `phoenix.ui.openPage` page on screen and the plugin that opened it,
+/// which unloading that plugin closes.
+pub struct OpenPage {
+   pub plugin: String,
+   /// The modal's id, which closes it.
+   pub modal:  u64,
+   /// The id its sections are keyed by, which frees their boxes.
+   pub page:   u64,
+}
+
+/// Which kind of section a handler belongs to, so a report is only run by
+/// the handler of the kind that sent it: a plugin can put something else in
+/// a section's place while its drag or its keystroke is still in flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+   /// A track, with its scale and thumb count, so a drag of another track in
+   /// this place cannot hand its numbers to this one.
+   Track(crate::slider::Shape),
+   Toggle,
+   Text,
+   /// A select, with a hash of the values its menu offers.
+   Pick(u64),
+}
+
+/// A page's or panel's section handler.
+pub struct SectionHandler<'js> {
+   pub plugin: String,
+   pub kind:   ControlKind,
+   pub func:   Function<'js>,
+}
+
+/// What a floating panel's header item presses.
+pub struct HeaderPress<'js> {
+   pub plugin: String,
+   pub func:   Function<'js>,
+   /// The number of the header row it was handed in, so a press on a row an
+   /// update replaced runs nothing.
+   pub header: u64,
+}
+
+type ShortcutHandler<'js> = (u64, String, Option<Shortcut>, Function<'js>);
 
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
 /// next to the core's registry.
@@ -67,23 +117,40 @@ pub struct Desktop<'js> {
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
+   /// The handler of a page's or floating panel's track, switch, field or
+   /// select, keyed by page and place so a drag or keystroke keeps one
+   /// callback across the redraws it causes.
+   pub page_controls:    RefCell<HashMap<(u64, usize), SectionHandler<'js>>>,
+   /// What a floating panel's header items press, by panel and place, with
+   /// the number of the row they were handed in so a press queued against an
+   /// older row runs nothing. Apart from `page_controls`, since a header is
+   /// replaced on its own.
+   pub panel_headers:    RefCell<HashMap<(u64, usize), HeaderPress<'js>>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
+   /// `phoenix.ui.showFloatingPanel` panels, keyed by floating panel id.
+   pub floating_panels:  RefCell<HashMap<u64, PanelHandlers<'js>>>,
+   /// The newest `phoenix.ui.openPage` page: a page replaces the one before.
+   pub open_page:        RefCell<Option<OpenPage>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.messages.onStickerPick` handlers by id and plugin.
    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
+   pub spoiler_ctrl_clicks: RefCell<Vec<(u64, String, Function<'js>)>>,
+   pub row_ctrl_clicks: RefCell<Vec<(u64, String, Function<'js>)>>,
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.onEvent("rowClick")` handlers by id and plugin.
+   pub row_clicks:       RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addServerListButton` presses by id and plugin.
    pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
-   /// `phoenix.ui.addShortcut` handlers by id and plugin.
-   pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
+   /// Global bindings are matched by ID on Windows, focused ones by chord.
+   pub shortcuts:        RefCell<Vec<ShortcutHandler<'js>>>,
    /// `phoenix.ui.addUserPanel` panels by id and plugin.
    pub user_panels:      RefCell<Vec<(u64, String)>>,
    /// The presses of those panels' buttons.
@@ -174,6 +241,30 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .borrow_mut()
       .retain(|_, (plugin, _)| plugin != name);
    crate::notices::remove_plugin(name);
+   registry
+      .floating_panels
+      .borrow_mut()
+      .retain(|_, handlers| handlers.plugin != name);
+   registry
+      .page_controls
+      .borrow_mut()
+      .retain(|_, handler| handler.plugin != name);
+   registry
+      .panel_headers
+      .borrow_mut()
+      .retain(|_, press| press.plugin != name);
+   crate::floating_panels::close_owner(name);
+   // A page left open would show controls whose handlers are gone, and
+   // `close_page` also takes it out from under a dialog.
+   let page = registry
+      .open_page
+      .borrow_mut()
+      .take_if(|page| page.plugin == name);
+   if let Some(page) = page
+      && crate::modal::close_page(page.modal)
+   {
+      crate::modal::recycle_page_later(Some(page.page), &[]);
+   }
 
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);
@@ -183,10 +274,13 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry.sticker_pickers.borrow_mut().retain(|(_, plugin, _)| plugin != name);
    sticker::set_active(!registry.sticker_pickers.borrow().is_empty());
 
-   let mut taps = registry.double_taps.borrow_mut();
-   taps.retain(|(_, plugin, _)| plugin != name);
-   double_click::set_active(!taps.is_empty());
-   drop(taps);
+   registry.double_taps.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   registry.row_clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   ui::refresh_row_clicks(&registry);
+   for clicks in [&registry.spoiler_ctrl_clicks, &registry.row_ctrl_clicks] {
+      clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+   }
+   ui::sync_ctrl_clicks(&registry);
 
    registry
       .header_buttons
@@ -202,17 +296,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    ui::unload_composer_buttons(&registry, name);
    ui::unload_rail_buttons(&registry, name);
 
-   registry
-      .shortcuts
-      .borrow_mut()
-      .retain(|(_, plugin, shortcut, _)| {
-         let held = plugin == name;
-         if held {
-            shortcuts::release(shortcut);
-         }
-         !held
-      });
-
+   ui::unload_shortcuts(&registry, name);
    ui::unload_user_panels(&registry, name);
    crate::views::remove(None, name);
 

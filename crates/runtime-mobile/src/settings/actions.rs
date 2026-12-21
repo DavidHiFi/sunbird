@@ -7,15 +7,26 @@ use phoenix_runtime::{
    Control,
    PluginInfo,
    installer::Installed,
+   repos::{
+      self,
+      Fetch,
+      Repo,
+   },
    update::Catalog,
 };
+use phoenix_themes::{
+   Param,
+   ParamKind,
+   Picked,
+};
+use serde_json::Value;
 
 use crate::settings::{
    Field,
    Job,
    LOG_QUEUED,
    Press,
-   TITLE,
+   WORKER,
    settings,
    theme::Color,
 };
@@ -26,19 +37,23 @@ fn plugin(index: usize) -> Option<PluginInfo> {
 
 /// Makes the runtime calls `job` asks for. They take the engine lock, so they
 /// run before the settings lock is taken.
-pub fn act(job: &Job) {
+pub fn act(job: &Job, haptics: &mut super::haptics::Haptics) {
    match *job {
+      Job::Haptic(ref kind) => haptics.remember(kind),
       Job::Log => LOG_QUEUED.store(false, Ordering::Relaxed),
-      // The editor is multiline: Enter is a newline there, and Save saves.
-      Job::Submit(Field::Code(_))
-      | Job::NavigateTo(_)
-      | Job::Draft(..)
-      | Job::Refresh
-      | Job::ThemeChanged => {},
-      Job::Submit(field) => submit(field),
+      Job::NavigateTo(_) | Job::Draft(..) | Job::Refresh | Job::ThemeChanged => {},
+      Job::PickedTheme(ref picked) => {
+         let result = match picked {
+            Ok(Some((file, bytes))) => crate::themes::looks::import(file, bytes),
+            Ok(None) => return,
+            Err(err) => Err(format!("The file picker failed: {err}")),
+         };
+         theme_status(result);
+      },
       Job::Picked(ref picked) => {
          match picked {
             Ok(Some((file, bytes))) => {
+               let file = if file.is_empty() { "plugin.js" } else { file };
                installed(phoenix_runtime::install_file(file, bytes.clone()), file);
             },
             Ok(None) => {},
@@ -51,11 +66,46 @@ pub fn act(job: &Job) {
             },
          }
       },
-      Job::Press(pressed) => press(pressed),
+      Job::Press(pressed) => {
+         if feedback(pressed) {
+            haptics.play();
+         }
+         press(pressed);
+      },
    }
 }
 
+const fn feedback(pressed: Press) -> bool {
+   matches!(
+      pressed,
+      Press::Toggle(_)
+         | Press::Setting(..)
+         | Press::Choose(..)
+         | Press::ToggleStaff
+         | Press::ToggleRemoteShell
+         | Press::ToggleChannel
+         | Press::ToggleTheme(_)
+         | Press::ThemeParam(..)
+         | Press::ToggleHideInstalled
+         | Press::OpenPlugin(_)
+         | Press::Listed(_)
+         | Press::RepoListed(..)
+   )
+}
+
 fn submit(field: Field) {
+   // The editor is multiline: Enter is a newline there, and Save saves.
+   if matches!(field, Field::Code(_)) {
+      return;
+   }
+   // Search boxes keep their text: "go" only dismisses the keyboard, and the
+   // next keystroke still filters.
+   if matches!(field, Field::Search(_)) {
+      if let Err(err) = crate::host::send(crate::host::Method::KeyboardDismiss, &[], Vec::new()) {
+         log::warn!("settings: the keyboard stays up: {err}");
+      }
+      return;
+   }
    let Some(draft) = settings().drafts.remove(&field) else {
       return;
    };
@@ -65,6 +115,9 @@ fn submit(field: Field) {
       Field::Install if !input.is_empty() => {
          installed(phoenix_runtime::install(input), input);
       },
+      Field::ThemeUrl if !input.is_empty() => theme_status(crate::themes::looks::download(input)),
+      Field::ThemeParam(theme, at) => pick_param(theme, at, |param, _| typed(param, input)),
+      Field::Repository if !input.is_empty() => add_repo(draft.clone()),
       Field::Setting(index, at) => {
          let Some(plugin) = plugin(index) else {
             return;
@@ -74,7 +127,11 @@ fn submit(field: Field) {
          };
          let value = match setting.control {
             Control::Text(_) | Control::Secret(_) => Chosen::Text(draft.clone()),
-            Control::Number(_) => {
+            Control::Color(_) => {
+               let digits = input.strip_prefix('#').unwrap_or(input);
+               Chosen::Text(format!("#{digits}"))
+            },
+            Control::Number(_) | Control::Slider { .. } => {
                let Ok(number) = input.parse::<f64>() else {
                   log::error!(
                      "[{}] {}: {input:?} is not a number",
@@ -89,17 +146,33 @@ fn submit(field: Field) {
             | Control::Select { .. }
             | Control::Multi { .. }
             | Control::Button
-            | Control::Notice { .. } => return,
+            | Control::Notice { .. }
+            | Control::Shortcut { .. } => return,
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
-      Field::Eval | Field::Install | Field::Code(_) => {},
+      Field::Eval
+      | Field::Install
+      | Field::ThemeUrl
+      | Field::Repository
+      | Field::Search(_)
+      | Field::Code(_) => {},
    }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per press")]
 fn press(pressed: Press) {
    match pressed {
-      Press::PickFile => crate::picker::pick(),
+      Press::Submit(field) => submit(field),
+      Press::PickFile => crate::picker::pick(crate::settings::picked),
+      Press::PickTheme => crate::picker::pick(crate::settings::picked_theme),
+      Press::ExportList => export_list(),
+      Press::ImportList => crate::picker::pick(import_list),
+      Press::ToggleTheme(index) => toggle_theme(index),
+      Press::DeleteTheme(index) => delete_theme(index),
+      Press::ThemeParam(theme, at, option) => {
+         pick_param(theme, at, |param, picked| press_value(param, picked, option));
+      },
       // The editor starts from the plugin's code, kept as the field's draft.
       Press::EditCode(index) => {
          if let Some(plugin) = plugin(index)
@@ -163,6 +236,9 @@ fn press(pressed: Press) {
          }
       },
       Press::Listed(index) => listed(index),
+      Press::RepoListed(repo, index) => repo_listed(repo, index),
+      Press::RemoveRepo(index) => remove_repo(index),
+      Press::RefetchRepos => repos::fetch_all(true),
       Press::CheckUpdates => check_updates(),
       Press::ApplyUpdate => {
          phoenix_runtime::update::apply();
@@ -179,18 +255,154 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::ToggleChannel => toggle_channel(),
-      Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
+      Press::ToggleHideInstalled => {
+         let mut settings = settings();
+         settings.hide_installed = !settings.hide_installed;
+      },
+      Press::OpenInstall => {
+         phoenix_runtime::update::fetch_catalog();
+         repos::fetch_all(false);
+      },
       Press::StartDiscordUpdate => {
          #[cfg(target_os = "android")]
          crate::discord_update::start();
       },
+      Press::PluginEntry(id) => crate::js::settings_entry_pressed(id),
       Press::OpenMain
+      | Press::OpenPlugins
+      | Press::OpenUpdater
+      | Press::OpenImport(_)
+      | Press::OpenThemes
       | Press::OpenConsole
       | Press::OpenPlugin(_)
+      | Press::OpenTheme(_)
       | Press::OpenDiscordUpdate
       | Press::Measure
       | Press::Back => {},
    }
+}
+
+fn export_list() {
+   let copied = phoenix_runtime::plugin_list::export()
+      .map_err(|err| err.to_string())
+      .and_then(|json| crate::picker::copy(&json));
+   match copied {
+      Ok(()) => {
+         phoenix_runtime::toast(&format!(
+            "Copied your plugin list, save it as {} to share it",
+            phoenix_runtime::plugin_list::FILE_NAME
+         ));
+      },
+      Err(err) => {
+         log::error!("export plugin list: {err}");
+         phoenix_runtime::toast(&format!("Export failed: {err}"));
+      },
+   }
+}
+
+/// Runs on the picker's thread, since the import asks first and waits.
+fn import_list(picked: crate::picker::Picked) {
+   let imported = match picked {
+      Ok(Some((_, bytes))) => {
+         phoenix_runtime::plugin_list::import(&bytes).map_err(|err| err.to_string())
+      },
+      Ok(None) => return,
+      Err(err) => Err(format!("the file picker failed: {err}")),
+   };
+   match imported {
+      Ok(Some(done)) => {
+         log::info!("{done}");
+         phoenix_runtime::toast(&done.to_string());
+      },
+      Ok(None) => {},
+      Err(err) => {
+         log::error!("import plugin list: {err}");
+         phoenix_runtime::toast(&format!("Import failed: {err}"));
+      },
+   }
+}
+
+fn toggle_theme(index: usize) {
+   use crate::themes::looks::{
+      self,
+      Owner,
+   };
+   let Some(theme) = looks::list().into_iter().nth(index) else {
+      return;
+   };
+   if looks::active_file().as_deref() == Some(theme.file.as_str()) {
+      looks::clear();
+   } else if let Err(err) = looks::apply_file(Owner::Settings, &theme.file) {
+      theme_status(Err(err));
+   }
+}
+
+/// Saves what `value` picks for parameter `at` of the theme showing, once
+/// the parameter takes it and it differs from what is picked now.
+fn pick_param(theme: usize, at: usize, value: impl FnOnce(&Param, &Picked) -> Option<Value>) {
+   use crate::themes::looks;
+   let Some((file, param)) = looks::list().into_iter().nth(theme).and_then(|theme| {
+      let param = theme.params.into_iter().nth(at)?;
+      Some((theme.file, param))
+   }) else {
+      return;
+   };
+   let mut picked = looks::picked(&file);
+   let Some(value) = value(&param, &picked).and_then(|value| param.accept(&value)) else {
+      return;
+   };
+   if param.value(&picked) != value {
+      picked.insert(param.name, value);
+      looks::set_picked(&file, picked);
+   }
+}
+
+/// What a press on `param` picks: the other state of a switch, or option
+/// `option` of a select.
+fn press_value(param: &Param, picked: &Picked, option: usize) -> Option<Value> {
+   match &param.kind {
+      ParamKind::Switch { .. } => Some(Value::Bool(param.value(picked) != Value::Bool(true))),
+      ParamKind::Select { options } => options.get(option).cloned().map(Value::String),
+      ParamKind::Number { .. } | ParamKind::Color { .. } => None,
+   }
+}
+
+/// What typed `text` gives a number or color parameter. A color takes six
+/// digits only, so "#123" on the way to "#123456" applies nothing.
+fn typed(param: &Param, text: &str) -> Option<Value> {
+   match param.kind {
+      ParamKind::Number { .. } => {
+         serde_json::Number::from_f64(text.parse().ok()?).map(Value::Number)
+      },
+      ParamKind::Color { .. } => {
+         let digits = text.strip_prefix('#').unwrap_or(text);
+         (digits.len() == 6).then(|| Value::String(format!("#{digits}")))
+      },
+      ParamKind::Switch { .. } | ParamKind::Select { .. } => None,
+   }
+}
+
+/// The first press arms a theme's Delete and the second deletes it.
+fn delete_theme(index: usize) {
+   let Some(theme) = crate::themes::looks::list().into_iter().nth(index) else {
+      return;
+   };
+   theme_status(crate::themes::looks::delete(&theme.file));
+}
+
+/// Logs a theme import or delete and keeps it for the Themes page.
+fn theme_status(result: Result<String, String>) {
+   let status = match result {
+      Ok(done) => {
+         log::info!("themes: {done}");
+         (format!("{done}."), Color::String.argb())
+      },
+      Err(err) => {
+         log::warn!("themes: {err}");
+         (err, Color::Error.argb())
+      },
+   };
+   settings().theme_status = Some(status);
 }
 
 /// Saves the other update channel and asks it for updates, which offer its
@@ -220,8 +432,8 @@ fn check_updates() {
    std::thread::spawn(crate::discord_update::check);
 }
 
-/// Flips a listed plugin's switch. An absent plugin installs, an installed one
-/// uninstalls, and one bundled in the APK, which cannot go, turns on or off.
+/// Installs a plugin the site lists, or uninstalls a downloaded copy. One
+/// bundled in the APK stays.
 fn listed(index: usize) {
    let Catalog::Loaded(listed) = phoenix_runtime::update::catalog() else {
       return;
@@ -236,26 +448,190 @@ fn listed(index: usize) {
       .cloned();
    match present {
       None => {
-         installed(
-            phoenix_runtime::update::install_listed(&plugin.name),
-            &plugin.name,
-         );
-      },
-      Some(info) if !info.installed => {
-         phoenix_runtime::set_enabled(&info.name, !info.state.is_on());
-      },
-      Some(info) => {
-         settings().install_status = Some(match phoenix_runtime::uninstall(&info.name) {
-            Ok(outcome) => {
-               (
-                  format!("{}.", uninstalled(&info.name, outcome)),
-                  Color::String.argb(),
-               )
-            },
-            Err(err) => (format!("Uninstall failed: {err}"), Color::Error.argb()),
+         let name = plugin.name.clone();
+         download(plugin.name.clone(), move || {
+            phoenix_runtime::update::install_listed(&name)
          });
       },
+      Some(info) if info.installed && !repos::sources().contains_key(&info.name) => {
+         uninstall_listed(&info.name);
+      },
+      Some(_) => {},
    }
+}
+
+/// The same for a plugin a repository lists. Only a copy that came from that
+/// repository is its to uninstall.
+fn repo_listed(repo: usize, index: usize) {
+   let Some(Repo {
+      url,
+      state: Fetch::Loaded(listed),
+   }) = repos::list().into_iter().nth(repo)
+   else {
+      return;
+   };
+   let Some(plugin) = listed.into_iter().nth(index) else {
+      return;
+   };
+   let present = settings()
+      .plugins
+      .iter()
+      .find(|other| other.name == plugin.name)
+      .cloned();
+   match (present, plugin.download) {
+      (None, Some(from)) => {
+         let name = plugin.name.clone();
+         download(plugin.name, move || repos::install(&url, &name, &from));
+      },
+      (Some(info), _) if info.installed && repos::sources().get(&info.name) == Some(&url) => {
+         uninstall_listed(&info.name);
+      },
+      _ => {},
+   }
+}
+
+fn remove_repo(index: usize) {
+   let Some(repo) = repos::list().into_iter().nth(index) else {
+      return;
+   };
+   let status = match repos::remove(&repo.url) {
+      Ok(()) => {
+         (
+            format!("Removed repository {}.", repo.label()),
+            Color::String.argb(),
+         )
+      },
+      Err(err) => {
+         log::error!("removing repository {}: {err}", repo.url);
+         (
+            format!("Could not remove the repository: {err}"),
+            Color::Error.argb(),
+         )
+      },
+   };
+   settings().install_status = Some(status);
+}
+
+/// Adds the repository typed as `draft` once the user confirms it, off the
+/// worker, since the sheet waits for an answer and adding one downloads its
+/// plugin list. A failed or canceled add puts the text back as the field's
+/// draft, so submitting it again tries again. One submitted while another is
+/// still being added stays the field's draft, to submit once that one is done.
+fn add_repo(draft: String) {
+   {
+      let mut state = settings();
+      if state.adding_repo {
+         state.drafts.insert(Field::Repository, draft);
+         return;
+      }
+      state.adding_repo = true;
+   }
+   std::thread::spawn(move || {
+      let input = draft.trim();
+      if !confirm_repo(input) {
+         let mut state = settings();
+         state.adding_repo = false;
+         state.drafts.entry(Field::Repository).or_insert(draft);
+         drop(state);
+         return;
+      }
+      settings().install_status =
+         Some(("Adding the repository...".to_owned(), Color::Muted.argb()));
+      if let Some(worker) = WORKER.get() {
+         let _ = worker.send(Job::Refresh);
+      }
+      let added = repos::add(input);
+      if let Err(err) = &added {
+         log::error!("adding repository {input}: {err}");
+      }
+      let mut state = settings();
+      state.adding_repo = false;
+      state.install_status = Some(match added {
+         Ok(url) => {
+            (
+               format!("Added repository {}.", repos::label(&url)),
+               Color::String.argb(),
+            )
+         },
+         Err(err) => {
+            let status = (
+               format!("Could not add the repository: {err}"),
+               Color::Error.argb(),
+            );
+            state.drafts.entry(Field::Repository).or_insert(draft);
+            status
+         },
+      });
+      drop(state);
+      if let Some(worker) = WORKER.get() {
+         let _ = worker.send(Job::Refresh);
+      }
+   });
+}
+
+/// Asks before adding repository `input`, since its plugins run with the
+/// user's Discord session and nobody has checked them.
+fn confirm_repo(input: &str) -> bool {
+   use crate::patches::menu::{
+      MenuItem,
+      SheetBody,
+      show,
+   };
+   let item = |label: &str, danger| {
+      MenuItem {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      }
+   };
+   let body = SheetBody {
+      text:      format!(
+         "Plugins from {input} run inside Discord as you: they can read your messages, send \
+          messages and change your account. Sunbird does not review them. Add it only if you \
+          trust whoever runs it."
+      ),
+      monospace: false,
+      highlight: false,
+   };
+   show(Some("Add this repository?".to_owned()), Some(body), vec![
+      item("Add repository", true),
+      item("Cancel", false),
+   ]) == Some(0)
+}
+
+/// Runs `install` for plugin `name` off the worker, so the page shows the
+/// download while it runs and a second tap finds it underway.
+fn download(
+   name: String,
+   install: impl FnOnce() -> Result<Installed, phoenix_runtime::Error> + Send + 'static,
+) {
+   {
+      let mut state = settings();
+      if state.installing.contains(&name) {
+         return;
+      }
+      state.installing.push(name.clone());
+   }
+   std::thread::spawn(move || {
+      installed(install(), &name);
+      settings().installing.retain(|other| *other != name);
+      if let Some(worker) = WORKER.get() {
+         let _ = worker.send(Job::Refresh);
+      }
+   });
+}
+
+fn uninstall_listed(name: &str) {
+   let status = match phoenix_runtime::uninstall(name) {
+      Ok(outcome) => {
+         (
+            format!("{}.", uninstalled(name, outcome)),
+            Color::String.argb(),
+         )
+      },
+      Err(err) => (format!("Uninstall failed: {err}"), Color::Error.argb()),
+   };
+   settings().install_status = Some(status);
 }
 
 fn uninstalled(name: &str, outcome: phoenix_runtime::Uninstalled) -> String {
@@ -271,7 +647,7 @@ fn installed(result: Result<Installed, phoenix_runtime::Error>, from: &str) {
       Ok(installed) => {
          log::info!("{installed} from {from}");
          (
-            format!("{installed}. It is on the {TITLE} page now."),
+            format!("{installed}. Find it in Plugins."),
             Color::String.argb(),
          )
       },

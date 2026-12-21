@@ -6,7 +6,53 @@ const SHELL = "http://127.0.0.1:4242"
 
 def root [] { $env.FILE_PWD | path dirname }
 def target [] { $env.CARGO_TARGET_DIR? | default (root | path join target) }
-def home [] { $env.LOCALAPPDATA | path join DiscordPhoenix sunbird }
+
+# Whether `dir` holds Phoenix's executable. Electron Discord shares its names but keeps its media
+# engine under modules, and Squirrel's stub sits beside Update.exe.
+def is-phoenix [dir: string] {
+   let marked = ($dir | path join discord_media.exe | path exists) or ($dir | path join discord-packaging.json | path exists)
+   $marked and not ($dir | path join Update.exe | path exists)
+}
+
+# The Discord Phoenix the injector starts, picked as it does: SUNBIRD_DISCORD, else the install the
+# launcher saved, else the official installer's, else the newest build of a Discord Stable, PTB or
+# Canary install. A channel install keeps its data, and with it Sunbird's home, in <channel>\phoenix.
+def phoenix [] {
+   let local = $env.LOCALAPPDATA
+   let saved = $local | path join Sunbird discord.txt
+   let dirs = if ($env.SUNBIRD_DISCORD? | default "") != "" {
+      [$env.SUNBIRD_DISCORD]
+   } else {
+      let found = if ($saved | path exists) { [(open --raw $saved | str trim)] } else { [] }
+      $found | append ([DiscordPhoenix Discord DiscordPTB DiscordCanary] | each {|d| $local | path join $d })
+   }
+   for dir in ($dirs | where {|d| $d != "" }) {
+      mut app = [($dir | path join app) $dir] | where {|d| is-phoenix $d } | get -o 0
+      if $app == null and ($dir | path join Update.exe | path exists) {
+         $app = ls $dir
+         | where {|e| $e.type == dir and ($e.name | path basename) =~ '^phoenix-\d+(\.\d+){1,3}$' and (is-phoenix $e.name) }
+         | sort-by {|e| $e.name | path basename | str substring 8.. | split row . | each { fill -a r -c 0 -w 10 } | str join . }
+         | reverse
+         | get -o 0.name
+      }
+      if $app == null { continue }
+      let root = $app | path dirname
+      let channel = ($app | path basename | str starts-with phoenix-) and ($root | path join Update.exe | path exists)
+      return {
+         app: $app
+         home: (if $channel { $root | path join phoenix sunbird } else { $local | path join DiscordPhoenix sunbird })
+         # Any build of a channel install, so a Discord still running an older build stops too, and
+         # Electron Discord beside it keeps running.
+         under: (if $channel { $root | path join phoenix- } else { $"($app)\\" })
+         # The channel install rather than its build, so the injector starts the newest. None for the
+         # official install, which injectors from before --discord start anyway.
+         discord: (if $channel { $root } else if $app != ($local | path join DiscordPhoenix app) { $app })
+      }
+   }
+   error make {msg: "no Discord Phoenix install found, set SUNBIRD_DISCORD to the folder it is installed in"}
+}
+
+def home [] { phoenix | get home }
 
 def esbuild [] {
    let found = [
@@ -29,21 +75,23 @@ def matching [filter?: string] {
    if $filter == null { "" } else { $"?match=($filter | url encode)" }
 }
 
-def stop-phoenix [] {
-   # Regular Discord is also Discord.exe, so only kill the one under DiscordPhoenix.
+def stop-phoenix [phoenix: record] {
+   # Regular Discord shares these names, so only kill the ones running from this install.
    ps -l
-   | where name in [Discord.exe DiscordDevelopment.exe DiscordCanary.exe] and ($it.command | str contains DiscordPhoenix)
+   | where name in [Discord.exe DiscordDevelopment.exe DiscordCanary.exe DiscordPTB.exe] and ($it.command | str contains -i $phoenix.under)
    | each {|p| kill -f $p.pid }
    | ignore
    sleep 500ms
 }
 
 def launch [profile: string] {
-   stop-phoenix
+   let phoenix = phoenix
+   stop-phoenix $phoenix
    let out = target | path join $profile
+   let discord = if $phoenix.discord == null { [] } else { [--discord $phoenix.discord] }
    # The debug shell otherwise waits for DevTools to open, and the commands below need it.
    with-env {SUNBIRD_DEVTOOLS: "1"} {
-      ^($out | path join phoenix-inject.exe) ($out | path join phoenix.dll)
+      ^($out | path join phoenix-inject.exe) ...$discord ($out | path join phoenix.dll)
    }
 }
 

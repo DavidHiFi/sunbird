@@ -33,6 +33,7 @@ use crate::{
    DesktopHost,
    Error,
    Pick,
+   Pointer,
    TrayAction,
 };
 
@@ -105,6 +106,14 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn pointer() -> Option<Pointer> {
+      input::pointer()
+   }
+
+   fn window_size() -> Option<(f32, f32)> {
+      input::window_size()
+   }
+
    fn alert(title: &str, body: &str) {
       let _ = osascript(
          "display alert (item 1 of argv) message (item 2 of argv) as warning",
@@ -544,19 +553,19 @@ fn start_status_item() {
          class(c"NSImage"),
          sel(c"imageWithSystemSymbolName:accessibilityDescription:"),
          ns_string("bird"),
-         ns_string("Sunbird"),
+         ns_string("HaloCord"),
       );
       if image.is_null() {
-         send_id(button, sel(c"setTitle:"), ns_string("Sunbird"));
+         send_id(button, sel(c"setTitle:"), ns_string("HaloCord"));
       } else {
          send_id(button, sel(c"setImage:"), image);
       }
-      send_id(button, sel(c"setToolTip:"), ns_string("Sunbird"));
+      send_id(button, sel(c"setToolTip:"), ns_string("HaloCord"));
 
       let menu = send_id(
          send(class(c"NSMenu"), sel(c"alloc")),
          sel(c"initWithTitle:"),
-         ns_string("Sunbird"),
+         ns_string("HaloCord"),
       );
       for (at, entry) in TrayAction::MENU.iter().enumerate() {
          let menu_item = entry.map_or_else(

@@ -6,7 +6,13 @@
 use std::sync::{
    Mutex,
    PoisonError,
+   atomic::{
+      AtomicU8,
+      Ordering,
+   },
 };
+
+use phoenix_runtime::MountSlot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +70,35 @@ impl PatchHealth {
 static HEALTH: Mutex<PatchHealth> = Mutex::new(PatchHealth {
    patches: Vec::new(),
 });
+
+/// Bitmask of [`MountSlot`]s where Discord has rendered at least one plugin
+/// button in this session.
+static DRAWN_SLOTS: AtomicU8 = AtomicU8::new(0);
+
+const fn slot_bit(slot: MountSlot) -> u8 {
+   1 << slot as u8
+}
+
+/// Records that Discord rendered a plugin button in `slot`.
+pub fn slot_drawn(slot: MountSlot) {
+   DRAWN_SLOTS.fetch_or(slot_bit(slot), Ordering::Relaxed);
+}
+
+/// Every [`MountSlot`] where Discord has rendered at least one plugin button.
+#[must_use]
+pub fn drawn_slots() -> Vec<MountSlot> {
+   const ALL: [MountSlot; 5] = [
+      MountSlot::ComposerActions,
+      MountSlot::AccountActions,
+      MountSlot::HeaderActions,
+      MountSlot::ServerList,
+      MountSlot::GifPicker,
+   ];
+   let bits = DRAWN_SLOTS.load(Ordering::Relaxed);
+   ALL.into_iter()
+      .filter(|&slot| bits & slot_bit(slot) != 0)
+      .collect()
+}
 
 fn health() -> std::sync::MutexGuard<'static, PatchHealth> {
    HEALTH.lock().unwrap_or_else(PoisonError::into_inner)

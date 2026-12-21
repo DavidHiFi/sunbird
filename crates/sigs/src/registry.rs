@@ -350,7 +350,8 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
 /// single flat table (Android) and one or more per-domain descriptor tables
 /// (Desktop `libdiscord`).
 fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
+   let mut groups = table_entries(image, SEED, GATEWAY_HANDLER_FIELD);
+   let mut seeds = groups.next().unwrap_or_default();
    seeds.sort_unstable();
    seeds.dedup();
    if seeds.is_empty() {
@@ -369,6 +370,15 @@ fn locate_primary(image: &Image<'_>) -> Result<Vec<GatewayEntry>, Error> {
       merge_entries(&mut domain_entries, found);
    }
    if all_domains && !domain_entries.is_empty() {
+      // 2.0.101557 on Windows keeps a second copy of the domain table naming
+      // its events through its own strings, and dispatches relationships
+      // through that copy.
+      for (slot, _) in groups.flatten() {
+         let slice_start = walk_slice_start(image, slot);
+         if let Some(found) = walk_domains_from_slice(image, slice_start, Descriptor::WithId) {
+            merge_entries(&mut domain_entries, found);
+         }
+      }
       return Ok(domain_entries);
    }
 
@@ -446,9 +456,12 @@ fn walk_from_slot(image: &Image<'_>, start: usize) -> Vec<GatewayEntry> {
 
 /// The one flat table holding `seed`. A match whose walk finds no neighbouring
 /// record is skipped: 2.0.101086 keeps a `&str` naming `READY_SUPPLEMENTAL`
-/// right before a vtable whose first word starts a function.
+/// right before a vtable whose first word starts a function. On Intel macOS
+/// that copy of the name can precede the one the table points at.
 fn walk_flat(image: &Image<'_>, seed: &'static str) -> Result<Vec<GatewayEntry>, Error> {
-   let mut seeds = table_entries(image, seed, 2 * image.pointer_width);
+   let mut seeds = table_entries(image, seed, 2 * image.pointer_width)
+      .flatten()
+      .collect::<Vec<_>>();
    seeds.sort_unstable();
    seeds.dedup();
    let mut tables = seeds
@@ -594,30 +607,60 @@ fn domain_entries(image: &Image<'_>, addr: usize, layout: Descriptor) -> Option<
 }
 
 /// `(slot, code)` for every `{name ptr, name len, ...}` entry named `key` whose
-/// pointer `field` bytes in starts a function.
-fn table_entries(image: &Image<'_>, key: &str, field: usize) -> Vec<(usize, usize)> {
+/// pointer `field` bytes in starts a function, grouped by the copy of `key`
+/// they name it through, in address order.
+fn table_entries<'image>(
+   image: &'image Image<'_>,
+   key: &'image str,
+   field: usize,
+) -> impl Iterator<Item = Vec<(usize, usize)>> + 'image {
    let ptr_size = image.pointer_width;
    let field = if field == GATEWAY_HANDLER_FIELD {
       2 * ptr_size
    } else {
       field
    };
-   let mut out = Vec::new();
-   for string in image.find_bytes_iter(key.as_bytes()) {
-      for slot in image.pointers_to(string) {
-         if image.read_usize(slot + ptr_size) != Some(key.len()) {
-            continue;
-         }
-         let Some(code) = image.read_usize(slot + field) else {
-            continue;
-         };
-         if image.is_function(code) {
-            out.push((slot, code));
-         }
+   image
+      .find_bytes_iter(key.as_bytes())
+      .map(move |string| {
+         image
+            .pointers_to(string)
+            .into_iter()
+            .filter(|&slot| image.read_usize(slot + ptr_size) == Some(key.len()))
+            .filter_map(|slot| Some((slot, image.read_usize(slot + field)?)))
+            .filter(|&(_, code)| image.is_function(code))
+            .collect::<Vec<_>>()
+      })
+      .filter(|group| !group.is_empty())
+}
+
+#[test]
+fn session_table_can_use_a_later_copy_of_its_seed() {
+   use phoenix_hook::image::{Format, Segment};
+   use crate::index::test_image::{BASE, image};
+
+   let mut text = vec![0xC3; 2];
+   let mut data = Vec::new();
+   let mut record = |data: &mut Vec<u8>, name: &str, handler| {
+      for word in [BASE + text.len(), name.len(), handler] {
+         data.extend_from_slice(&word.to_le_bytes());
       }
-      if !out.is_empty() {
-         break;
-      }
-   }
-   out
+      text.extend_from_slice(name.as_bytes());
+   };
+   record(&mut data, DOMAIN_SEED, BASE);
+   data.extend_from_slice(&0usize.to_le_bytes());
+   record(&mut data, DOMAIN_SEED, BASE + 1);
+   record(&mut data, "RESUMED", BASE);
+
+   let mut image = image(Format::MachO, text);
+   image.pointer_width = size_of::<usize>();
+   image.segments.push(Segment {
+      addr:       0x4000,
+      bytes:      data.into(),
+      executable: false,
+      writable:   false,
+   });
+   let table = walk_flat(&image, DOMAIN_SEED).unwrap();
+   assert_eq!(table.len(), 2);
+   assert_eq!(table[0].handler, BASE + 1);
 }

@@ -56,6 +56,8 @@ const LINE_PX: f32 = 16.0;
 const ICON_PX: f32 = 12.0;
 const PAD_X_PX: f32 = 12.0;
 const PAD_Y_PX: f32 = 6.0;
+/// Height of the optional footer, excluding its one-pixel rule.
+pub const CONTENT_HEIGHT: f32 = LINE_PX + 2.0 * PAD_Y_PX;
 const CELL_GAP_PX: f32 = 4.0;
 const ALIGN_CENTER: u8 = 4;
 /// Pings under this are good and under [`SLOW_MS`] fair, as TestCord's

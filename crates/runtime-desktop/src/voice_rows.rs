@@ -304,7 +304,7 @@ fn append(div: *mut c_void, place: Place, pieces: &mut Vec<gpui::Piece>) {
       return;
    }
    if place == Place::Row {
-      gpui::append_pieces(div, &pieces, 4.0, true);
+      gpui::append_pieces(div, &pieces, Some(4.0), false);
    } else {
       // A tile lays its children over each other, so only icons go on one, in
       // its corner.

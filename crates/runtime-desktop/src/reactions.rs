@@ -3,14 +3,13 @@
 
 use std::sync::OnceLock;
 
+use phoenix_runtime::Tweak;
 use phoenix_sigs::{
    index::Isa,
    locate::reactions,
 };
 
-/// The highest count a plugin may set. libdiscord keeps 42 frecent emojis
-/// before the take.
-pub const MOST: u8 = 20;
+pub(crate) const MOST: u8 = Tweak::MAX_QUICK_REACTIONS;
 
 static TAKE: OnceLock<usize> = OnceLock::new();
 

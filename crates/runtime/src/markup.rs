@@ -997,14 +997,7 @@ pub fn message_place(database: &Path, id: u64) -> Option<(u64, Option<u64>)> {
 /// it under, where DMs have server 0.
 #[must_use]
 pub fn channel_guild(database: &Path, channel: u64) -> Option<u64> {
-   let rows = store::query(
-      database,
-      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{channel:0>20}")],
-   )
-   .ok()?;
-   let guild = rows.first("k")?.text()?.split_once(':')?.0.parse().ok()?;
-   (guild != 0).then_some(guild)
+   store::channel_guild_in(database, channel)
 }
 
 const MONTHS: [&str; 12] = [

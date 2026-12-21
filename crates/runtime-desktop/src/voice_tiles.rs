@@ -217,7 +217,8 @@ fn path(value: &str) -> Option<String> {
 }
 
 /// The address of `path`'s picture, at least `px` pixels large where there is
-/// a choice.
+/// a choice. Animated hashes (`a_...`) fetch `.gif` so animated banners and
+/// avatars play instead of freezing on a static PNG.
 fn address(path: &str, px: f32) -> String {
    if path.starts_with("embed/") {
       return format!("{CDN}{path}.png");
@@ -226,7 +227,12 @@ fn address(path: &str, px: f32) -> String {
       .into_iter()
       .find(|&size| f32::from(size) >= px)
       .unwrap_or(1024);
-   format!("{CDN}{path}.png?size={size}")
+   let ext = if path.rsplit('/').next().is_some_and(|hash| hash.starts_with("a_")) {
+      "gif"
+   } else {
+      "png"
+   };
+   format!("{CDN}{path}.{ext}?size={size}")
 }
 
 /// Hooks the two calls that fill a tile. Without them tiles keep Discord's
@@ -351,13 +357,12 @@ fn layer(look: &Look, user: u64, picture: Picture, width: f32, height: f32) -> O
    let (row, col) = (Along::Center, Along::Center);
    let mut layer = cover(gpui::v_stack(0.0)?, row, col, |_| {});
    if let Some(banner) = &look.banner {
-      let tall = height.max(width / BANNER);
-      // Wide enough for any banner, which keeps its shape inside.
-      let mut back = block([4.0 * tall, tall])?;
-      let source = address(banner, width.max(BANNER * tall));
+      // Fit the full banner inside the tile bounds instead of zooming to 4x height.
+      let mut back = block([width, height])?;
+      let source = address(banner, width.max(height * BANNER));
       let _ = gpui::push_any(
          &mut back,
-         &mut gpui::image_any(&source, 4.0 * tall, tall, 0.0)?,
+         &mut gpui::image_any(&source, width, height, 0.0)?,
       );
       let holder = cover(gpui::v_stack(0.0)?, row, col, |s| {
          s.set(s.at.overflow_x, OVERFLOW_HIDDEN);

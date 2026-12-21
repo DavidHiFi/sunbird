@@ -506,7 +506,7 @@ fn ask(plugin: &str, library: Option<&str>) {
       };
       let message = format!(
          "{opening} Native code can do anything Discord can: read your messages and token, act as \
-          you, and run programs on this device. Sunbird cannot check or limit it. Allow it only \
+          you, and run programs on this device. HaloCord cannot check or limit it. Allow it only \
           if you trust whoever made {plugin}."
       );
       let picked = platform.choose(Some(&title), Some(&message), &[

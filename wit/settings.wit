@@ -46,6 +46,54 @@ interface settings {
       kind: kind,
    }
 
+   record slider {
+      default: f64,
+      min: f64,
+      max: f64,
+      step: f64,
+   }
+
+   record multiselect {
+      options: list<choice>,
+      default: list<string>,
+   }
+
+   /// Keep kind and value unchanged: existing guests import their exact types.
+   variant field-kind {
+      basic(kind),
+      slider(slider),
+      /// Six hex digits prefixed with #. Reads and writes as value.text.
+      color(string),
+      multiselect(multiselect),
+      /// Read-only, true for a danger notice.
+      notice(bool),
+   }
+
+   record field {
+      key: string,
+      title: string,
+      description: option<string>,
+      kind: field-kind,
+   }
+
+   /// Keys held with Ctrl or Alt, as `ui.shortcut` takes them.
+   record keys {
+      key: string,
+      ctrl: bool,
+      shift: bool,
+      alt: bool,
+   }
+
+   /// A keyboard shortcut the user can change on the plugin's settings page.
+   record shortcut {
+      /// Where the user's keys are saved, and what `settings-handler.on-press` gets when they
+      /// are pressed. Shares its names with the plugin's settings.
+      key: string,
+      title: string,
+      description: option<string>,
+      default: keys,
+   }
+
    variant value {
       switch(bool),
       text(string),
@@ -55,11 +103,30 @@ interface settings {
 
    /// Calling it again replaces the page.
    define: func(specs: list<spec>);
+   /// Replaces the page, including fields with richer controls. Slider
+   /// values are clamped on every write. Only the thumb snaps to step.
+   define-page: func(fields: list<field>);
+   /// Multiselects notify on-change with value.none. Read their selected
+   /// values in declaration order here. Other keys return none.
+   get-list: func(key: string) -> option<list<string>>;
+   /// Saves a multiselect's picks the way `set` saves a value, without calling `on-change`.
+   set-list: func(key: string, values: list<string>) -> bool;
    get: func(key: string) -> value;
    /// Saves `value` as setting `key`, as if the user picked it, without calling `on-change`;
-   /// `none` puts the default back. False when `key` isn't defined or `value` doesn't fit its
-   /// kind: a switch takes a switch, a select one of its options, and text at most 64 KiB.
+   /// `none` puts the default back. `get` has it at once. False, with nothing saved, when there
+   /// is no such setting or `value` doesn't fit its kind: a switch takes a switch, a select one
+   /// of its options, and text at most 64 KiB.
    set: func(key: string, value: value) -> bool;
+   /// Listens for each shortcut while Discord is focused, with the keys the user picked or its
+   /// default, and lists it on the plugin's settings page to change. Calling it again replaces
+   /// them. Desktop only: phones neither list nor press them.
+   define-shortcuts: func(shortcuts: list<shortcut>);
+   /// Offers to restart Discord once the user leaves Sunbird's settings, for a change that
+   /// applies only after a restart. A plugin whose every change does declares `restart` instead.
+   request-restart: func();
+   /// Takes back this plugin's restart request, as when a setting is flipped back before the
+   /// user leaves.
+   cancel-restart: func();
 }
 
 interface settings-handler {

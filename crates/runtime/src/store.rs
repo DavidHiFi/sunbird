@@ -1,9 +1,12 @@
 //! Read-only SQL over Phoenix's cache, `<files>/store/<account>/cache.sqlite`.
 //!
-//! Every Phoenix shares the `(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL)
-//! WITHOUT ROWID` schema, and the platform runs the query.
+//! Phoenix tables share `(k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL)`
+//! (`WITHOUT ROWID` on `meta`, `guilds`, and `channels`; rowid on `messages` in
+//! Desktop `2.0.101321`), and the platform runs the query.
 
+#[cfg(all(feature = "sqlite", unix))] mod snapshot;
 use std::{
+   env,
    fs,
    path::{
       Path,
@@ -143,7 +146,7 @@ impl Serialize for Rows {
 
 #[derive(Debug, flub::Error)]
 pub enum StoreError {
-   #[error("no Phoenix store under {dir}")]
+   #[error("no Discord store under {dir}")]
    Missing { dir: PathBuf },
    #[error("{message}")]
    Sql { message: String },
@@ -156,18 +159,53 @@ pub enum StoreError {
 /// The cache of the account Phoenix shows.
 ///
 /// Desktop keeps every signed-in account syncing, so the newest write can be
-/// any of them: it names the one in front in `device_prefs.json`. Otherwise,
-/// the account written to last.
+/// any of them: [`front_account`] names the one in front. Otherwise, the
+/// account written to last.
 pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
    static KEPT: Mutex<Option<Kept<Option<PathBuf>>>> = Mutex::new(None);
-   kept(&KEPT, files, DATABASE_FRESH, Instant::now(), || find_database(files).ok())
-      .ok_or_else(|| StoreError::Missing { dir: files.join("store") })
+   kept(&KEPT, files, DATABASE_FRESH, Instant::now(), || {
+      cache_of(files, front_account(files).as_deref()).ok()
+   })
+   .ok_or_else(|| StoreError::Missing { dir: files.join("store") })
 }
 
-/// [`database`], looked for on disk.
-fn find_database(files: &Path) -> Result<PathBuf, StoreError> {
+/// The cache of every account Phoenix keeps one for, signed in or not. No
+/// store directory has none; one that can't be read is an error, so a caller
+/// never takes an unread cache for an empty one.
+pub fn caches(files: &Path) -> Result<Vec<PathBuf>, StoreError> {
    let dir = files.join("store");
-   if let Some(path) = read_main_account(files)
+   let entries = match fs::read_dir(&dir) {
+      Ok(entries) => entries,
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+      Err(err) => return Err(StoreError::Backend(Box::new(err))),
+   };
+   let mut caches = Vec::new();
+   for entry in entries {
+      let account = entry
+         .map_err(|err| StoreError::Backend(Box::new(err)))?
+         .path();
+      // Only an account's directory holds a cache; a file beside them would
+      // only fail the probe below.
+      match fs::metadata(&account) {
+         Ok(meta) if meta.is_dir() => {},
+         Ok(_) => continue,
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+         Err(err) => return Err(StoreError::Backend(Box::new(err))),
+      }
+      let path = account.join("cache.sqlite");
+      match fs::metadata(&path) {
+         Ok(meta) if meta.is_file() => caches.push(path),
+         Ok(_) => {},
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+         Err(err) => return Err(StoreError::Backend(Box::new(err))),
+      }
+   }
+   Ok(caches)
+}
+
+fn cache_of(files: &Path, front: Option<&str>) -> Result<PathBuf, StoreError> {
+   let dir = files.join("store");
+   if let Some(path) = front
       .map(|id| dir.join(id).join("cache.sqlite"))
       .filter(|path| path.is_file())
    {
@@ -184,26 +222,96 @@ fn find_database(files: &Path) -> Result<PathBuf, StoreError> {
       .ok_or(StoreError::Missing { dir })
 }
 
-/// Desktop's `desktop.main_account`, the account switched to last.
+/// The account Desktop runs.
+///
+/// `desktop.main_account` follows the switcher, while 2.0.101321 on Windows
+/// leaves `session.json` naming the account it started with. It counts only
+/// while a client of that account runs ([`crate::Platform::runs_account`]),
+/// since Desktop also leaves it naming an account it no longer runs, such as
+/// one whose token is gone. Otherwise `session.json`'s user, which Desktop on
+/// Windows moves into `%APPDATA%\DiscordPhoenix` and keeps in the data root
+/// on a run that can't, so the newer copy wins.
 #[must_use]
-pub fn main_account(files: &Path) -> Option<String> {
+pub fn front_account(files: &Path) -> Option<String> {
    static KEPT: Mutex<Option<Kept<Option<String>>>> = Mutex::new(None);
-   kept(&KEPT, files, PREFS_FRESH, Instant::now(), || read_main_account(files))
+   kept(&KEPT, files, PREFS_FRESH, Instant::now(), || read_front_account(files))
 }
 
-/// [`main_account`], read from disk.
-fn read_main_account(files: &Path) -> Option<String> {
+/// [`front_account`] under the name HaloCord's client commands call it by.
+#[must_use]
+pub fn main_account(files: &Path) -> Option<String> {
+   front_account(files)
+}
+
+/// [`front_account`], read from disk.
+fn read_front_account(files: &Path) -> Option<String> {
+   let explicit = env::var_os("LIBDISCORD_ROAMING_DIR")
+      .filter(|dir| !dir.is_empty())
+      .map(PathBuf::from);
+   // Discord's own Stable, PTB and Canary installs share the default roaming
+   // folder, so its prefs count only for the install it belongs to.
+   let own = explicit.is_some()
+      || env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .is_some_and(|dir| files == PathBuf::from(dir).join("DiscordPhoenix"));
+   let roaming = explicit.or_else(|| {
+      cfg!(windows)
+         .then(|| env::var_os("APPDATA"))
+         .flatten()
+         .filter(|dir| !dir.is_empty())
+         .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
+   });
+   front_in(files, roaming.as_deref(), own, |user| {
+      crate::platform().is_some_and(|platform| platform.runs_account(user))
+   })
+}
+
+/// [`front_account`] from `files` and `roaming`, whose prefs count when `own`.
+fn front_in(
+   files: &Path,
+   roaming: Option<&Path>,
+   own: bool,
+   runs: impl Fn(u64) -> bool,
+) -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Session {
+      user_id: String,
+   }
+
    #[derive(serde::Deserialize)]
    struct Prefs {
       #[serde(rename = "desktop.main_account")]
       main_account: Option<String>,
    }
-   let prefs: Prefs =
-      serde_json::from_slice(&fs::read(files.join("device_prefs.json")).ok()?).ok()?;
+
    // An id, never a path.
-   prefs
-      .main_account
-      .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+   let id = |id: &String| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+   let session = [Some(files), roaming]
+      .into_iter()
+      .flatten()
+      .filter_map(|dir| {
+         let path = dir.join("session.json");
+         let written = fs::metadata(&path).ok()?.modified().ok()?;
+         let session = serde_json::from_slice::<Session>(&fs::read(&path).ok()?).ok()?;
+         Some((written, session.user_id))
+      })
+      .max()
+      .map(|(_, user)| user)
+      .filter(id);
+   let prefs = [Some(files), roaming.filter(|_| own)];
+   let main = ["roaming_prefs.json", "device_prefs.json"]
+      .into_iter()
+      .flat_map(|name| prefs.into_iter().flatten().map(move |dir| dir.join(name)))
+      .find_map(|path| {
+         serde_json::from_slice::<Prefs>(&fs::read(path).ok()?)
+            .ok()?
+            .main_account
+            .filter(id)
+      });
+   let switched = main
+      .clone()
+      .filter(|user| user.parse::<u64>().is_ok_and(&runs));
+   switched.or(session).or(main)
 }
 
 /// The JSON in row `key` of Phoenix's `meta` table, like `me` or `selected`.
@@ -244,18 +352,49 @@ pub fn current_user(files: &Path) -> Option<u64> {
    Some(id)
 }
 
+/// Channel `?1`'s row: its DM key, its key under each guild Phoenix keeps, then
+/// a scan for one under a guild it keeps no row of. `UNION ALL ... LIMIT 1`
+/// runs an arm only while those before it found nothing, so a hit never scans.
+const CHANNEL: &str = concat!(
+   "SELECT k, v FROM channels WHERE k = '00000000000000000000:' || ?1 ",
+   "UNION ALL SELECT k, v FROM channels WHERE k IN (SELECT k || ':' || ?1 FROM guilds) ",
+   "UNION ALL SELECT k, v FROM channels WHERE k GLOB '*:' || ?1 LIMIT 1",
+);
+
+/// Message `?1`, its `k` found on the primary key's covering index first,
+/// since a rowid `messages` (Desktop 2.0.101321) would otherwise read every
+/// row's JSON.
+const MESSAGE: &str =
+   "SELECT v FROM messages WHERE k = (SELECT k FROM messages WHERE k GLOB '*:' || ?1 LIMIT 1)";
+
+fn channel_row(database: &Path, channel: u64) -> Option<Rows> {
+   let id = format!("{channel:020}");
+   query(database, CHANNEL, std::slice::from_ref(&id))
+      .or_else(|err| {
+         log::warn!("store: channel lookup: {err}");
+         query(
+            database,
+            "SELECT k, v FROM channels WHERE k GLOB '*:' || ? LIMIT 1",
+            &[id],
+         )
+      })
+      .ok()
+}
+
+/// The guild `channel` is in within `database`, from the `<guild>:<channel>`
+/// key Phoenix keeps it under, where DMs have guild 0.
+#[must_use]
+pub fn channel_guild_in(database: &Path, channel: u64) -> Option<u64> {
+   let rows = channel_row(database, channel)?;
+   let guild = rows.first("k")?.text()?.split_once(':')?.0.parse().ok()?;
+   (guild != 0).then_some(guild)
+}
+
 /// The guild `channel` is in, from the `<guild>:<channel>` key Phoenix keeps
 /// it under, where DMs have guild 0.
 #[must_use]
 pub fn channel_guild(files: &Path, channel: u64) -> Option<u64> {
-   let rows = query(
-      &database(files).ok()?,
-      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{channel:0>20}")],
-   )
-   .ok()?;
-   let guild = rows.first("k")?.text()?.split_once(':')?.0.parse().ok()?;
-   (guild != 0).then_some(guild)
+   channel_guild_in(&database(files).ok()?, channel)
 }
 
 /// `channel`'s type as Discord numbers it, from the channel Phoenix keeps.
@@ -266,12 +405,7 @@ pub fn channel_type(files: &Path, channel: u64) -> Option<u16> {
       #[serde(rename = "type")]
       kind: u16,
    }
-   let rows = query(
-      &database(files).ok()?,
-      "SELECT v FROM channels WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{channel:0>20}")],
-   )
-   .ok()?;
+   let rows = channel_row(&database(files).ok()?, channel)?;
    serde_json::from_str::<Channel>(rows.first("v")?.text()?)
       .ok()
       .map(|channel| channel.kind)
@@ -280,12 +414,7 @@ pub fn channel_type(files: &Path, channel: u64) -> Option<u16> {
 /// Message `id`, from the `<channel>:<message>` key Phoenix keeps it under.
 #[must_use]
 pub fn message(files: &Path, id: u64) -> Option<serde_json::Value> {
-   let rows = query(
-      &database(files).ok()?,
-      "SELECT v FROM messages WHERE k LIKE ? LIMIT 1",
-      &[format!("%:{id:020}")],
-   )
-   .ok()?;
+   let rows = query(&database(files).ok()?, MESSAGE, &[format!("{id:020}")]).ok()?;
    serde_json::from_str(rows.first("v")?.text()?).ok()
 }
 
@@ -296,37 +425,22 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
       .query(database, sql, args)
 }
 
-/// Opens Phoenix's database read-only beside Phoenix's own connection.
-///
-/// On Linux and iOS, file locks belong to the process, so this second SQLite
-/// inside Phoenix's process would take Phoenix's WAL locks as free, reset the
-/// shared `-shm` index Phoenix has mapped (a `SIGBUS` in Phoenix's database
-/// thread on Linux), and drop Phoenix's locks on close. `immutable` takes no
-/// locks and never opens the WAL or `-shm`, at the cost of not seeing writes
-/// Phoenix has not checkpointed yet.
-#[cfg(feature = "sqlite")]
-fn open(database: &Path) -> rusqlite::Result<Connection> {
-   let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-   if cfg!(windows) {
-      return Connection::open_with_flags(database, flags);
-   }
-   let path = database
-      .to_string_lossy()
-      .replace('%', "%25")
-      .replace('?', "%3f")
-      .replace('#', "%23");
-   Connection::open_with_flags(
-      format!("file:{path}?immutable=1"),
-      flags | OpenFlags::SQLITE_OPEN_URI,
-   )
-}
-
-/// [`query`] over a bundled SQLite, for platforms that have no SQLite of their
-/// own to reach.
+/// Runs a single statement against a read-only view of Phoenix's cache.
 #[cfg(feature = "sqlite")]
 pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
-   let conn = open(database)?;
-   let _ = conn.busy_timeout(Duration::from_secs(3));
+   let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+   #[cfg(unix)]
+   return snapshot::query(database, flags, |conn| execute(conn, sql, args));
+   #[cfg(not(unix))]
+   {
+      let conn = Connection::open_with_flags(database, flags)?;
+      let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+      execute(&conn, sql, args)
+   }
+}
+
+#[cfg(feature = "sqlite")]
+fn execute(conn: &Connection, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
    let mut stmt = conn.prepare(sql)?;
    let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
    let col_count = columns.len();
@@ -371,7 +485,20 @@ mod tests {
    use super::*;
 
    #[test]
-   fn database_prefers_the_main_account() {
+   fn caches_skip_files_beside_the_account_directories() {
+      let files = std::env::temp_dir().join(format!("phoenix-caches-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&files);
+      let account = files.join("store").join("1");
+      fs::create_dir_all(&account).unwrap();
+      fs::write(account.join("cache.sqlite"), b"").unwrap();
+      fs::write(files.join("store").join("notes.txt"), b"").unwrap();
+      fs::create_dir_all(files.join("store").join("2")).unwrap();
+      assert_eq!(caches(&files).unwrap(), [account.join("cache.sqlite")]);
+      let _ = fs::remove_dir_all(&files);
+   }
+
+   #[test]
+   fn database_prefers_the_account_in_front() {
       let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));
       let _ = fs::remove_dir_all(&files);
       let cache = |id: &str, age: u64| {
@@ -383,22 +510,42 @@ mod tests {
             .unwrap();
          dir.join("cache.sqlite")
       };
+      // Only `files`, so a real Discord's roaming folder never counts.
+      let database = |runs: &dyn Fn(u64) -> bool| {
+         cache_of(&files, front_in(&files, None, false, runs).as_deref()).unwrap()
+      };
+      let nothing_runs = |_| false;
       let front = cache("1", 60);
       let newest = cache("2", 0);
-      assert_eq!(find_database(&files).unwrap(), newest);
-      let prefs = |main: &str| {
+      let switched = cache("3", 120);
+      assert_eq!(database(&nothing_runs), newest);
+      let prefs = |name: &str, main: &str| {
          fs::write(
-            files.join("device_prefs.json"),
+            files.join(name),
             format!(r#"{{"desktop.main_account":"{main}","other":1}}"#),
          )
          .unwrap();
       };
-      prefs("1");
-      assert_eq!(find_database(&files).unwrap(), front);
-      for unusable in ["3", "../2", ""] {
-         prefs(unusable);
-         assert_eq!(find_database(&files).unwrap(), newest);
+      prefs("device_prefs.json", "1");
+      assert_eq!(database(&nothing_runs), front);
+      for unusable in ["4", "../2", ""] {
+         prefs("device_prefs.json", unusable);
+         assert_eq!(database(&nothing_runs), newest);
       }
+      prefs("device_prefs.json", "3");
+      fs::write(
+         files.join("session.json"),
+         r#"{"user_id":"1","server_time_ms":1}"#,
+      )
+      .unwrap();
+      assert_eq!(database(&nothing_runs), front);
+      // The switcher moves `desktop.main_account` and leaves `session.json`.
+      assert_eq!(database(&|user| user == 3), switched);
+      prefs("roaming_prefs.json", "../3");
+      assert_eq!(database(&|user| user == 3), switched);
+      prefs("roaming_prefs.json", "2");
+      assert_eq!(database(&|user| user == 3), front);
+      assert_eq!(database(&|user| user == 2), newest);
       fs::remove_dir_all(&files).unwrap();
    }
 
@@ -413,5 +560,51 @@ mod tests {
       assert_eq!(kept(&slot, here, fresh, start + fresh, || 3), 3, "stale is read again");
       assert_eq!(kept(&slot, there, fresh, start + fresh, || 4), 4, "another folder is never shared");
       assert_eq!(kept(&slot, here, fresh, start + fresh, || 5), 5);
+   }
+
+   #[cfg(feature = "sqlite")]
+   #[test]
+   fn sqlite_channel_and_message_lookups() {
+      let dir = std::env::temp_dir().join(format!("phoenix-store-lookup-{}", std::process::id()));
+      fs::create_dir_all(&dir).unwrap();
+      let db = dir.join("cache.sqlite");
+      Connection::open(&db)
+         .unwrap()
+         .execute_batch(
+            "CREATE TABLE guilds (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
+             CREATE TABLE channels (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;
+             CREATE TABLE messages (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL);
+             INSERT INTO guilds VALUES ('00000000000000000007', '');
+             INSERT INTO channels VALUES
+                ('00000000000000000000:00000000000000000011', 'dm'),
+                ('00000000000000000007:00000000000000000042', 'guild'),
+                ('00000000000000000009:00000000000000000043', 'no guild row');
+             INSERT INTO messages
+                VALUES ('00000000000000000042:00000000000000000100', 'message');",
+         )
+         .unwrap();
+      let v = |sql: &str, id: u64| {
+         let rows = sqlite(&db, sql, &[format!("{id:020}")]).unwrap();
+         rows.first("v").and_then(Cell::text).map(str::to_owned)
+      };
+      assert_eq!(v(CHANNEL, 11).as_deref(), Some("dm"));
+      assert_eq!(v(CHANNEL, 42).as_deref(), Some("guild"));
+      assert_eq!(v(CHANNEL, 43).as_deref(), Some("no guild row"));
+      assert_eq!(v(CHANNEL, 44), None);
+      assert_eq!(v(MESSAGE, 100).as_deref(), Some("message"));
+      assert_eq!(v(MESSAGE, 42), None);
+      let plan = sqlite(&db, &format!("EXPLAIN QUERY PLAN {MESSAGE}"), &[
+         String::new(),
+      ])
+      .unwrap();
+      assert!(
+         plan
+            .rows
+            .iter()
+            .flatten()
+            .filter_map(Cell::text)
+            .any(|row| row.contains("COVERING INDEX"))
+      );
+      fs::remove_dir_all(&dir).unwrap();
    }
 }

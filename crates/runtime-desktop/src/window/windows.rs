@@ -90,6 +90,8 @@ const WM_NCPAINT: u32 = 0x0085;
 const WM_NCACTIVATE: u32 = 0x0086;
 const WM_NCMOUSEMOVE: u32 = 0x00A0;
 const WM_NCXBUTTONDBLCLK: u32 = 0x00AD;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEWHEEL: u32 = 0x020A;
@@ -129,18 +131,18 @@ const PM_REMOVE_POSTED: u32 = 0x0001 | (0x0098 << 16);
 /// worth of the fastest auto-scroll at 60 frames a second.
 const WHEEL_LIMIT: i32 = 360;
 
-/// GPUI's `Display::None`.
-const DISPLAY_NONE: u8 = 3;
-
 const ICON_SMALL: usize = 0;
 const ICON_BIG: usize = 1;
 const GCLP_HICON: i32 = -14;
 const GCLP_HICONSM: i32 = -34;
 const GWLP_WNDPROC: i32 = -4;
+const VK_RETURN: usize = 0x0D;
+const VK_CONTROL: i32 = 0x11;
 const SM_CXICON: i32 = 11;
 const SM_CXSMICON: i32 = 49;
 const GWL_STYLE: i32 = -16;
 const SM_CYCAPTION: i32 = 4;
+const SM_CXSIZEFRAME: i32 = 32;
 const SM_CYSIZEFRAME: i32 = 33;
 const SM_CXPADDEDBORDER: i32 = 92;
 const SM_CXMINTRACK: i32 = 34;
@@ -329,6 +331,7 @@ unsafe extern "system" {
       flags: u32,
    ) -> isize;
    fn GetDpiForWindow(hwnd: isize) -> u32;
+   fn GetKeyState(key: i32) -> i16;
    fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
    fn GetDpiForSystem() -> u32;
    fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
@@ -578,15 +581,19 @@ unsafe extern "C" fn row(
    if hide_under_caption() && HIDE_ROW.load(Ordering::Acquire) && !out.is_null() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: the render wrote a whole `Div` to `out`.
-         crate::gpui::style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
-         if !title_buttons() {
-            crate::title_bar::cleared();
-         } else if let Some(bar) = crate::title_bar::bar() {
-            // The hidden div goes along in the buttons' row, which the shell
-            // places in its stead.
-            // SAFETY: as above; the div moves into the row and `out` gets the
-            // row back.
-            unsafe { ptr::write(out, crate::gpui::push_div(bar, ptr::read(out))) };
+         unsafe {
+            crate::title_bar::retain_arrows(&mut *out);
+            crate::gpui::style_div(&mut *out, |s| {
+               const OVERFLOW_HIDDEN: u8 = 2;
+               s.length(s.at.size[0], crate::gpui::gpui_px(crate::title_bar::NAV_PX));
+               s.length(s.at.max_size[0], crate::gpui::gpui_px(crate::title_bar::NAV_PX));
+               s.length(s.at.size[1], crate::gpui::gpui_px(crate::title_bar::STRIP_PX));
+               s.length(s.at.max_size[1], crate::gpui::gpui_px(crate::title_bar::STRIP_PX));
+               s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+               s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+               s.float(s.at.flex_shrink, 0.0);
+            });
+            ptr::write(out, crate::title_bar::place(ptr::read(out)));
          }
       }));
    }
@@ -906,7 +913,7 @@ fn release(hwnd: isize) {
 }
 
 /// Tells [`crate::channel_hold`] where a click or wheel turn landed. Wheel
-/// messages carry screen coordinates, clicks the window's own.
+/// messages, `screen`, carry screen coordinates, clicks the window's own.
 fn note_touch(hwnd: isize, lparam: isize, screen: bool) {
    let mut point = Point {
       x: i32::from(lparam as u16 as i16),
@@ -918,7 +925,7 @@ fn note_touch(hwnd: isize, lparam: isize, screen: bool) {
    }
    // SAFETY: as above.
    let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-   crate::channel_hold::touched(point.x as f32 / scale, point.y as f32 / scale);
+   crate::channel_hold::touched(point.x as f32 / scale, point.y as f32 / scale, screen);
 }
 
 /// Whether `y` is below a caption of `caption` pixels under a frame of `frame`
@@ -1025,6 +1032,14 @@ unsafe extern "system" fn procedure(hwnd: isize, msg: u32, wparam: usize, lparam
          note_touch(hwnd, lparam, false);
          forward()
       },
+      WM_KEYDOWN | WM_SYSKEYDOWN => {
+         // SAFETY: reads this thread's own keyboard state.
+         let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+         if wparam == VK_RETURN || ctrl || msg == WM_SYSKEYDOWN {
+            crate::channel_hold::keyed();
+         }
+         forward()
+      },
       WM_NCDESTROY => {
          // SAFETY: puts GPUI's procedure back before the window goes.
          unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, old) };
@@ -1046,6 +1061,17 @@ unsafe extern "system" fn procedure(hwnd: isize, msg: u32, wparam: usize, lparam
          post(POST_REFRESH);
          default()
       },
+      // Below the frame and the title strip everything is content, decided
+      // by where the point is. GPUI's handler answers from the last control
+      // the mouse was over, so one stale drag area, such as one left behind
+      // when the call view mounts, turned the whole window into a title bar
+      // that took every click as a drag until Discord restarted.
+      WM_NCHITTEST if body_point(hwnd, lparam) => {
+         if native && default() == HTCAPTION {
+            caption_spread(hwnd, lparam);
+         }
+         HTCLIENT
+      },
       WM_NCHITTEST if native => {
          let hit = default();
          if hit == HTCAPTION && below_caption(hwnd, lparam) {
@@ -1056,18 +1082,7 @@ unsafe extern "system" fn procedure(hwnd: isize, msg: u32, wparam: usize, lparam
          if hit != HTCLIENT {
             return hit;
          }
-         // GPUI's own edges and buttons sat where Windows' frame is now, and
-         // Discord's drag strip stays over the strip its title row leaves,
-         // where a drag would steal clicks from the plugin buttons in it.
-         match forward() {
-            HTLEFT..=HTBOTTOMRIGHT | HTSYSMENU | HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTHELP => {
-               HTCLIENT
-            },
-            HTCAPTION if HIDE_ROW.load(Ordering::Acquire) => {
-               if title_buttons() && over_empty_strip(hwnd, lparam) { HTCAPTION } else { HTCLIENT }
-            },
-            hit => hit,
-         }
+         client_hit(hwnd, lparam, forward)
       },
       WM_GETMINMAXINFO => {
          let ret = forward();
@@ -1105,16 +1120,55 @@ unsafe extern "system" fn procedure(hwnd: isize, msg: u32, wparam: usize, lparam
    }
 }
 
-/// Whether `lparam`, a hit test's screen point, is over the part of the title
-/// strip in `hwnd` that holds no plugin button.
-fn over_empty_strip(hwnd: isize, lparam: isize) -> bool {
-   // The point is two signed 16-bit halves, negative left of and above the
-   // primary monitor.
+/// The x and y of a hit test's screen point: two signed 16-bit halves,
+/// negative left of and above the primary monitor.
+fn screen_point(lparam: isize) -> Point {
    let [x_low, x_high, y_low, y_high, ..] = lparam.to_le_bytes();
-   let mut point = Point {
+   Point {
       x: i32::from(i16::from_le_bytes([x_low, x_high])),
       y: i32::from(i16::from_le_bytes([y_low, y_high])),
-   };
+   }
+}
+
+/// Whether `point` lies inside `rect` past its resize edges and below a
+/// `header` of caption and title strip.
+const fn in_body(rect: &Rect, point: Point, edge_x: i32, edge_y: i32, header: i32) -> bool {
+   point.x >= rect.left + edge_x
+      && point.x < rect.right - edge_x
+      && point.y >= rect.top + edge_y + header
+      && point.y < rect.bottom - edge_y
+}
+
+/// Whether the screen point in `lparam` is over the window's content: past
+/// the resize edges and below the caption and the title strip, measured from
+/// the window's own rectangle with either frame.
+fn body_point(hwnd: isize, lparam: isize) -> bool {
+   let mut rect = Rect::default();
+   // SAFETY: fills the struct passed; the metrics are plain calls.
+   unsafe {
+      if GetWindowRect(hwnd, &raw mut rect) == 0 {
+         return false;
+      }
+      let dpi = GetDpiForWindow(hwnd).max(96);
+      let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+      let edge_x = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad;
+      let edge_y = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
+      let caption = GetSystemMetricsForDpi(SM_CYCAPTION, dpi);
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_possible_wrap,
+         reason = "the strip is a few dozen pixels and a DPI far below 2^31"
+      )]
+      let strip = (crate::title_bar::STRIP_PX as i32 * dpi as i32 + 95) / 96;
+      in_body(&rect, screen_point(lparam), edge_x, edge_y, caption + strip)
+   }
+}
+
+/// What a point in the client area that is not plain content is: one in the
+/// title strip asks Discord, but a drag only counts over the strip's empty
+/// part, never over the plugin buttons or the back and forward arrows.
+fn client_hit(hwnd: isize, lparam: isize, forward: impl FnOnce() -> isize) -> isize {
+   let mut point = screen_point(lparam);
    let mut client = Rect::default();
    // SAFETY: `hwnd` is the live window this message came for, and both
    // pointers are to locals these calls fill.
@@ -1124,9 +1178,52 @@ fn over_empty_strip(hwnd: isize, lparam: isize) -> bool {
          GetDpiForWindow(hwnd).max(96),
       )
    };
+   if !known || point.x < 0 || point.x >= client.right || point.y >= client.bottom {
+      return HTCLIENT;
+   }
    #[expect(clippy::cast_precision_loss, reason = "a DPI is far below 2^23")]
    let scale = dpi as f32 / 96.0;
-   known && crate::title_bar::drags(point.x, point.y, client.right, scale)
+   let hidden = HIDE_ROW.load(Ordering::Acquire);
+   strip_hit(
+      point.y,
+      scale,
+      hidden,
+      || (!hidden || title_buttons()) && crate::title_bar::drags(point.x, point.y, client.right, scale),
+      forward,
+   )
+}
+
+/// The hit test for a client point `y` pixels down. Below the title strip it
+/// is content. In the strip with Discord's row hidden, only the empty part
+/// drags, and only while plugin buttons fill the rest; with the row shown,
+/// Discord's own answer stands, except that its edges and buttons sit where
+/// Windows' frame is now and a drag needs the empty part too.
+fn strip_hit(
+   y: i32,
+   scale: f32,
+   hidden: bool,
+   empty: impl FnOnce() -> bool,
+   forward: impl FnOnce() -> isize,
+) -> isize {
+   #[expect(clippy::cast_precision_loss, reason = "a client y is far below 2^23")]
+   let below = y as f32 >= crate::title_bar::STRIP_PX * scale;
+   if y < 0 || below {
+      return HTCLIENT;
+   }
+   if hidden {
+      return if empty() { HTCAPTION } else { HTCLIENT };
+   }
+   match forward() {
+      HTLEFT..=HTBOTTOMRIGHT | HTSYSMENU | HTMINBUTTON | HTMAXBUTTON | HTCLOSE | HTHELP => HTCLIENT,
+      HTCAPTION => {
+         if empty() {
+            HTCAPTION
+         } else {
+            HTCLIENT
+         }
+      },
+      hit => hit,
+   }
 }
 
 /// Gives `hwnd` Windows' frame or GPUI's, per the setting.
@@ -1451,7 +1548,7 @@ fn load_icons(config: &WindowConfig) {
    icons.key = key;
    let file = icon_file(config);
    if config.icon == Icon::Custom && file.is_none() {
-      phoenix_ui_desktop::toast("Sunbird could not use that icon file, so Discord's icon shows.");
+      phoenix_ui_desktop::toast("HaloCord could not use that icon file, so Discord's icon shows.");
    }
    icons.file.clone_from(&file);
    let old_tray = std::mem::take(&mut icons.tray);
@@ -1720,13 +1817,21 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
    use super::{
+      HTBOTTOMRIGHT,
+      HTCAPTION,
+      HTCLIENT,
+      HTCLOSE,
       Msg,
       PeekMessageW,
+      Point,
+      Rect,
       WM_MOUSEWHEEL,
       WM_QUIT,
+      in_body,
       merge_wheel,
       past_caption,
       png_to_ico,
+      strip_hit,
       wheel_delta,
       wide,
    };
@@ -1760,6 +1865,48 @@ mod tests {
       assert!(!past_caption(-1030, -1060, 8, 23));
       assert!(past_caption(-1029, -1060, 8, 23));
       assert!(past_caption(-60, -1060, 8, 23));
+   }
+
+   #[test]
+   fn content_on_an_upper_monitor_never_goes_to_a_frame_handler() {
+      // The live window on the monitor above the main one, at 100%: 8 pixel
+      // edges, then 23 of caption and 32 of strip.
+      let rect = Rect { left: 334, top: -1060, right: 2228, bottom: -13 };
+      let body = |x, y| in_body(&rect, Point { x, y }, 8, 8, 23 + 32);
+      assert!(body(1000, -1060 + 8 + 55));
+      assert!(body(1000, -500));
+      assert!(body(342, -500));
+      assert!(body(2219, -22));
+      assert!(!body(1000, -1060 + 8 + 54), "the title strip still asks Discord");
+      assert!(!body(1000, -1060), "the top edge still resizes");
+      assert!(!body(334, -500), "the left edge still resizes");
+      assert!(!body(2220, -500), "the right edge still resizes");
+      assert!(!body(1000, -21), "the bottom edge still resizes");
+   }
+
+   #[test]
+   fn body_never_asks_the_hovered_control_to_classify_a_click() {
+      // Below the strip a stale drag hover must not matter: Discord is never
+      // asked, so its answer cannot make content a title bar.
+      for hidden in [false, true] {
+         let hit = strip_hit(40, 1.0, hidden, || true, || panic!("asked Discord for content"));
+         assert_eq!(hit, HTCLIENT);
+         let hit = strip_hit(64, 2.0, hidden, || true, || panic!("asked Discord for content"));
+         assert_eq!(hit, HTCLIENT);
+      }
+   }
+
+   #[test]
+   fn title_controls_stay_clickable_when_the_last_hover_was_a_drag() {
+      // Discord says drag, but the point is over a button or the arrows.
+      assert_eq!(strip_hit(10, 1.0, false, || false, || HTCAPTION), HTCLIENT);
+      assert_eq!(strip_hit(10, 1.0, true, || false, || HTCAPTION), HTCLIENT);
+      // Over the empty part a drag still moves the window.
+      assert_eq!(strip_hit(10, 1.0, false, || true, || HTCAPTION), HTCAPTION);
+      assert_eq!(strip_hit(10, 1.0, true, || true, || panic!("row hidden")), HTCAPTION);
+      // GPUI's old frame parts under Windows' frame are content now.
+      assert_eq!(strip_hit(10, 1.0, false, || true, || HTCLOSE), HTCLIENT);
+      assert_eq!(strip_hit(10, 1.0, false, || true, || HTBOTTOMRIGHT), HTCLIENT);
    }
 
    fn turn(delta: i16) -> usize {

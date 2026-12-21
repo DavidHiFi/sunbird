@@ -8,6 +8,14 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    microcord = {
+      url = "github:microcord/server";
+      flake = false;
+    };
+    plugins = {
+      url = "github:sunbird-tools/plugins";
+      flake = false;
+    };
   };
 
   outputs =
@@ -16,6 +24,8 @@
       nixpkgs,
       fenix,
       crane,
+      microcord,
+      plugins,
       ...
     }:
     let
@@ -37,7 +47,7 @@
             }
           ))
           {
-            x86_64-linux = nixpkgs.lib.genAttrs [ "site" "site-prerelease" ] (
+            x86_64-linux = nixpkgs.lib.genAttrs [ "site" "site-prerelease" "site-local" ] (
               name:
               let
                 pkgsFor = forAllSystems (
@@ -60,6 +70,7 @@
                   rev = self.rev or self.dirtyRev;
                 };
                 prerelease = name == "site-prerelease";
+                local = name == "site-local";
               }
             );
           };
@@ -98,6 +109,7 @@
               pkgs.cargo-ndk
               pkgs.esbuild
               pkgs.jdk_headless
+              pkgs.llvmPackages.clang
               pkgs.nushell
               pkgs.rust-analyzer
               pkgs.typescript
@@ -121,16 +133,18 @@
             android_sdk.accept_license = true;
           };
         };
-        crane = crane;
+        inherit crane microcord;
         fenix = fenix.packages.x86_64-linux;
+        pluginsRepo = plugins;
       };
 
       checks.aarch64-linux = {
         inherit
           (import ./nix/checks.nix {
             pkgs = nixpkgs.legacyPackages.aarch64-linux;
-            inherit crane;
+            inherit crane microcord;
             fenix = fenix.packages.aarch64-linux;
+            pluginsRepo = plugins;
           })
           clippy-host
           test
@@ -143,7 +157,14 @@
           config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "Xcode.app";
         };
         fenix = fenix.packages.aarch64-darwin;
-        inherit crane;
+        inherit crane microcord;
+        inherit
+          (import ./nix/packages.nix {
+            pkgs = nixpkgs.legacyPackages.x86_64-linux;
+            fenix = fenix.packages.x86_64-linux;
+          })
+          plugins
+          ;
       };
 
       # Circus's jobsets on GitHub: main tags each new workspace version, the tag's push releases

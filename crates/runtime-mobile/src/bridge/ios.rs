@@ -147,8 +147,8 @@ pub fn ready() -> bool {
 }
 
 unsafe extern "C" {
-   static _dispatch_main_q: c_void;
-   fn dispatch_async_f(
+   pub static _dispatch_main_q: c_void;
+   pub fn dispatch_async_f(
       queue: *const c_void,
       context: *mut c_void,
       work: unsafe extern "C" fn(*mut c_void),
@@ -258,6 +258,7 @@ unsafe extern "C" fn dispatch(
    // SAFETY: the host calls this on the guest thread, so each delivery runs
    // with the guest idle.
    let result = unsafe { deliver(original, data, frame, out) };
+   crate::themes::tick();
    // Deferred frames already passed the filters that queued them.
    for pending in bridge::take_deferred() {
       // SAFETY: as above, the guest returned from the frame before.

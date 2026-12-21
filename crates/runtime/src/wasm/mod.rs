@@ -16,6 +16,7 @@ pub mod actions;
 pub mod appearance;
 pub mod completions;
 pub mod composer;
+pub mod folds;
 mod bindings;
 pub mod commands;
 pub mod decorations;
@@ -34,6 +35,7 @@ pub mod tabs;
 pub mod voice;
 
 use std::{
+   borrow::Cow,
    collections::{
       BTreeMap,
       BTreeSet,
@@ -128,11 +130,13 @@ pub enum WasmError {
    UnknownImport { name: String, import: String },
    #[error("{name}: the sunbird:manifest section is missing or not JSON")]
    Manifest { name: String },
-   #[error("{name}: needs Sunbird {min} or newer")]
+   #[error("{name}: needs HaloCord {min} or newer")]
    TooOld { name: String, min: String },
-   /// The plugin imports a function or type this host lacks. The WIT only
-   /// grows, so the plugin was built for a newer Sunbird.
-   #[error("{name}: needs a newer Sunbird ({detail})")]
+   #[error("{name}: needs a Discord build from {min} or later, update Discord")]
+   DiscordTooOld { name: String, min: String },
+   /// The plugin imports a function or type this host lacks: one added after
+   /// this HaloCord, or one removed since the plugin was built.
+   #[error("{name}: built for another HaloCord, check for updates ({detail})")]
    Outdated { name: String, detail: String },
    #[error("{name}: {message}")]
    Start { name: String, message: String },
@@ -155,6 +159,9 @@ struct Manifest {
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   min_discord: Option<String>,
+   #[serde(default)]
+   restart:     bool,
 }
 
 impl Manifest {
@@ -165,7 +172,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 25] = [
+const GRANTED: [(&str, Option<Permission>); 27] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -175,6 +182,7 @@ const GRANTED: [(&str, Option<Permission>); 25] = [
    ("ui", None),
    ("tweaks", None),
    ("appearance", None),
+   ("sounds", None),
    ("commands", None),
    ("regex", None),
    ("json", None),
@@ -187,6 +195,7 @@ const GRANTED: [(&str, Option<Permission>); 25] = [
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("gateway-send", Some(Permission::GatewaySend)),
+   ("global-shortcuts", Some(Permission::GlobalShortcuts)),
    ("voice", Some(Permission::Voice)),
    ("clipboard", Some(Permission::Clipboard)),
    ("lifecycle", None),
@@ -205,10 +214,13 @@ pub struct Guest {
    table:    ResourceTable,
    /// What each held switch holds, by setting key.
    holds:    BTreeMap<String, imports::Held>,
+   /// The shortcuts the platform listens for, by setting key.
+   keys:     BTreeMap<String, imports::KeyHold>,
    gif_handler: bool,
    role_handler: bool,
    decoration_handler: bool,
    shortcut_handler: bool,
+   voice_handler: bool,
    blocking: bool,
    /// Time the guest has run since its tasks last all waited on the host,
    /// for the async budget. Time queued behind other plugins doesn't count.
@@ -225,13 +237,49 @@ pub struct Guest {
 pub struct Shared {
    name:        String,
    permissions: Arc<Permissions>,
-   specs:       Mutex<Vec<bindings::sunbird::plugin::settings::Spec>>,
+   specs:       Mutex<Vec<imports::Definition>>,
+   shortcuts:   Mutex<Vec<bindings::sunbird::plugin::settings::Shortcut>>,
    chosen:      Mutex<BTreeMap<String, Chosen>>,
    storage:     PathBuf,
    io:          Mutex<Io>,
    stored:      Arc<Mutex<imports::Stored>>,
    usage:       crate::usage::Usage,
    pace:        pace::Pace,
+}
+
+impl Shared {
+   fn accept_setting(&self, key: &str, value: Chosen) -> Option<Chosen> {
+      if let Some(spec) = lock(&self.specs)
+         .iter()
+         .find(|spec| spec.setting.key == key)
+      {
+         return spec.setting.control.accept(value);
+      }
+      lock(&self.shortcuts)
+         .iter()
+         .find(|shortcut| shortcut.key == key)
+         .and_then(|shortcut| {
+            imports::shortcut_setting(shortcut, None)
+               .control
+               .accept(value)
+         })
+   }
+
+   /// Hands this plugin's secret settings to the logger to scrub, since its
+   /// own log lines and errors pass through the same console as JS plugins'.
+   fn redact_secrets(&self) {
+      let chosen = lock(&self.chosen).clone();
+      let secrets = lock(&self.specs)
+         .iter()
+         .filter_map(|spec| {
+            match spec.current(&chosen) {
+               crate::Control::Secret(value) => Some(value),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>();
+      crate::console::redact(crate::console::Owner::Wasm(self.name.clone()), secrets);
+   }
 }
 
 /// The handler interfaces a plugin exports. Only `lifecycle` is required,
@@ -241,6 +289,10 @@ pub struct Exports {
    settings:      Option<handlers::settings_handler::Guest>,
    ui:            Option<handlers::ui_handler::Guest>,
    menu:          Option<handlers::menu_handler::Guest>,
+   click:         Option<handlers::click_handler::Guest>,
+   message_click: Option<handlers::message_click_handler::Guest>,
+   lens:          Option<handlers::lens_handler::Guest>,
+   edited:        Option<handlers::edited_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -255,11 +307,12 @@ pub struct Exports {
    option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
    role:          Option<handlers::role_handler::Guest>,
-   click:         Option<handlers::click_handler::Guest>,
    decoration:    Option<handlers::decoration_handler::Guest>,
    shortcut:      Option<handlers::shortcut_handler::Guest>,
+   voice_join:    Option<handlers::voice_join_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
+   dm_list:       Option<handlers::dm_list_handler::Guest>,
    voice:         Option<handlers::voice_handler::Guest>,
    place:         Option<handlers::place_handler::Guest>,
 }
@@ -285,6 +338,10 @@ impl Exports {
          settings:      optional!(settings_handler),
          ui:            optional!(ui_handler),
          menu:          optional!(menu_handler),
+         click:         optional!(click_handler),
+         message_click: optional!(message_click_handler),
+         lens:          optional!(lens_handler),
+         edited:        optional!(edited_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),
@@ -299,11 +356,12 @@ impl Exports {
          option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
          role:          optional!(role_handler),
-         click:         optional!(click_handler),
          decoration:    optional!(decoration_handler),
          shortcut:      optional!(shortcut_handler),
+         voice_join:    optional!(voice_join_handler),
          account:       optional!(account_handler),
          gateway_send:  optional!(gateway_send_handler),
+         dm_list:       optional!(dm_list_handler),
          voice:         optional!(voice_handler),
          place:         optional!(place_handler),
       })
@@ -336,14 +394,54 @@ fn token() -> u64 {
    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Clone)]
+pub(super) enum Source {
+   File { path: PathBuf, sha256: [u8; 32] },
+   Bytes(Arc<[u8]>),
+}
+
+impl Source {
+   pub(super) fn file(path: PathBuf, bytes: &[u8]) -> Self {
+      Self::File {
+         path,
+         sha256: sha2::Sha256::digest(bytes).into(),
+      }
+   }
+
+   fn read(&self) -> std::io::Result<Cow<'_, [u8]>> {
+      match self {
+         Self::File { path, sha256 } => {
+            let bytes = std::fs::read(path)?;
+            if sha2::Sha256::digest(&bytes).as_slice() != sha256 {
+               return Err(std::io::Error::new(
+                  std::io::ErrorKind::InvalidData,
+                  "plugin file changed on disk",
+               ));
+            }
+            Ok(Cow::Owned(bytes))
+         },
+         Self::Bytes(bytes) => Ok(Cow::Borrowed(bytes)),
+      }
+   }
+
+   fn to_arc(&self) -> Option<Arc<[u8]>> {
+      match self {
+         Self::File { .. } => self.read().ok().map(|bytes| Arc::from(bytes.into_owned())),
+         Self::Bytes(bytes) => Some(Arc::clone(bytes)),
+      }
+   }
+}
+
 pub(crate) struct Plugin {
-   shared:   Arc<Shared>,
-   bytes:    Arc<[u8]>,
-   header:   Header,
+   shared: Arc<Shared>,
+   source: Source,
+   crc:    u32,
+   sha256: String,
+   header: Header,
    /// The settings it defined the last time it ran, shown while it is off
    /// and has defined none this time.
    declared: Mutex<Vec<Setting>>,
-   state:    Mutex<Lifecycle>,
+   state:  Mutex<Lifecycle>,
 }
 
 pub(super) struct Checked {
@@ -352,12 +450,22 @@ pub(super) struct Checked {
    permissions: Permissions,
 }
 
+pub(super) struct PreparedBundled {
+   source:  Source,
+   bytes:   Vec<u8>,
+   choices: Choices,
+   checked: Checked,
+}
+
 enum Code {
    Linked(InstancePre<Guest>),
    /// Left off, so it compiles once turned on and a cold start skips it.
    Deferred,
    /// Targets another platform.
    Foreign,
+   /// This host can't run it, for the reason given. It stays listed as
+   /// failed, so the update check still offers a copy that runs.
+   Unlinked(String),
 }
 
 pub struct Host {
@@ -365,7 +473,7 @@ pub struct Host {
    linker:  Linker<Guest>,
    plugins: Mutex<BTreeMap<String, Arc<Plugin>>>,
    /// The components the patcher bundled, which a Discord update carries over.
-   bundled: Mutex<BTreeMap<String, Arc<[u8]>>>,
+   bundled: Mutex<BTreeMap<String, Source>>,
    clock:   Clock,
    cache:   PathBuf,
 }
@@ -457,12 +565,27 @@ fn hash(value: &impl std::hash::Hash) -> u64 {
 }
 
 impl Host {
+   fn store_bundled(&self, bytes: &[u8]) -> Source {
+      let sha256: [u8; 32] = sha2::Sha256::digest(bytes).into();
+      let dir = self.cache.join("bundled");
+      let path = dir.join(format!("{}.wasm", crate::hex(&sha256)));
+      let write = || {
+         std::fs::create_dir_all(&dir)?;
+         crate::atomic_file::replace(&path, bytes)
+      };
+      if std::fs::read(&path).is_ok_and(|existing| existing == bytes) || write().is_ok() {
+         Source::File { path, sha256 }
+      } else {
+         Source::Bytes(Arc::from(bytes))
+      }
+   }
+
    /// Compiles the plugins in `found` whose code isn't cached yet, several at
    /// once, so [`Self::load_installed`] finds each one cached and starts them
    /// in order, as closely spaced as on a warm start.
    fn compile_missing(
       &self,
-      found: &BTreeMap<String, std::io::Result<Vec<u8>>>,
+      found: &BTreeMap<String, std::io::Result<(Source, Vec<u8>)>>,
       saved: &SavedChoices,
    ) {
       // Android loads plugins in the library's constructor, under the linker's
@@ -474,8 +597,8 @@ impl Host {
       // Largest first, so the slowest compile never starts last.
       let mut plugins = found
          .iter()
-         .filter_map(|(name, bytes)| {
-            let bytes = bytes.as_ref().ok()?;
+         .filter_map(|(name, entry)| {
+            let (_, bytes) = entry.as_ref().ok()?;
             let manifest = vet(name, bytes).ok()?;
             (manifest.platform.supported() && manifest.starts(saved.toggled(name)))
                .then_some((name, bytes))
@@ -667,31 +790,52 @@ impl Host {
 
    /// Loads or replaces the plugin `name` from `bytes`, starting it when the
    /// user has it on. Returns whether a start was attempted.
-   pub fn load(
+   fn load(
       &'static self,
       name: &str,
-      bytes: Vec<u8>,
+      source: Source,
+      bytes: &[u8],
       choices: Choices,
    ) -> Result<bool, WasmError> {
       let state = crate::state().ok_or(WasmError::NotStarted)?;
-      let manifest = vet(name, &bytes)?;
-      let checked = if manifest.platform.supported() && !manifest.starts(choices.enabled) {
+      let checked = self.check_for_choices(name, bytes, &choices)?;
+      if matches!(checked.code, Code::Deferred) {
          self.probe_later();
-         Checked {
+      }
+      Ok(self.load_checked(name, source, bytes, choices, checked, state.storage_path(name)))
+   }
+
+   fn check_for_choices(
+      &self,
+      name: &str,
+      bytes: &[u8],
+      choices: &Choices,
+   ) -> Result<Checked, WasmError> {
+      let manifest = vet(name, bytes)?;
+      if manifest.platform.supported() && !manifest.starts(choices.enabled) {
+         Ok(Checked {
             manifest,
             code: Code::Deferred,
-            permissions: grants_of(name, &bytes)?,
-         }
+            permissions: grants_of(name, bytes)?,
+         })
       } else {
-         self.checked(name, &bytes, manifest)?
-      };
-      Ok(self.load_checked(name, bytes, choices, checked, state.storage_path(name)))
+         self.checked(name, bytes, manifest.clone()).or_else(|err| {
+            log::error!("{err}");
+            Ok(Checked {
+               manifest,
+               code: Code::Unlinked(err.to_string()),
+               permissions: grants_of(name, bytes)
+                  .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new())),
+            })
+         })
+      }
    }
 
    pub(super) fn load_checked(
       &'static self,
       name: &str,
-      bytes: Vec<u8>,
+      source: Source,
+      bytes: &[u8],
       choices: Choices,
       checked: Checked,
       storage: PathBuf,
@@ -713,13 +857,24 @@ impl Host {
          developer:   manifest.developer,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         min_discord: manifest.min_discord,
+         restart:     manifest.restart,
       };
+      let crc = crc32fast::hash(bytes);
+      let sha256 = crate::repos::sha256(bytes);
       let token = token();
+      let (state, pre) = match code {
+         Code::Foreign => (Lifecycle::Unsupported { requested }, None),
+         Code::Unlinked(why) => (Lifecycle::Failed(why), None),
+         Code::Linked(pre) if requested => (Lifecycle::Starting { token, traps: 0 }, Some(pre)),
+         Code::Linked(_) | Code::Deferred => (Lifecycle::Off, None),
+      };
       let plugin = Arc::new(Plugin {
          shared: Arc::new(Shared {
             name:        name.to_owned(),
             permissions: Arc::new(permissions),
             specs:       Mutex::new(Vec::new()),
+            shortcuts:   Mutex::new(Vec::new()),
             chosen:      Mutex::new(chosen),
             stored:      imports::stored(&storage),
             storage,
@@ -727,22 +882,18 @@ impl Host {
             usage:       crate::usage::Usage::default(),
             pace:        pace::Pace::default(),
          }),
-         bytes: bytes.into(),
+         source,
+         crc,
+         sha256,
          header,
          declared: Mutex::new(crate::saved_settings(name)),
-         state: Mutex::new(if matches!(code, Code::Foreign) {
-            Lifecycle::Unsupported { requested }
-         } else if requested {
-            Lifecycle::Starting { token, traps: 0 }
-         } else {
-            Lifecycle::Off
-         }),
+         state: Mutex::new(state),
       });
       let previous = lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
       if let Some(previous) = previous {
          previous.stop(Lifecycle::Off);
       }
-      let (Code::Linked(pre), true) = (code, requested) else {
+      let Some(pre) = pre else {
          return false;
       };
       self.boot(&plugin, &pre, token);
@@ -760,10 +911,12 @@ impl Host {
          session:  Arc::downgrade(&session),
          table:    ResourceTable::new(),
          holds:    BTreeMap::new(),
+         keys:     BTreeMap::new(),
          gif_handler: false,
          role_handler: false,
          decoration_handler: false,
          shortcut_handler: false,
+         voice_handler: false,
          blocking: false,
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
@@ -795,6 +948,7 @@ impl Host {
          store.data_mut().role_handler = instance.role.is_some();
          store.data_mut().decoration_handler = instance.decoration.is_some();
          store.data_mut().shortcut_handler = instance.shortcut.is_some();
+         store.data_mut().voice_handler = instance.voice_join.is_some();
          session.start(Live { store, instance });
          *state = Lifecycle::Running {
             session: Arc::clone(&session),
@@ -815,7 +969,14 @@ impl Host {
    /// Compiles plugin `plugin` and boots it under `token`.
    fn restart(&'static self, plugin: &Arc<Plugin>, token: u64) {
       let name = &plugin.shared.name;
-      let linked = self.link(name, &plugin.bytes).and_then(|(pre, grants)| {
+      let bytes = match plugin.source.read() {
+         Ok(bytes) => bytes,
+         Err(err) => {
+            plugin.fail_start(token, format!("could not read plugin: {err}"));
+            return;
+         },
+      };
+      let linked = self.link(name, &bytes).and_then(|(pre, grants)| {
          // A plugin loaded while off took its grants from its import names,
          // and its code must not link against more.
          match &*plugin.shared.permissions {
@@ -841,7 +1002,50 @@ impl Host {
    /// The component the patcher bundled as plugin `name`.
    #[must_use]
    pub fn bundled(&self, name: &str) -> Option<Arc<[u8]>> {
-      lock(&self.bundled).get(name).cloned()
+      lock(&self.bundled).get(name).cloned()?.to_arc()
+   }
+
+   pub(super) fn prepare_bundled(
+      &self,
+      name: &str,
+      choices_path: &Path,
+   ) -> Result<Option<PreparedBundled>, WasmError> {
+      let Some(source) = lock(&self.bundled).get(name).cloned() else {
+         return Ok(None);
+      };
+      let choices = choices(choices_path, name)?;
+      let bytes = source
+         .read()
+         .map_err(|err| {
+            WasmError::Start {
+               name:    name.to_owned(),
+               message: err.to_string(),
+            }
+         })?
+         .into_owned();
+      let checked = self.check_for_choices(name, &bytes, &choices)?;
+      Ok(Some(PreparedBundled {
+         source,
+         bytes,
+         choices,
+         checked,
+      }))
+   }
+
+   pub(super) fn activate_bundled(
+      &'static self,
+      name: &str,
+      prepared: PreparedBundled,
+      storage: PathBuf,
+   ) -> bool {
+      self.load_checked(
+         name,
+         prepared.source,
+         &prepared.bytes,
+         prepared.choices,
+         prepared.checked,
+         storage,
+      )
    }
 
    /// What plugin `name` has cost since it loaded.
@@ -853,7 +1057,17 @@ impl Host {
    /// The component plugin `name` runs.
    #[must_use]
    pub fn code(&self, name: &str) -> Option<Arc<[u8]>> {
-      self.plugin(name).map(|plugin| Arc::clone(&plugin.bytes))
+      self.plugin(name)?.source.to_arc()
+   }
+
+   #[must_use]
+   pub fn code_crc(&self, name: &str) -> Option<u32> {
+      self.plugin(name).map(|plugin| plugin.crc)
+   }
+
+   #[must_use]
+   pub fn code_sha256(&self, name: &str) -> Option<String> {
+      self.plugin(name).map(|plugin| plugin.sha256.clone())
    }
 
    /// What plugin `name`'s imports grant it.
@@ -907,15 +1121,12 @@ impl Host {
       choices_path: &Path,
       bundled: BTreeMap<String, Vec<u8>>,
    ) -> Vec<String> {
-      lock(&self.bundled).extend(
-         bundled
-            .iter()
-            .map(|(name, bytes)| (name.clone(), Arc::<[u8]>::from(bytes.as_slice()))),
-      );
-      let mut found = bundled
-         .into_iter()
-         .map(|(name, bytes)| (name, Ok(bytes)))
-         .collect::<BTreeMap<_, _>>();
+      let mut found = BTreeMap::new();
+      for (name, bytes) in bundled {
+         let source = self.store_bundled(&bytes);
+         lock(&self.bundled).insert(name.clone(), source.clone());
+         found.insert(name, Ok((source, bytes)));
+      }
       for path in std::fs::read_dir(dir)
          .into_iter()
          .flatten()
@@ -926,10 +1137,13 @@ impl Host {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
+            .filter(|name| !crate::js::RETIRED.iter().any(|(old, _)| old == name))
+            .map(str::to_owned)
          else {
             continue;
          };
-         found.insert(name.to_owned(), std::fs::read(&path));
+         let entry = std::fs::read(&path).map(|bytes| (Source::file(path, &bytes), bytes));
+         found.insert(name, entry);
       }
       let mut saved = SavedChoices::read(choices_path);
       // No plugin starts without its choices, so none is compiled for nothing.
@@ -937,15 +1151,15 @@ impl Host {
          self.compile_missing(&found, saved);
       }
       let mut names = Vec::new();
-      for (name, bytes) in found {
-         let loaded = bytes
+      for (name, entry) in found {
+         let loaded = entry
             .map_err(|err| {
                WasmError::Start {
                   name:    name.clone(),
                   message: err.to_string(),
                }
             })
-            .and_then(|bytes| {
+            .and_then(|(source, bytes)| {
                let choices = saved
                   .as_mut()
                   .map(|saved| saved.take(&name))
@@ -955,7 +1169,7 @@ impl Host {
                         message: message.clone(),
                      }
                   })?;
-               self.load(&name, bytes, choices)
+               self.load(&name, source, &bytes, choices)
             });
          match loaded {
             Ok(true) => names.push(name),
@@ -1006,6 +1220,7 @@ impl Host {
       let plugin = lock(&self.plugins).remove(name);
       if let Some(plugin) = plugin {
          plugin.stop(Lifecycle::Off);
+         crate::console::redact(crate::console::Owner::Wasm(name.to_owned()), []);
       }
    }
 
@@ -1013,7 +1228,11 @@ impl Host {
       let Some(plugin) = self.plugin(name) else {
          return;
       };
+      let Some(value) = plugin.shared.accept_setting(key, value) else {
+         return;
+      };
       lock(&plugin.shared.chosen).insert(key.to_owned(), value.clone());
+      plugin.shared.redact_secrets();
       let key = key.to_owned();
       let Some(session) = plugin.session() else {
          return;
@@ -1219,6 +1438,12 @@ impl Plugin {
 
    fn info(&self) -> PluginInfo {
       let specs = lock(&self.shared.specs).clone();
+      // Phones have no keyboard shortcuts to change.
+      let shortcuts = if cfg!(any(target_os = "android", target_os = "ios")) {
+         Vec::new()
+      } else {
+         lock(&self.shared.shortcuts).clone()
+      };
       let chosen = lock(&self.shared.chosen).clone();
       let state = match &*lock(&self.state) {
          Lifecycle::Unsupported { requested } => PluginState::Unsupported { requested: *requested },
@@ -1231,12 +1456,22 @@ impl Plugin {
          state,
          installed: true,
          header: self.header.clone(),
-         settings: if specs.is_empty() {
+         settings: if specs.is_empty() && shortcuts.is_empty() {
             crate::with_chosen(&lock(&self.declared), &chosen)
          } else {
             specs
-               .iter()
-               .map(|spec| imports::setting_of(spec, chosen.get(&spec.key)))
+               .into_iter()
+               .map(|spec| {
+                  Setting {
+                     control: spec.current(&chosen),
+                     ..spec.setting
+                  }
+               })
+               .chain(
+                  shortcuts
+                     .iter()
+                     .map(|spec| imports::shortcut_setting(spec, chosen.get(&spec.key))),
+               )
                .collect::<Vec<Setting>>()
          },
          permissions: self.shared.permissions.declared(),
@@ -1391,6 +1626,15 @@ fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
          min:  min.clone(),
       });
    }
+   if manifest.platform.supported()
+      && let Some(min) = &manifest.min_discord
+      && crate::update::discord_outdated(min)
+   {
+      return Err(WasmError::DiscordTooOld {
+         name: name.to_owned(),
+         min:  min.clone(),
+      });
+   }
    Ok(manifest)
 }
 
@@ -1419,19 +1663,41 @@ fn manifest(bytes: &[u8]) -> Option<Manifest> {
 mod platform_tests {
    use super::*;
 
-   #[test]
-   fn foreign_component_stays_listed_without_a_session() {
-      // A valid component containing only a manifest. It has no lifecycle export to start.
-      let section = b"\x10sunbird:manifest{\"platform\":\"unknown\", \"enabled\":false}";
+   fn foreign_component(extra: &str) -> Vec<u8> {
+      component(&format!(
+         "{{\"platform\":\"unknown\", \"enabled\":false, \"description\":\"{extra}\"}}"
+      ))
+   }
+
+   /// A component holding only `manifest`.
+   fn component(manifest: &str) -> Vec<u8> {
+      let mut section = Vec::with_capacity(17 + manifest.len());
+      section.push(16);
+      section.extend_from_slice(b"sunbird:manifest");
+      section.extend_from_slice(manifest.as_bytes());
       let mut bytes = b"\0asm\x0d\0\x01\0\0".to_vec();
       bytes.push(u8::try_from(section.len()).unwrap());
       bytes.extend(section);
+      bytes
+   }
+
+   #[test]
+   fn foreign_component_stays_listed_without_a_session() {
+      // A valid component containing only a manifest. It has no lifecycle export to start.
+      let bytes = foreign_component("a");
       let dir = std::env::temp_dir().join("sunbird-platform-test");
       let host = start(&dir).unwrap();
       let name = "unsupported-fixture";
       let checked = host.check(name, &bytes).unwrap();
       let choices = Choices { enabled: Some(true), ..Choices::default() };
-      assert!(!host.load_checked(name, bytes, choices, checked, dir.join("storage.json")));
+      assert!(!host.load_checked(
+         name,
+         Source::Bytes(bytes.clone().into()),
+         &bytes,
+         choices,
+         checked,
+         dir.join("storage.json"),
+      ));
       assert!(matches!(host.set_enabled(name, true), Err(crate::ToggleError::Unsupported)));
       host.reload(name);
       let plugin = host.plugin(name).unwrap();
@@ -1440,5 +1706,64 @@ mod platform_tests {
       assert!(plugin.session().is_none());
       assert!(host.toggled().0.iter().any(|enabled| enabled == name));
       host.unload(name);
+   }
+
+   #[test]
+   fn a_discord_with_no_build_date_runs_every_plugin() {
+      // Tests have no platform, so the running Discord's day is unknown.
+      let bytes = component(r#"{"description":"dated","min-discord":"2999-01-01"}"#);
+      assert_eq!(
+         manifest(&bytes).unwrap().min_discord.as_deref(),
+         Some("2999-01-01")
+      );
+      assert!(vet("dated", &bytes).is_ok());
+   }
+
+   #[test]
+   fn refused_component_stays_listed_as_failed() {
+      // It runs here, but has no lifecycle export to start.
+      let bytes = component(r#"{"version":"1.0.0"}"#);
+      let dir = std::env::temp_dir().join("sunbird-platform-test");
+      let host = start(&dir).unwrap();
+      let name = "refused-fixture";
+      assert!(host.check(name, &bytes).is_err());
+      let choices = Choices {
+         enabled: Some(true),
+         ..Choices::default()
+      };
+      let checked = host.check_for_choices(name, &bytes, &choices).unwrap();
+      assert!(!host.load_checked(
+         name,
+         Source::Bytes(bytes.clone().into()),
+         &bytes,
+         choices,
+         checked,
+         dir.join("storage.json"),
+      ));
+      let info = host.plugin(name).unwrap().info();
+      assert!(info.state.error().is_some());
+      assert_eq!(info.header.version.as_deref(), Some("1.0.0"));
+      assert_eq!(host.code_crc(name), Some(crc32fast::hash(&bytes)));
+      host.unload(name);
+   }
+
+   #[test]
+   fn source_rejects_modified_file() {
+      let dir = std::env::temp_dir().join("sunbird-source-integrity-test");
+      let _ = std::fs::create_dir_all(&dir);
+      let path = dir.join("plugin.wasm");
+      let original = foreign_component("orig");
+      std::fs::write(&path, &original).unwrap();
+      let source = Source::file(path.clone(), &original);
+      assert_eq!(source.read().unwrap().as_ref(), original.as_slice());
+      assert_eq!(source.to_arc().as_deref(), Some(original.as_slice()));
+
+      let replacement = foreign_component("evil");
+      std::fs::write(&path, &replacement).unwrap();
+      let err = source.read().unwrap_err();
+      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+      assert!(source.to_arc().is_none());
+
+      let _ = std::fs::remove_dir_all(&dir);
    }
 }

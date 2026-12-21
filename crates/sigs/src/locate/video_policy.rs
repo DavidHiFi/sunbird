@@ -30,8 +30,10 @@ const STARTED: &[u8] = b"video policy: hidden-app timer started";
 /// Loaded only by `set_app_visible`, when the app shows again.
 const SHOWN: &[u8] = b"video policy: app shown: incoming video and Go Live resume";
 
-/// The one function that logs both the timer starting and the app showing,
-/// when it opens with the System V x86-64 compare of `visible` (`sil`) against
+/// The one function that logs both the timer starting and the app showing.
+///
+/// It is chosen when it opens with the System V x86-64 compare of `visible`
+/// (`sil`) against
 /// a byte of the policy (`rdi`). Other ISAs and ABIs are refused.
 pub fn set_app_visible(ix: &Index<'_>) -> Found<AppVisible> {
    let func = ix

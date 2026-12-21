@@ -31,7 +31,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, voice, clipboard, hooks, native"
+       discord-write, http, messages, global-shortcuts, voice, clipboard, hooks, native"
    )]
    Unknown(String),
 }
@@ -55,6 +55,9 @@ pub enum Permission {
    Http,
    /// Reading and rewriting message and composer text.
    Messages,
+   /// Shortcuts pressed in any app, and recording one, which takes the next key
+   /// pressed anywhere.
+   GlobalShortcuts,
    /// Reading and driving the account's own voice connection: who is in the
    /// channel and how loud, per-person volume and mute on this device, and
    /// joining, leaving, muting and deafening.
@@ -80,6 +83,7 @@ impl Permission {
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
          Self::Messages => "Messages",
+         Self::GlobalShortcuts => "Global shortcuts",
          Self::Voice => "Voice",
          Self::Clipboard => "Clipboard",
          Self::Hooks => "Hooks",
@@ -97,6 +101,7 @@ impl Permission {
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
+         Self::GlobalShortcuts => "keys pressed in any app",
          Self::Voice => "your calls: who talks, volumes, join, leave, mute",
          Self::Clipboard => "read what you copied",
          Self::Hooks => "full access",
@@ -115,6 +120,7 @@ impl fmt::Display for Permission {
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
          Self::Messages => "messages",
+         Self::GlobalShortcuts => "global-shortcuts",
          Self::Voice => "voice",
          Self::Clipboard => "clipboard",
          Self::Hooks => "hooks",
@@ -135,6 +141,7 @@ impl FromStr for Permission {
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
+         "global-shortcuts" => Ok(Self::GlobalShortcuts),
          "voice" => Ok(Self::Voice),
          "clipboard" => Ok(Self::Clipboard),
          "hooks" => Ok(Self::Hooks),
@@ -359,8 +366,15 @@ pub fn url_host(url: &str) -> Option<String> {
    })
 }
 
+/// The sentence punctuation a link in text does not end in.
+const CLOSING: [char; 13] = [
+   '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
+];
+
 /// Whether `url` is `original` with query pairs dropped, as tracker stripping
-/// leaves it. Which pairs go is still a choice an attacker's link offers.
+/// leaves it. Which pairs go is still a choice an attacker's link offers. So
+/// is a `/ref=` end of the path, which Amazon tracks with. A path that lost its
+/// whole query has also lost the [`CLOSING`] it ended in to [`Links::plain`].
 fn trimmed(original: &str, url: &str) -> bool {
    fn split(text: &str) -> (&str, &str, Option<&str>) {
       let (rest, fragment) = text
@@ -372,7 +386,12 @@ fn trimmed(original: &str, url: &str) -> bool {
 
    let (base, query, fragment) = split(original);
    let (trimmed_base, trimmed_query, trimmed_fragment) = split(url);
-   if base != trimmed_base || fragment != trimmed_fragment {
+   let same = base == trimmed_base
+      || (trimmed_query.is_empty() && base.trim_end_matches(CLOSING) == trimmed_base);
+   let referred = base
+      .strip_prefix(trimmed_base)
+      .is_some_and(|cut| cut.starts_with("/ref="));
+   if !(same || referred) || fragment != trimmed_fragment {
       return false;
    }
    let mut pairs = query.split('&');
@@ -432,9 +451,7 @@ impl Links {
          let end = text[start..]
             .find(char::is_whitespace)
             .map_or(text.len(), |length| start + length);
-         let url = text[start..end].trim_end_matches([
-            '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
-         ]);
+         let url = text[start..end].trim_end_matches(CLOSING);
          self.0.entry(url.to_owned()).or_default().extend(found);
       }
       for (at, _) in text.match_indices(BADGE) {
@@ -525,7 +542,8 @@ impl Permissions {
          Self::Console => true,
          Self::Declared(declared) => {
             declared.contains(&permission)
-               || (permission != Permission::Native && declared.contains(&Permission::Hooks))
+               || (!matches!(permission, Permission::Native | Permission::GlobalShortcuts)
+                  && declared.contains(&Permission::Hooks))
          },
       }
    }
@@ -733,6 +751,7 @@ mod tests {
    fn voice_comes_with_hooks_and_reaches_nothing_else() {
       let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
       assert!(hooks.allows(Permission::Voice));
+      assert!(hooks.allows(Permission::Clipboard));
       let voice: Permissions = "// @permissions voice".parse().unwrap();
       assert!(voice.allows(Permission::Voice));
       assert!(!voice.allows(Permission::DiscordWrite));
@@ -742,14 +761,23 @@ mod tests {
          Permission::Voice.to_string().parse::<Permission>().unwrap(),
          Permission::Voice
       );
+      assert_eq!(
+         Permission::Clipboard.to_string().parse::<Permission>().unwrap(),
+         Permission::Clipboard
+      );
       let writes: Permissions = "// @permissions discord-write".parse().unwrap();
       assert!(!writes.allows(Permission::Voice));
    }
 
    #[test]
-   fn hooks_do_not_imply_native_code() {
+   fn hooks_do_not_imply_native_code_or_global_shortcuts() {
       let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
       assert!(hooks.allows(Permission::Http));
+      assert!(!hooks.allows(Permission::GlobalShortcuts));
+      assert_eq!(
+         hooks.widened(&"// @permissions hooks global-shortcuts".parse().unwrap()),
+         [Permission::GlobalShortcuts]
+      );
       assert!(!hooks.allows(Permission::Native));
       assert_eq!(
          hooks.widened(&"// @permissions hooks native".parse().unwrap()),

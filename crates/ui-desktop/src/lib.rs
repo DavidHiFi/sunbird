@@ -7,6 +7,7 @@
 //!
 //! Each OS implements `DesktopHost`; everything above it is shared here.
 
+#[cfg(windows)] pub mod global_keys;
 #[cfg(target_os = "linux")] mod linux;
 #[cfg(target_os = "macos")] mod macos;
 #[cfg(windows)] mod webview;
@@ -145,7 +146,7 @@ impl TrayAction {
          Self::CopyUrl => {
             let url = (config.devtools_url)();
             if copy(&url).is_ok() {
-               Os::notify("Sunbird", &format!("Copied {url}"));
+               Os::notify("HaloCord", &format!("Copied {url}"));
             }
          },
          Self::OpenPlugins => {
@@ -199,6 +200,18 @@ pub enum Autostart {
    Minimized,
 }
 
+/// Where the pointer is and whether its primary button is held.
+///
+/// Coordinates are in the points GPUI lays out in, from whatever origin the
+/// OS reports: a drag only ever uses the difference between two readings, so
+/// the origin never matters and no window has to be resolved.
+#[derive(Clone, Copy, Debug)]
+pub struct Pointer {
+   pub x:            f32,
+   pub y:            f32,
+   pub primary_down: bool,
+}
+
 /// The OS primitives a desktop backend provides. The defaults are what a
 /// target without a backend gets.
 trait DesktopHost {
@@ -209,6 +222,23 @@ trait DesktopHost {
    /// The clipboard's text.
    fn paste() -> Result<String, Error> {
       Err(Error::Unsupported)
+}
+
+   /// The pointer now, for dragging an element GPUI gives no move events.
+   /// `None` leaves dragging off rather than guessing a position.
+   fn pointer() -> Option<Pointer> {
+      None
+   }
+
+   /// The pointer from the top left corner of Discord's window, in points.
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      None
+   }
+
+   /// Discord's own window in points, which is what a floating element is
+   /// placed inside. `None` where this OS cannot find it.
+   fn window_size() -> Option<(f32, f32)> {
+      None
    }
 
    /// Opens a URL or local path with the system handler. Callers have
@@ -394,14 +424,19 @@ pub struct Pick {
 
 impl Pick {
    pub const PLUGIN: Self = Self {
-      title:      "Install Sunbird Plugin (.js, .wasm)",
-      label:      "Sunbird Plugins",
+      title:      "Install HaloCord Plugin (.js, .wasm)",
+      label:      "HaloCord Plugins",
       extensions: &["js", "wasm"],
    };
    pub const THEME: Self = Self {
-      title:      "Import Sunbird Theme (.css, .json)",
+      title:      "Import HaloCord Theme (.css, .json)",
       label:      "Themes",
       extensions: &["css", "json"],
+   };
+   pub const PLUGIN_LIST: Self = Self {
+      title:      "Import Sunbird Plugin List (.json)",
+      label:      "Plugin Lists",
+      extensions: &["json"],
    };
    /// Any file, for a plugin command that takes one.
    pub const ANY: Self = Self {
@@ -437,6 +472,49 @@ pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
 #[must_use]
 pub fn pick_paths(pick: &Pick) -> Option<Vec<PathBuf>> {
    Os::pick_paths(pick)
+}
+
+/// The pointer now, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn pointer() -> Option<Pointer> {
+   Os::pointer()
+}
+
+/// The pointer from the top left corner of Discord's window, or `None` where
+/// this OS has no reader.
+#[must_use]
+pub fn pointer_in_window() -> Option<(f32, f32)> {
+   Os::pointer_in_window()
+}
+
+/// Whether this OS can answer [`pointer`] at all: Linux only once the
+/// runtime handed in its reader.
+#[must_use]
+pub fn has_pointer() -> bool {
+   cfg!(any(windows, target_os = "macos")) || SOURCE.get().is_some()
+}
+
+/// What answers [`pointer`] on Linux, where neither this crate nor GPUI has a
+/// reader of its own. The runtime hooks libwayland-client and libxcb for its
+/// shortcuts and keeps the pointer from the same events, so it hands that
+/// reader in rather than this crate linking a display library.
+static SOURCE: OnceLock<fn() -> Option<Pointer>> = OnceLock::new();
+
+/// Sets what [`pointer`] answers on Linux. Only the first source counts, and
+/// every other OS asks its own API and ignores it.
+pub fn set_pointer_source(source: fn() -> Option<Pointer>) {
+   let _ = SOURCE.set(source);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pointer_source() -> Option<Pointer> {
+   SOURCE.get().and_then(|source| source())
+}
+
+/// Discord's own window in points, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn window_size() -> Option<(f32, f32)> {
+   Os::window_size()
 }
 
 /// Opens the native OS file picker for choosing a `.js` or `.wasm` plugin to
@@ -610,7 +688,7 @@ pub fn progress(progress: &Progress<'_>) -> bool {
 pub fn toast(message: &str) {
    log::info!("[toast] {message}");
    if !in_app(message, None) {
-      Os::notify("Sunbird", message);
+      Os::notify("HaloCord", message);
    }
 }
 
@@ -626,7 +704,7 @@ pub fn notify(title: &str, body: Option<&str>) {
       _ => {
          log::info!("[notify] {title}");
          if !in_app(title, None) {
-            Os::notify("Sunbird", title);
+            Os::notify("HaloCord", title);
          }
       },
    }
@@ -691,7 +769,7 @@ mod tests {
 
    #[test]
    fn dashboard_html_is_embedded() {
-      assert!(DASHBOARD_HTML.contains("<title>Sunbird"));
+      assert!(DASHBOARD_HTML.contains("<title>HaloCord"));
       assert!(DASHBOARD_HTML.contains("/eval"));
       assert!(DASHBOARD_HTML.contains("/logs"));
    }

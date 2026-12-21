@@ -1,12 +1,25 @@
 use phoenix_runtime::MountSlot;
-use plugin_harness::scenario;
+use plugin_harness::{
+   Change,
+   scenario,
+};
 
-scenario!(hides_game_activity_and_shows_it_again, |app| {
+scenario!(shows_whether_game_activity_is_shared, |app| {
    assert_eq!(
       app.button(MountSlot::AccountActions).label(),
       "Hide game activity"
    );
 
+   app.hide_game_activity();
+   app.change(Change::Settings);
+
+   assert_eq!(
+      app.button(MountSlot::AccountActions).label(),
+      "Show game activity"
+   );
+});
+
+scenario!(toggles_game_activity_through_discord_settings, |app| {
    app.button(MountSlot::AccountActions).press();
    assert!(!app.shows_game_activity());
    assert_eq!(
@@ -16,4 +29,10 @@ scenario!(hides_game_activity_and_shows_it_again, |app| {
 
    app.button(MountSlot::AccountActions).press();
    assert!(app.shows_game_activity());
+   assert_eq!(
+      app.button(MountSlot::AccountActions).label(),
+      "Hide game activity"
+   );
+   assert!(app.requests().is_empty());
+   assert!(app.toasts().is_empty());
 });

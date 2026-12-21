@@ -100,13 +100,16 @@ impl Host {
       let mut found = 0_usize;
       let mut tried = 0_usize;
       for plugin in waiting {
-         let key = crate::hex(&<sha2::Sha256 as sha2::Digest>::digest(&plugin.bytes));
+         let key = plugin.sha256.clone();
          if probed.contains(&key) {
             continue;
          }
          tried += 1;
          let name = plugin.shared.name.clone();
-         let specs = panic::catch_unwind(AssertUnwindSafe(|| self.probe(&name, &plugin.bytes)))
+         let Ok(bytes) = plugin.source.read() else {
+            continue;
+         };
+         let specs = panic::catch_unwind(AssertUnwindSafe(|| self.probe(&name, &bytes)))
             .unwrap_or_else(|_| Err("probe panicked".to_owned()));
          match specs {
             Ok(specs) if !specs.is_empty() => {

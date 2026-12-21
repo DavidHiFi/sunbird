@@ -17,6 +17,7 @@ world base {
    import ui;
    import tweaks;
    import appearance;
+   import sounds;
    import commands;
    import regex;
    import json;
@@ -61,6 +62,10 @@ world with-gateway-send {
    import gateway-send;
 }
 
+world with-global-shortcuts {
+   import global-shortcuts;
+}
+
 world with-voice {
    import voice;
 }
@@ -79,11 +84,16 @@ world plugin {
    include with-messages;
    include with-native;
    include with-gateway-send;
+   include with-global-shortcuts;
    include with-voice;
    include with-clipboard;
    export settings-handler;
    export ui-handler;
    export menu-handler;
+   export click-handler;
+   export message-click-handler;
+   export edited-handler;
+   export lens-handler;
    export commands-handler;
    export arguments-handler;
    export suggestions-handler;
@@ -98,11 +108,12 @@ world plugin {
    export notification-handler;
    export gif-handler;
    export role-handler;
-   export click-handler;
    export decoration-handler;
    export shortcut-handler;
+   export voice-join-handler;
    export account-handler;
    export gateway-send-handler;
+   export dm-list-handler;
    export voice-handler;
    export place-handler;
 }

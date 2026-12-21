@@ -41,3 +41,27 @@ scenario!(names_a_device_discord_knows_nothing_of, |app| {
 
    assert_eq!(announced(app), ["Unknown device"]);
 });
+
+scenario!(announces_each_of_two_new_devices, |app| {
+   app.sign_in(BERLIN);
+   app.sign_in(Device {
+      os:     "iOS",
+      client: "Discord iOS",
+      place:  "Lisbon, Portugal",
+   });
+
+   assert_eq!(announced(app), [
+      "Windows · Discord Client · Berlin, Germany",
+      "iOS · Discord iOS · Lisbon, Portugal",
+   ]);
+});
+
+scenario!(names_a_device_by_the_parts_discord_knows, |app| {
+   app.sign_in(Device {
+      os:     "Linux",
+      client: "",
+      place:  "Paris, France",
+   });
+
+   assert_eq!(announced(app), ["Linux · Paris, France"]);
+});

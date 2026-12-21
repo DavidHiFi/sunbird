@@ -3,7 +3,8 @@
 //! image beside a title over a subtitle, a progress bar and a row of buttons.
 //!
 //! The detour on the user panel render only marks the thread while the render
-//! runs. The render names its panel stack `user-panels` through `Div::id`, and
+//! runs. The render names its panel stack `user-panels` through `Div::id` (from
+//! 2.0.101321 the div around it, `user-panels-host`), and
 //! the composer's `Div::id` detour hands that div to [`join`], which puts a
 //! spacer per panel first in it. The account area's background is a later
 //! child that paints over the whole stack, so the panels themselves go in at
@@ -34,7 +35,6 @@ use std::{
       PoisonError,
       atomic::{
          AtomicU32,
-         AtomicU8,
          Ordering,
       },
       mpsc,
@@ -42,6 +42,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_sigs::locate::user_panel::{
+   Anchor,
+   MOST_ARGS,
+};
 
 use crate::{
    gpui::{
@@ -70,8 +74,21 @@ use crate::{
    modal,
 };
 
-/// The id the user panel render gives its panel stack.
-pub const ANCHOR: &[u8] = b"user-panels";
+/// The id of the div the plugin panels join, set with the hook.
+static ANCHOR: OnceLock<Anchor> = OnceLock::new();
+/// Where among the render's arguments `&mut App` is, its last.
+static APP_ARG: OnceLock<usize> = OnceLock::new();
+/// Internal title sentinel used by Who's Watching to render viewer avatars and
+/// count inline inside Discord's Go Live row instead of the top panel strip.
+const STREAM_WATCHERS_MARKER: &str = "__hc_stream_watchers__";
+/// Compact avatar size and max inline faces shown beside Go Live.
+const INLINE_FACE_PX: f32 = 20.0;
+const INLINE_FACE_RING_PX: f32 = 1.5;
+const INLINE_MAX_FACES: usize = 4;
+/// Clearance from the Go Live card's right edge for the stop-stream `[X]` button.
+const GO_LIVE_STOP_CLEARANCE_PX: f32 = 44.0;
+/// Cap on distinct inner `user-panels` ids logged for diagnostics.
+const INNER_ID_LOG_CAP: usize = 64;
 
 /// A button on a plugin panel: its icon, else its label.
 #[derive(PartialEq, Eq)]
@@ -134,7 +151,10 @@ static FACES: Mutex<Vec<(u64, Faces)>> = Mutex::new(Vec::new());
 /// The first draw with something of ours in it is logged once.
 static TOLD: std::sync::Once = std::sync::Once::new();
 
-type RenderFn = unsafe extern "C" fn(usize, usize, usize, usize, usize) -> usize;
+/// The render with as many arguments as it may take. Forwarding more than it
+/// reads only fills registers and stack slots it ignores.
+type RenderFn =
+   unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 
 static ORIG: OnceLock<RenderFn> = OnceLock::new();
 
@@ -161,10 +181,17 @@ thread_local! {
    static QUEST_SEEN: Cell<bool> = const { Cell::new(false) };
    /// Whether this thread is inside the Quest bar's render.
    static IN_QUEST: Cell<bool> = const { Cell::new(false) };
+   /// Discord's own inner panel cards seen during `IN_PANEL`, whose top corners
+   /// are flattened in [`wrap_detour`] whenever plugin cards sit above them.
+   static INNER_CARDS: RefCell<Vec<crate::gpui::Styled>> = const { RefCell::new(Vec::new()) };
+   /// Whether the inline stream watchers overlay was already placed in this render.
+   static WATCHERS_PLACED: Cell<bool> = const { Cell::new(false) };
    /// The open card's body this Quest bar render drew, with the height
    /// Discord gave it.
    static QUEST_BODY: Cell<Option<Option<f32>>> = const { Cell::new(None) };
    /// Whether this Quest bar render drew the shut bar.
+   #[cfg(x86_desktop)]
+   static QUEST_PARTS: Cell<QuestParts> = const { Cell::new(QuestParts::Empty) };
    static QUEST_SHUT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -181,7 +208,7 @@ enum QuestRoom {
 /// panel render.
 static QUEST_OPEN: Mutex<Option<QuestRoom>> = Mutex::new(None);
 /// Which Quest bar parts had their layout logged.
-static QUEST_LOGGED: AtomicU8 = AtomicU8::new(0);
+static QUEST_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A body shorter than this is still animating open, or not sized.
 const QUEST_BODY_MIN_PX: f32 = 40.0;
 
@@ -251,6 +278,10 @@ static QUEST_OUTSIDE: std::sync::Once = std::sync::Once::new();
 static FIT_TOLD: std::sync::Once = std::sync::Once::new();
 static ABOVE_TOLD: std::sync::Once = std::sync::Once::new();
 static FOOTER_TOLD: std::sync::Once = std::sync::Once::new();
+/// The gap under each card and its rounding, matching Discord's own cards
+/// in the floating user area.
+const CARD_GAP_PX: f32 = 8.0;
+const CARD_RADIUS_PX: f32 = 8.0;
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
@@ -321,6 +352,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   if found.args > MOST_ARGS {
+      log::warn!(
+         "user panel: the render takes {} arguments, plugin panels stay off",
+         found.args
+      );
+      return;
+   }
+   let _ = ANCHOR.set(found.anchor);
+   let _ = APP_ARG.set(found.args - 1);
    // SAFETY: runs from `prepare` before Discord's threads, and `wrap_detour`
    // takes the wrap call's three arguments and returns its return slot.
    #[cfg(not(arm64_desktop))]
@@ -342,7 +382,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // `WrapFn`'s signature.
    let _ = WRAP.set(unsafe { std::mem::transmute::<usize, WrapFn>(wrap) });
    // SAFETY: runs from `prepare` before Discord's threads, and `detour` takes
-   // the render's five arguments and returns its return slot.
+   // at least the render's arguments and returns its return slot.
    let Some(orig) = (unsafe {
       crate::hook_sret::<RenderFn>(
          image,
@@ -397,11 +437,15 @@ unsafe extern "C" fn quest_detour(
 ) -> *mut RawAnyElement {
    let orig = *QUEST_ORIG.get().expect("the detour only runs once QUEST_ORIG is set");
    let outer = IN_QUEST.replace(true);
+   #[cfg(x86_desktop)]
+   let previous = QUEST_PARTS.take();
    QUEST_BODY.set(None);
    QUEST_SHUT.set(false);
    // SAFETY: forwards the render's own arguments.
    let ret = unsafe { orig(out, closure, window, cx) };
    IN_QUEST.set(outer);
+   #[cfg(x86_desktop)]
+   let parts = QUEST_PARTS.replace(if outer { QuestParts::Skip } else { previous });
    let open = (!IN_PANEL.get()).then(|| quest_room(QUEST_BODY.get(), QUEST_SHUT.get())).flatten();
    let _ = panic::catch_unwind(|| note_quest_open(open));
    if IN_PANEL.get() {
@@ -411,14 +455,36 @@ unsafe extern "C" fn quest_detour(
       QUEST_OUTSIDE.call_once(|| {
          log::info!("user panel: the Quest bar rendered outside the user panel render");
       });
+      if QUEST_SHUT.get() && QUEST_BODY.get().is_none() && !outer {
+         #[cfg(x86_desktop)]
+         if ret == out && !out.is_null() {
+            // SAFETY: this pass returned the collapsed body nested in its card
+            // and bar on this thread. No handles survive this render.
+            unsafe { fit_finished_quest(parts) };
+         }
+         // SAFETY: the native render just returned its complete, owned element.
+         unsafe { wrap_collapsed_quest(out) };
+      }
    }
    ret
 }
 
-unsafe extern "C" fn detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
+unsafe extern "C" fn detour(
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+) -> usize {
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
+   let app = [a0, a1, a2, a3, a4, a5, a6, a7][*APP_ARG.get().expect("set before the hook")];
    let outer = IN_PANEL.replace(true);
    let cards = CARDS.take();
+   let inner_cards = INNER_CARDS.take();
+   let watchers_placed = WATCHERS_PLACED.replace(false);
    // SAFETY: the render's arguments are live, and only one that is the
    // current view's Window is read as such.
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -428,10 +494,12 @@ unsafe extern "C" fn detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usiz
    // The render's last argument is `&mut App`, which `img` takes on newer
    // builds; keep it on this thread while the render and panel cards build.
    // SAFETY: forwards every argument to the render.
-   let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(a4), || unsafe {
-      orig(a0, a1, a2, a3, a4)
+   let out = crate::gpui::with_app(ptr::with_exposed_provenance_mut(app), || unsafe {
+      orig(a0, a1, a2, a3, a4, a5, a6, a7)
    });
    IN_PANEL.set(outer);
+   WATCHERS_PLACED.set(watchers_placed);
+   let _ = INNER_CARDS.replace(inner_cards);
    if !CARDS.replace(cards).is_empty() {
       // A `Div` has no drop of its own here, so cards the wrap call never took leak.
       log::warn!("user panel: the render returned before its wrap call");
@@ -462,6 +530,7 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
       }
    }
    let mut cards = if ours { CARDS.take() } else { Vec::new() };
+   let inner_cards = if ours { INNER_CARDS.take() } else { Vec::new() };
    if ours && !stack.is_null() {
       // SAFETY: `stack` is the render's finished stack `Div`, which the locator
       // checked the wrap call takes, and gets back the div it becomes. Appended
@@ -486,17 +555,27 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
                log::info!("user panel: account buttons above the account row: {placed}");
             });
          }
+         let mut has_footer = false;
          // Under the account row, before the element the render adds after it.
          if !crate::sidebar::collapsed()
             && let Some(footer) =
                panic::catch_unwind(AssertUnwindSafe(crate::panel_footer::row)).unwrap_or_default()
          {
             let placed = insert_child(&mut div, footer, 1);
+            has_footer = placed;
             FOOTER_TOLD.call_once(|| log::info!("user panel: footer under the account row: {placed}"));
          }
          let quest = quest_holder(pad);
          if quest.is_none() {
             QUEST_SEEN.set(false);
+         }
+         if !cards.is_empty() || quest.is_some() {
+            for styled in inner_cards {
+               crate::gpui::restyle_base(styled, |s| {
+                  s.length(s.at.corner_radii[0], gpui_px(0.0));
+                  s.length(s.at.corner_radii[1], gpui_px(0.0));
+               });
+            }
          }
          if pad > 0.0 {
             for card in &mut cards {
@@ -507,6 +586,14 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
             div = push_div(div, quest);
          }
          div = cards.into_iter().fold(div, push_div);
+         if !crate::sidebar::collapsed()
+            // On an unknown rail layout the avatar position is uncertain.
+            && pad == 0.0
+            && crate::composer::buttons::profile_mounted()
+            && let Some(target) = avatar_target(has_footer)
+         {
+            div = push_div(div, target);
+         }
          stack.cast::<RawDiv>().write_unaligned(div);
       }
    }
@@ -647,9 +734,111 @@ fn note_quest_open(open: Option<QuestRoom>) {
       .spawn(redraw);
 }
 
-/// Notes a part of the Quest bar its render named, from [`crate::panel_fit`],
-/// and logs each kind of part's layout once.
-pub fn note_quest(part: crate::panel_fit::Quest, div: &mut RawDiv) {
+/// Only the collapsed body gets header space. The expansion owns its animated
+/// height, and the outer container can remain mounted with no quest in it.
+fn quest_insets(part: crate::panel_fit::Quest, tune: &crate::panel_tune::Tune) -> Option<(f32, f32)> {
+   if part != crate::panel_fit::Quest::Shut || !tune.quest_card {
+      return None;
+   }
+   let room = (tune.quest_room - tune.quest_top).max(0.0);
+   Some((room, tune.quest_header.min((room - 60.0).max(0.0))))
+}
+
+/// A named part can itself be a foreground layer. Paint only the parent
+/// of the finished native element, leaving Discord's gradients intact.
+///
+/// # Safety
+/// `out` holds the render's initialised, uniquely owned element.
+unsafe fn wrap_collapsed_quest(out: *mut RawAnyElement) {
+   let tune = crate::panel_tune::get();
+   if !tune.quest_card || out.is_null() || !crate::gpui::supports_push_any() {
+      return;
+   }
+   let Some(mut holder) = v_stack(0.0) else { return };
+   let palette = mana_theme::sunbird_palette();
+   let fill = mana_theme::color_to_hsla(palette.bg_surface.mix(palette.text, 0.04), Some(1.0));
+   style_div(&mut holder, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.solid_background(fill);
+      s.lengths(&s.at.corner_radii, zoomed(tune.quest_radius));
+   });
+   // SAFETY: move the element once and replace its slot with the new parent.
+   // Both construction and conversion use the same immutable GPUI symbols.
+   if push_any(&mut holder, unsafe { &mut *out }) {
+      crate::gpui::write_any(holder, out);
+   }
+}
+
+/// Only the exact, non-nested collapsed render can be adjusted. The boxed
+/// styles move into the returned tree with their divs, as in voice_panel.
+#[cfg(x86_desktop)]
+#[derive(Default, Clone, Copy)]
+enum QuestParts {
+   #[default]
+   Empty,
+   Body(crate::gpui::Styled),
+   Card(crate::gpui::Styled, crate::gpui::Styled),
+   Bar([crate::gpui::Styled; 3]),
+   Skip,
+}
+
+#[cfg(x86_desktop)]
+fn remember_quest(part: crate::panel_fit::Quest, div: &mut RawDiv) {
+   use crate::panel_fit::Quest;
+   use QuestParts::{Bar, Body, Card, Empty, Skip};
+   // SAFETY: the named div is still being built on this render thread.
+   let current = unsafe { crate::gpui::styled(div) };
+   QUEST_PARTS.set(match (QUEST_PARTS.take(), part, current) {
+      (Empty, Quest::Shut, Some(body)) => Body(body),
+      (Body(body), Quest::Card, Some(card)) => Card(body, card),
+      (Card(body, card), Quest::Bar, Some(bar)) => Bar([body, card, bar]),
+      _ => Skip,
+   });
+}
+
+/// # Safety
+/// The just-returned Quest tree owns all three styles for this call.
+#[cfg(x86_desktop)]
+unsafe fn fit_finished_quest(parts: QuestParts) {
+   use crate::panel_fit::Quest;
+   let QuestParts::Bar(styles) = parts else { return };
+   let tune = crate::panel_tune::get();
+   let Some((room, header)) = quest_insets(Quest::Shut, &tune) else { return };
+   static TOLD: std::sync::Once = std::sync::Once::new();
+   let report = !TOLD.is_completed();
+   for (index, style) in styles.into_iter().enumerate() {
+      // SAFETY: the render owns these boxed styles until the returned bar
+      // is dropped. The guard above excludes expansions and partial builds.
+      unsafe {
+         crate::gpui::restyle_base(style, |s| {
+            let height = s.at.size[1];
+            if report {
+               log::info!("user panel: finished Quest {index} height {:?}, padding {:?}, inset {:?}",
+                  s.px(height), s.px(s.at.padding[0]), s.px(s.at.inset[0]));
+            }
+            let room = zoomed(room.clamp(64.0, 144.0));
+            s.length(height, room);
+            s.length(s.at.min_size[1], room);
+            s.length(s.at.max_size[1], room);
+            if index == 0 {
+               s.length(s.at.padding[0], zoomed(header));
+               if tune.quest_indent > 0.0 {
+                  s.length(s.at.padding[3], zoomed(tune.quest_indent));
+               }
+               if tune.quest_shift > 0.0 {
+                  s.length(s.at.inset[0], zoomed(tune.quest_shift));
+               }
+            } else if index == 1 && tune.quest_outer > 0.0 {
+               s.length(s.at.padding[0], zoomed(tune.quest_outer));
+            }
+         });
+      }
+   }
+   TOLD.call_once(|| {});
+}
+
+/// Record the native parts without painting over the label or progress ring.
+pub fn note_quest(part: crate::panel_fit::Quest, div: &mut RawDiv, tune: &crate::panel_tune::Tune) {
    use crate::panel_fit::Quest;
    if !IN_QUEST.get() {
       return;
@@ -657,12 +846,16 @@ pub fn note_quest(part: crate::panel_fit::Quest, div: &mut RawDiv) {
    let bit = match part {
       Quest::Open => 1,
       Quest::Shut => 2,
-      Quest::Part => 4,
+      Quest::Bar => 4,
+      Quest::Container => 8,
+      Quest::Card => 16,
    };
    let mut height = None;
    style_div(div, |s| {
       height = s.px(s.at.size[1]);
-      if QUEST_LOGGED.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+      if QUEST_LOGGED.load(Ordering::Relaxed) & bit == 0
+         && QUEST_LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0
+      {
          log::info!(
             "user panel: Quest {part:?}: position {:?}, inset {:?} {:?} {:?} {:?}, size {:?} x {:?}",
             s.byte(s.at.position),
@@ -674,11 +867,33 @@ pub fn note_quest(part: crate::panel_fit::Quest, div: &mut RawDiv) {
             height,
          );
       }
+      if IN_PANEL.get() && let Some((room, header)) = quest_insets(part, tune) {
+         s.length(s.at.min_size[1], zoomed(room));
+         s.length(s.at.padding[0], zoomed(header));
+      }
+      // Opaque, so the channel list never reads through the Quest: the card
+      // a step lighter, its container the panel's own colour so the card's
+      // rounded corners still show.
+      if tune.panel_fill {
+         let palette = mana_theme::sunbird_palette();
+         let fill = match part {
+            Quest::Open | Quest::Shut | Quest::Card => Some(palette.bg_surface.mix(palette.text, 0.04)),
+            Quest::Container => Some(palette.bg_surface),
+            _ => None,
+         };
+         if let Some(fill) = fill {
+            s.solid_background(mana_theme::color_to_hsla(fill, Some(1.0)));
+         }
+      }
    });
+   #[cfg(x86_desktop)]
+   if !IN_PANEL.get() && tune.quest_card {
+      remember_quest(part, div);
+   }
    match part {
       Quest::Open => QUEST_BODY.set(Some(height)),
       Quest::Shut => QUEST_SHUT.set(true),
-      Quest::Part => {},
+      _ => {},
    }
 }
 
@@ -702,6 +917,23 @@ pub unsafe fn stash_quest(out: *mut RawAnyElement) -> bool {
    unsafe { ptr::write(out, empty) };
    QUEST_SEEN.set(true);
    true
+}
+
+/// The account row is 60 logical pixels high with a 32-pixel avatar
+/// centred vertically. Absolute positioning leaves the layout unchanged.
+/// GPUI hitboxes pass through by default. Only a handled secondary press
+/// stops propagation, leaving normal account clicks to Discord.
+fn avatar_target(footer: bool) -> Option<RawDiv> {
+   let mut target = raw_div()?;
+   let bottom = 14.0 + if footer { crate::panel_footer::CONTENT_HEIGHT } else { 0.0 };
+   style_div(&mut target, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[2], zoomed(bottom));
+      s.length(s.at.inset[3], zoomed(12.0));
+      s.length(s.at.size[0], zoomed(32.0));
+      s.length(s.at.size[1], zoomed(32.0));
+   });
+   crate::composer::buttons::listen_profile(&mut target).then_some(target)
 }
 
 /// The Quest bar held by [`stash_quest`], for [`wrap_detour`].
@@ -746,6 +978,19 @@ pub fn redraw() {
    crate::accessories::invalidate_discord_windows();
 }
 
+/// Whether the panels join the host div, which from 2.0.101321 floats over
+/// the server rail and the channel list. Those scroll on under it, so a panel
+/// there is a card of its own, as Discord's voice and account cards are,
+/// rather than a see-through row.
+fn floating() -> bool {
+   ANCHOR.get() == Some(&Anchor::Host)
+}
+
+/// Whether `id` names the div the plugin panels join.
+pub fn is_anchor(id: &[u8]) -> bool {
+   ANCHOR.get().is_some_and(|anchor| anchor.id() == id)
+}
+
 /// Adds or replaces the panel with `panel.id` and redraws if it changed.
 /// Panels stay in id order (the order they were added), so one hidden and shown again keeps its
 /// place.
@@ -775,6 +1020,14 @@ pub fn remove(ids: &[u64]) {
 /// [`wrap_detour`] appends once Discord's children are in.
 pub fn join(stack: *mut RawDiv) {
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+      if !stack.is_null() && crate::panel_tune::get().panel_fill {
+         let palette = mana_theme::sunbird_palette();
+         let fill = mana_theme::color_to_hsla(palette.bg_surface, Some(1.0));
+         // SAFETY: `stack` is the live `user-panels` div returned by `Div::id`.
+         style_div(unsafe { &mut *stack }, |s| {
+            s.solid_background(fill);
+         });
+      }
       let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
       let tune = crate::panel_tune::get();
       let mut room = Vec::new();
@@ -787,27 +1040,40 @@ pub fn join(stack: *mut RawDiv) {
          room.push(spacer);
          top = tune.quest_room;
       }
-      let short: Vec<bool> = panels.iter().map(|panel| tune.compact_panels && short(panel)).collect();
+      let visible: Vec<usize> = panels
+         .iter()
+         .enumerate()
+         .filter(|(_, panel)| !is_stream_watchers_panel(panel))
+         .map(|(index, _)| index)
+         .collect();
+      let short: Vec<bool> = visible
+         .iter()
+         .map(|&at| tune.compact_panels && short(&panels[at]))
+         .collect();
       let mut cards = Vec::new();
       for (index, block) in blocks(&short).into_iter().enumerate() {
          let first = index == 0 && top <= 0.0;
          let (built, px) = match block {
             Block::Card(at) => {
-               let px = height(&panels[at]);
-               (card(&panels[at], top, px, first), px)
+               let panel = &panels[visible[at]];
+               let px = height(panel);
+               (card(panel, top, px, first), px)
             },
             Block::Line(from, to) => {
+               let line_panels: Vec<&Panel> =
+                  visible[from..to].iter().map(|&at| &panels[at]).collect();
                let px = line_height();
-               (line_card(&panels[from..to], top, px, first), px)
+               (line_card(&line_panels, top, px, first), px)
             },
          };
+         let px = if floating() { px + CARD_GAP_PX } else { px };
          if let Some((card, spacer)) = built.zip(spacer(px)) {
             room.push(spacer);
             cards.push(card);
             top += px;
          }
       }
-      let count = panels.len();
+      let count = visible.len();
       drop(panels);
       // The open Quest card's room, under the panels and over its bar.
       let open = *QUEST_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -868,13 +1134,179 @@ fn short(panel: &Panel) -> bool {
    panel.image.is_none()
       && panel.progress.is_none()
       && panel.buttons.is_empty()
+      && !has_faces(panel.id)
       && !panel.title.contains('\n')
       && !panel.subtitle.contains('\n')
+}
+
+/// Whether `panel` carries the inline Go Live stream watchers instead of a top
+/// stack card.
+fn is_stream_watchers_panel(panel: &Panel) -> bool {
+   panel.title == STREAM_WATCHERS_MARKER
+}
+
+/// Whether `id` names one of Discord's inner cards inside `user-panels` whose
+/// top corners should flatten when plugin cards sit above it.
+fn is_inner_card_id(id: &[u8]) -> bool {
+   // Names taken from this Discord build's own strings. Guessed names never
+   // matched, so the top corners under the plugin cards stayed round.
+   matches!(
+      id,
+      b"panel-frame"
+         | b"activity-panel-go-live"
+         | b"activity-panel-channel"
+         | b"activity-panel-not-sharing"
+         | b"activity-panel-card-anchor"
+         | b"rtc-panel"
+         | b"rtc-panel-elsewhere"
+         | b"voice-panel"
+         | b"voice-panel-slide"
+   )
+}
+
+/// Whether `id` names the Go Live row inside `user-panels` where inline
+/// stream watchers sit beside the stop-screen-share `[X]` button.
+fn is_go_live_card_id(id: &[u8]) -> bool {
+   matches!(id, b"activity-panel-go-live")
+}
+
+/// Notes named divs rendered inside `user-panels`: records inner cards so
+/// [`wrap_detour`] flattens their top corners beneath plugin cards, and
+/// attaches inline stream watcher avatars + count to the Go Live card.
+pub fn note_panel_div(id: &[u8], div: *mut RawDiv) {
+   if !IN_PANEL.get() || div.is_null() {
+      return;
+   }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+      static LOGGED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+      {
+         let mut guard = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+         let set = guard.get_or_insert_with(std::collections::HashSet::new);
+         if set.len() < INNER_ID_LOG_CAP {
+            let name = String::from_utf8_lossy(id).into_owned();
+            if set.insert(name.clone()) {
+               log::info!("user panel: inner id {name}");
+            }
+         }
+      }
+      if is_inner_card_id(id) {
+         // SAFETY: `div` is the live div `Div::id` just returned on this render thread.
+         if let Some(styled) = unsafe { crate::gpui::styled(div) } {
+            INNER_CARDS.with_borrow_mut(|held| held.push(styled));
+         }
+      }
+      if is_go_live_card_id(id)
+         && !WATCHERS_PLACED.get()
+         && let Some(overlay) = stream_watchers_overlay()
+      {
+         WATCHERS_PLACED.set(true);
+         // SAFETY: `div` holds the live Go Live card `Div`.
+         let built = push_div(unsafe { ptr::read(div) }, overlay);
+         // SAFETY: write back the updated `Div`.
+         unsafe { ptr::write(div, built) };
+      }
+   }));
+}
+
+/// Compact viewer avatars + count overlay positioned inside the Go Live row,
+/// to the right of Go Live and to the left of the `[X]` stop-stream button.
+fn stream_watchers_overlay() -> Option<RawDiv> {
+   let (panel_id, count_text) = {
+      let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+      let panel = panels.iter().find(|p| is_stream_watchers_panel(p))?;
+      (panel.id, panel.subtitle.clone())
+   };
+   let faces = FACES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|(known, _)| *known == panel_id)
+      .map(|(_, faces)| faces.clone())
+      .unwrap_or_default();
+   let count_num: u32 = count_text.trim().parse().unwrap_or(0);
+   if faces.is_empty() && count_num == 0 {
+      return None;
+   }
+   let palette = mana_theme::sunbird_palette();
+   let ring = mana_theme::color_to_hsla(palette.accent, None);
+   let text_color = mana_theme::color_to_hsla(palette.text, None);
+   let muted = mana_theme::color_to_hsla(palette.text_muted, None);
+   let mut row = h_row(4.0, false)?;
+   style_div(&mut row, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], gpui_px(0.0));
+      s.length(s.at.inset[2], gpui_px(0.0));
+      s.length(s.at.inset[1], zoomed(GO_LIVE_STOP_CLEARANCE_PX));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.float(s.at.flex_shrink, 0.0);
+   });
+   let inner = INLINE_FACE_PX - 2.0 * INLINE_FACE_RING_PX;
+   let shown = faces.urls.len().min(INLINE_MAX_FACES);
+   for url in &faces.urls[..shown] {
+      let Some(mut image) = image_any(url, inner, inner, inner / 2.0) else {
+         continue;
+      };
+      let mut face = raw_div()?;
+      style_div(&mut face, |s| {
+         s.length(s.at.size[0], zoomed(INLINE_FACE_PX));
+         s.length(s.at.size[1], zoomed(INLINE_FACE_PX));
+         s.float(s.at.flex_shrink, 0.0);
+         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+         s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+         s.lengths(&s.at.corner_radii, zoomed(INLINE_FACE_PX / 2.0));
+         s.lengths(&s.at.border_widths, gpui_px(INLINE_FACE_RING_PX));
+         s.hsla(s.at.border_color, ring);
+      });
+      push_any(&mut face, &mut image);
+      row = push_div(row, face);
+   }
+   let label_text = if !count_text.trim().is_empty() {
+      count_text.trim().to_owned()
+   } else {
+      faces.urls.len().to_string()
+   };
+   let mut label = raw_div()?;
+   style_div(&mut label, |s| {
+      s.length(s.at.font_size, zoomed(12.0));
+      s.length(s.at.line_height, zoomed(16.0));
+      s.hsla(s.at.text_color, if shown > 0 { text_color } else { muted });
+      s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+   });
+   let mut text = str_to_any(&label_text)?;
+   push_any(&mut label, &mut text);
+   row = push_div(row, label);
+   Some(row)
 }
 
 /// How tall a line of short panels draws, with its line under it.
 fn line_height() -> f32 {
    2.0f32.mul_add(LINE_PAD_PX, LINE_TEXT_PX) + 1.0
+}
+
+/// Leaves room under the end of the server rail (`rail`) and of the channel
+/// list (`channels`) for the plugin panels floating over them, since Discord
+/// keeps those clear of its own cards only. Discord pads `channels` itself
+/// after naming it, so that one takes a margin.
+pub fn clear_under(id: &[u8], div: *mut RawDiv) {
+   if id != b"rail" && id != b"channels" || !floating() {
+      return;
+   }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+      let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+      let room: f32 = panels.iter().map(|panel| height(panel) + CARD_GAP_PX).sum();
+      drop(panels);
+      if room > 0.0 {
+         // SAFETY: `div` holds the div `Div::id` just returned.
+         style_div(unsafe { &mut *div }, |s| {
+            let field = if id == b"rail" {
+               s.at.padding[2]
+            } else {
+               s.at.margin[2]
+            };
+            s.length(field, gpui_px(room));
+         });
+      }
+   }));
 }
 
 /// The room one panel takes in the stack.
@@ -909,7 +1341,16 @@ fn card_box(card: &mut RawDiv, top: f32, px: f32, first: bool) {
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
-      s.length(s.at.border_widths[2], gpui_px(1.0));
+      if floating() {
+         s.solid_background(mana_theme::color_to_hsla(
+            mana_theme::gradient_tinted(palette.bg_surface),
+            None,
+         ));
+         s.lengths(&s.at.corner_radii, gpui_px(CARD_RADIUS_PX));
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+      } else {
+         s.length(s.at.border_widths[2], gpui_px(1.0));
+      }
       s.hsla(s.at.border_color, line);
       if tune.panel_fill {
          s.solid_background(fill);
@@ -922,7 +1363,7 @@ fn card_box(card: &mut RawDiv, top: f32, px: f32, first: bool) {
 
 /// Short panels on one line, each title then its subtitle in the muted
 /// color, a dot between panels, cut off at the card's edge.
-fn line_card(panels: &[Panel], top: f32, px: f32, first: bool) -> Option<RawDiv> {
+fn line_card(panels: &[&Panel], top: f32, px: f32, first: bool) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let text = mana_theme::color_to_hsla(palette.text, None);
    let muted = mana_theme::color_to_hsla(palette.text_muted, None);
@@ -1247,6 +1688,20 @@ mod tests {
    };
 
    #[test]
+   fn deadline_room_is_applied_once_and_never_to_an_expansion() {
+      use crate::{panel_fit::Quest, panel_tune::Tune};
+      let mut tune = Tune::default();
+      assert_eq!(super::quest_insets(Quest::Shut, &tune), Some((96.0, 32.0)));
+      for part in [Quest::Open, Quest::Card, Quest::Bar, Quest::Container] {
+         assert_eq!(super::quest_insets(part, &tune), None);
+      }
+      tune.quest_top = 32.0;
+      assert_eq!(super::quest_insets(Quest::Shut, &tune), Some((64.0, 4.0)));
+      tune.quest_card = false;
+      assert_eq!(super::quest_insets(Quest::Shut, &tune), None);
+   }
+
+   #[test]
    fn runs_of_short_panels_share_a_line() {
       assert_eq!(blocks(&[]), vec![]);
       assert_eq!(blocks(&[true, true]), vec![Block::Line(0, 2)]);
@@ -1298,5 +1753,26 @@ mod tests {
    #[test]
    fn an_unmeasured_gutter_never_fits() {
       assert!(!fits(432.0, 73.0, f32::NAN));
+   }
+
+   #[test]
+   fn inner_cards_and_stream_watchers_match_expected_ids() {
+      assert!(super::is_inner_card_id(b"activity-panel-go-live"));
+      assert!(super::is_inner_card_id(b"panel-frame"));
+      assert!(super::is_inner_card_id(b"rtc-panel"));
+      assert!(!super::is_inner_card_id(b"user-panel-mute"));
+      assert!(!super::is_inner_card_id(b"activity-panel-resize-handle"));
+      assert!(super::is_go_live_card_id(b"activity-panel-go-live"));
+      assert!(!super::is_go_live_card_id(b"activity-panel-card"));
+      assert!(!super::is_go_live_card_id(b"rtc-panel"));
+      let watchers = super::Panel {
+         id: 99,
+         image: None,
+         title: super::STREAM_WATCHERS_MARKER.to_owned(),
+         subtitle: "2".to_owned(),
+         progress: None,
+         buttons: Vec::new(),
+      };
+      assert!(super::is_stream_watchers_panel(&watchers));
    }
 }

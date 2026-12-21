@@ -13,11 +13,11 @@ A client modification and plugin platform for Discord Phoenix.
 
 </div>
 
-Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Underneath is a sandboxed TypeScript runtime with its own typed plugin API.
+Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Bundled plugins are Rust compiled to WebAssembly, and you can also install JavaScript plugins, both sandboxed behind a typed plugin API.
 
 Sunbird runs on Android, iOS, Windows, Linux, and macOS. No root or Xposed is needed, and on desktop the mod never patches Discord's files, so a Discord update does not undo it.
 
-Phoenix is still an unreleased alpha, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Alpha bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
+Phoenix is in early access, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Early access bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
 
 ## Install
 
@@ -53,11 +53,11 @@ On mobile, remove the Sunbird app as you would any other app.
 
 ## Plugins
 
-Plugins are how Sunbird changes Discord. Each one is a small TypeScript bundle that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
+Plugins are how Sunbird changes Discord. Bundled plugins are Rust compiled to WebAssembly against `sunbird-sdk`, and custom plugins can also be JavaScript bundles that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
 
-Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first.
+Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` or `.wasm` file, or an HTTPS link to one, including a GitHub file or a gist (gists support JavaScript plugins only). TypeScript sources need to be bundled to JavaScript first.
 
-The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and publishes them to the same site, so installed copies can update in place.
+The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins into WebAssembly with `plugin-pack` ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts) drives the build) and publishes them to the same site, so installed copies can update in place.
 
 <details>
 <summary>Bundled plugins</summary>
@@ -98,6 +98,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`reviewdb`](https://github.com/sunbird-tools/plugins/tree/main/reviewdb) | Adds a ReviewDB tab to user profiles |
 | [`server-list-indicators`](plugins/server-list-indicators) | Shows online friend and server counts under Home in the desktop server list |
 | [`session-notifier`](plugins/session-notifier) | Notifies you when your account signs in on a new device |
+| [`shortcut-screenshare`](plugins/shortcut-screenshare) | Starts, stops and switches a screen share of a display, a camera or the window in front from global shortcuts (Windows x86-64) |
 | [`show-timeout-duration`](plugins/show-timeout-duration) | Shows remaining timeout duration beside usernames |
 | [`view-icons`](plugins/view-icons) | Lets you copy and save avatars opened in the media viewer (Desktop) |
 | [`voice-indicator`](plugins/voice-indicator) | Shows a speaker icon next to the name of anyone in a voice channel you can see |
@@ -107,12 +108,19 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | Plugin | What it does |
 |---|---|
 | [`always-expand-roles`](plugins/always-expand-roles) | Always expands the role list in profile popouts (Desktop) |
+| [`better-folders`](plugins/better-folders) | Shows open folders in a sidebar, opens or closes them as you switch servers, and offers plain or custom folder icons (Desktop) |
 | [`collapse-channels`](plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [`ctrl-enter-send`](plugins/ctrl-enter-send) | Enter starts a new line and Ctrl+Enter sends (Desktop) |
+| [`custom-idle`](plugins/custom-idle) | Sets how long Discord waits without input before setting you idle, or never (Windows) |
 | [`desktop-themes`](plugins/desktop-themes) | Live `.theme.css` themes on Desktop Phoenix |
+| [`double-click-voice-channel`](plugins/double-click-voice-channel) | Requires double-clicking a voice channel to join it instead of a single click |
+| [`fake-profile-themes`](plugins/fake-profile-themes) | Shows profile theme colors encoded in invisible 3y3 text in a bio |
 | [`game-activity-toggle`](plugins/game-activity-toggle) | Adds a game activity button next to Mute button (Desktop) |
 | [`gif-paste`](plugins/gif-paste) | Puts a GIF chosen in the picker into the message box instead of sending it (Desktop) |
 | [`hide-composer-buttons`](plugins/hide-composer-buttons) | Hides extra buttons in the message bar (Gift, Voice Message, etc.) |
+| [`horizontal-server-list`](plugins/horizontal-server-list) | Shows the server list in a row across the top or bottom of the window (Desktop) |
+| [`ignore-calls`](plugins/ignore-calls) | Silences incoming calls from people or DMs you pick, or every call (in a group call, one ignored person silences the ring for the whole call) |
+| [`image-zoom`](plugins/image-zoom) | Magnifies the picture under the pointer while you hold the left button on it in the media viewer, with the wheel changing zoom and Shift plus the wheel the lens size (Windows and Linux x86-64) |
 | [`no-accidental-calls`](plugins/no-accidental-calls) | Hides the call buttons at the top of a DM, so a stray tap can't ring someone |
 | [`no-ads`](plugins/no-ads) | Hides Nitro, Shop and Quests in the DM list and the Gift button in the message box |
 | [`no-animations`](plugins/no-animations) | Turns off various Discord animations (Desktop) |
@@ -122,16 +130,23 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`no-pending-count`](plugins/no-pending-count) | Hides the badge counts of incoming friend requests and message requests (Desktop) |
 | [`no-telemetry`](plugins/no-telemetry) | Blocks Discord's analytics events and client metrics |
 | [`no-profile-themes`](plugins/no-profile-themes) | Strips profile themes, effects, avatar decorations, and name styles |
+| [`custom-sounds`](plugins/custom-sounds) | Silences or replaces individual Discord sounds (Desktop) |
 | [`notification-volume`](plugins/notification-volume) | Plays notification, call and other app sounds quieter (Desktop) |
 | [`scroll-speed-fix`](plugins/scroll-speed-fix) | Fixes slow mouse wheel scrolling in messages and DMs when Discord is zoomed in (Linux desktop) |
 | [`taptap`](plugins/taptap) | Double-tap a message to reply, or your own to edit |
-| [`volume-booster`](plugins/volume-booster) | Lets the User Volume slider go to 400% (Desktop) |
 
 </details>
 
 ## Writing a plugin
 
-Start from [`plugins/example`](plugins/example/src/index.ts) for a tour of the API, or write one small bundle of your own. The plugin below adds a word count under long messages. It has two settings, and it changes the message only in this client; nothing extra is sent to Discord.
+A plugin is either one JavaScript file or a Rust crate compiled to WebAssembly.
+
+- **JavaScript** needs no toolchain: write a `.js` file, install it from Sunbird Settings, and change it in place. Sunbird runs it in QuickJS with a typed `phoenix` object. Start here for a plugin you keep for yourself or share as a file or link.
+- **Rust** is how the bundled plugins in this repository are written. It builds against `sunbird-sdk`, and its grants are checked when it compiles. Plugins submitted to this repository must be Rust; see [Rust plugins](#rust-plugins) below.
+
+### Your first JavaScript plugin
+
+**1. Write it.** The plugin below adds a word count under long messages. It has two settings, and it changes the message only in this client; nothing extra is sent to Discord. Save it as `word-count.js`.
 
 ```ts
 // @description Adds a word count below long messages
@@ -168,34 +183,59 @@ phoenix.hook(phoenix.gateway.messageCreate, {
 
 The settings appear on the plugin's page in HaloCord Settings. Read them where you use them, as above, because each property returns the user's current choice. Use `phoenix.on(...)` when a plugin only needs to observe an event after Phoenix handles it; use `phoenix.hook(...)` when it needs to change the payload in `before`, drop it by returning `false`, or run in `after` with the result Phoenix saw.
 
+**2. Install it.** On desktop, open Settings → Sunbird → Plugins and press **+ File** to pick `word-count.js`, or **+ URL** for an HTTPS link to one (a GitHub file or a gist works too). On a phone, paste the link into the install field on the plugins page. The plugin starts right away, and its page lists its settings and what it can reach.
+
+**3. Change it.** The plugin's page has **Edit Code**, which opens its source in an editor; **Save & Reload** runs the new version at once. Press Ctrl+Shift+X (Cmd+Shift+X on macOS) for Sunbird DevTools: its Console shows what `phoenix.log` writes and your plugin's errors, and the prompt at the bottom runs JavaScript in the same runtime, so a call like `Object.keys(phoenix)` or `phoenix.commands.list()` can be tried before it goes in a plugin. The prompt runs with your Discord session, like the plugin does.
+
+**4. Get types.** Download [`crates/runtime/phoenix.d.ts`](crates/runtime/phoenix.d.ts) next to your file and add two lines under the header, so an editor such as VS Code checks every `phoenix` call as you type:
+
+```js
+// @description Adds a word count below long messages
+// @permissions gateway
+// @ts-check
+/// <reference path="./phoenix.d.ts" />
+```
+
+Sunbird reads the header up to the first line that is not a comment, so the two extra lines change nothing at run time. A plugin written in TypeScript has to be bundled into one `.js` file first, with the `// @` lines kept at the top, for example `esbuild word-count.ts --bundle --format=iife --banner:js="// @description ..." --outfile=word-count.js`.
+
+### A slash command and a shortcut
+
+Commands and shortcuts need no permission. This plugin adds `/flip`, which sends Heads or Tails, and Alt+C, which only shows the result to you:
+
+```js
+// @description Flips a coin with /flip or Alt+C
+// @version 1.0.0
+// @author you
+
+const flip = () => (Math.random() < 0.5 ? "Heads" : "Tails");
+
+phoenix.commands.register({
+  name: "flip",
+  description: "Flips a coin and sends the result",
+  execute() {
+    return flip();
+  },
+});
+
+// Desktop only, so check that the client has it.
+phoenix.ui.addShortcut?.({
+  key: "c",
+  alt: true,
+  run() {
+    phoenix.ui.toast(flip());
+  },
+});
+```
+
+`execute` sends what it returns in place of the command, or nothing when it returns nothing; `ctx.reply(text)` answers only the user. Both registrations go away when the plugin is turned off, so nothing has to be undone by hand.
+
 ### Plugin files
 
-An installed plugin is one JavaScript file. Sunbird takes its name from the file name, or from the folder for entry files such as `index.js`. The `// @` lines at the top give its description, version, author, and permissions. The example above has no TypeScript-only syntax, so it can be saved as `word-count.js` and installed from a file as written. Other header lines can start a plugin turned off (`// @enabled false`) or name the oldest Sunbird it needs (`// @min-sunbird ...`).
+An installed plugin is one `.js` or `.wasm` file. Sunbird takes its name from the file name, or from the folder for entry files such as `index.js`. A JavaScript plugin's `// @` lines at the top give its description, version, author, and permissions; a WebAssembly plugin carries the same metadata inside. The example above has no TypeScript-only syntax, so it can be saved as `word-count.js` and installed from a file as written. Other header lines can start a plugin turned off (`// @enabled false`) or name the oldest Sunbird it needs (`// @min-sunbird ...`). `// @min-discord 2026-12-09` names the oldest Discord build, by the UTC day its source was committed, which desktop reads from Discord's own release string whatever its version number looks like. On an older Discord the plugin stays unloaded and its updates wait; phones have no such day yet, so there it always loads.
 
 An optional `platform` limits which clients can enable a plugin. Use `mobile` (Android and iOS), `desktop` (Windows, Linux and macOS), or an OS name such as `android`, `ios`, `windows`, `linux` or `macos`. An OS can include a CPU family (`linux-x86` or `linux-arm`) or a specific architecture (`linux-x86_64`, `linux-arm64`, `android-armv7` or `android-i686`). `aarch64` is an alias for `arm64`. The architecture is the one the client process runs on.
 
 Both TypeScript manifests and Rust plugin attributes accept a single target (`platform: "mobile"`) or alternatives (`platform: ["android", "linux-x86_64"]`). For a JavaScript bundle, write `// @platform android,linux-x86_64`. Omitting the field keeps the plugin available on every platform. Clients outside the declared targets show **Unsupported**.
-
-Plugins in this repository are written in TypeScript instead:
-
-```text
-plugins/my-plugin/
-  manifest.ts
-  src/index.ts
-```
-
-`manifest.ts` carries the same information in typed form, and the bundler turns it into the header lines:
-
-```ts
-export default {
-  description: "Adds a word count below long messages",
-  version: "1.0.0",
-  author: "you",
-  permissions: ["gateway"],
-} satisfies Phoenix.Manifest;
-```
-
-Run `node web/tools/bundle-plugins.ts --out <dir> my-plugin` to bundle one plugin for testing. On Windows, with the local debug shell enabled for the target client, `.\scripts\dev.ps1 -HotReload my-plugin` bundles it and reloads it through that shell. Leave that shell off outside development, because it can run code with your Discord session. For ordinary debugging, `phoenix.log` writes to the Console in HaloCord Settings.
 
 ### The API at a glance
 
@@ -212,9 +252,7 @@ Run `node web/tools/bundle-plugins.ts --out <dir> my-plugin` to bundle one plugi
 | `phoenix.discord` | Discord API calls in your session, plus request and response interceptors. |
 | `phoenix.fetch` | HTTP requests to other hosts. |
 | `phoenix.bridge` | Android host modules by number, for low-level work. |
-| `phoenix.themes` | `.theme.css` themes on Desktop Phoenix, when the current build supports them. |
-
-Good bundled plugins to read next are [`silent-typing`](plugins/silent-typing/src/index.ts) for a four-line request interceptor, [`message-latency`](plugins/message-latency/src/index.ts) for settings with a gateway hook, [`hide-composer-buttons`](plugins/hide-composer-buttons/src/index.ts) for settings that add and remove UI as they change, and [`view-raw`](plugins/view-raw/src/index.ts) for a message action that opens a page.
+| `phoenix.themes` | `.theme.css` and `.theme.json` themes on Desktop Phoenix and phones, when the current build supports them. |
 
 ### Permissions
 
@@ -225,8 +263,8 @@ Declare only what a plugin uses. Settings, storage, logging, commands, and high-
 - `http`: `fetch` to any host, and images and links from any host
 - `messages`: reading and rewriting message and composer text through `messages`
 - `gateway-send`: changing or dropping the gateway frames the client sends, like presence and voice state, through `gateway.onSend`
-- `voice` (Rust plugins only, Desktop): your own calls through the `voice` import: who is talking and how loud, volume and mute per person on this device, and joining, leaving, muting and deafening
-- `hooks`: host modules through `bridge` and the raw view tree. It includes everything above.
+- `global-shortcuts`: shortcuts pressed in any app through `ui.addGlobalShortcut`, and recording one with `ui.recordShortcut` while the plugin's settings page is open (Windows only)
+- `hooks`: host modules through `bridge` and the raw view tree. It includes the permissions above except `global-shortcuts`.
 
 Each plugin page in Settings lists what the plugin can reach. An update that asks for more than the copy you have is refused until you remove the plugin and install it again.
 
@@ -237,6 +275,63 @@ A few notes from the type file are worth knowing before you start:
 - A replacement gateway payload is turned back into JSON, so numbers above 2^53 lose precision. Discord IDs in the typed payloads are strings.
 - Hooks and settings are removed when a plugin is turned off, reloaded, or uninstalled. If a plugin starts anything else, undo it in `phoenix.onUnload(...)` or with the remover a registration returned.
 - QuickJS is not a browser. Do not assume DOM or web globals such as `URLSearchParams` exist.
+
+### Rust plugins
+
+The plugins in this repository are Rust crates in the [`plugins/`](plugins/) workspace, each compiled to a WebAssembly component against [`sunbird-sdk`](crates/sdk). The SDK is a plugin's one dependency: it re-exports the `wit-bindgen` bindings for the `sunbird:plugin` interface in [`wit/`](wit/), so a plugin's component imports exactly the grants it declares. A plugin is one `impl Plugin` behind `#[sunbird_sdk::plugin(..)]`. The attribute carries the manifest (`description`, `version`, `author`, and the optional `platform`, `enabled`, `warning`, `unlisted`, `restart`, `min_sunbird` and `min_discord`) plus `grants`, `tags` (the enum its handlers receive) and `settings` (a `#[derive(Settings)]` struct that becomes the plugin's settings page). Only the handlers the `impl` defines are exported.
+
+```rust
+use std::cell::RefCell;
+
+use sunbird::plugin::{
+   entities::Message,
+   types::Icon,
+   ui::{Action, Choice, MessageAction, add_message_action, insert_composer},
+};
+
+thread_local! {
+   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+}
+
+struct CopyId;
+
+#[sunbird_sdk::plugin(
+   description: "Adds a message action that quotes the message's id",
+   version: "0.1.0",
+   author: "you",
+)]
+impl Plugin for CopyId {
+   async fn init() -> Result<(), String> {
+      let action = add_message_action(0, &MessageAction {
+         row: Choice {
+            label: "Copy id to chat".to_owned(),
+            icon: Some(Icon::Mana("Id".to_owned())),
+            danger: false,
+         },
+         priority: 0,
+         conditional: false,
+         children: Vec::new(),
+      })
+      .map_err(|err| err.name())?;
+      ACTION.set(Some(action));
+      Ok(())
+   }
+
+   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
+      if let Some(id) = message.id() {
+         let _ = insert_composer(&format!("message {id}"));
+      }
+   }
+}
+```
+
+Start from [`plugins/example`](plugins/example/src/lib.rs) for a tour of the API (settings, UI, gateway rewrites and slash commands), or read a small one like [`quick-delete`](plugins/quick-delete/src/lib.rs). Good ones to read next are [`silent-typing`](plugins/silent-typing/src/lib.rs) for a request interceptor, [`message-latency`](plugins/message-latency/src/lib.rs) for settings with a gateway hook, [`hide-composer-buttons`](plugins/hide-composer-buttons/src/lib.rs) for settings that add and remove UI as they change, and [`view-raw`](plugins/view-raw/src/lib.rs) for a message action that opens a page. Settings are a struct deriving `sunbird_sdk::Settings`, with `#[setting(key = "..", title = "..", description = "..", default = ..)]` on each field; `bool` fields are switches, `String` fields text, `f64` fields numbers, and a `#[derive(Choice)]` enum a select. `storage::get` and `storage::set` keep per-plugin JSON, and `log::write` writes to the Console in Sunbird Settings.
+
+A new plugin is a `plugins/<name>/` crate with a `Cargo.toml` and `src/lib.rs`, added to the members of [`plugins/Cargo.toml`](plugins/Cargo.toml). Run `node web/tools/bundle-plugins.ts --out <dir> my-plugin` to build one plugin for testing; it needs the nightly toolchain that `plugins/rust-toolchain.toml` pins and `wasm-opt` from Binaryen (install it separately or set `WASM_OPT` to its path). On Windows, with the local debug shell enabled for the target client, `.\scripts\dev.ps1 -HotReload my-plugin` bundles it and reloads it through that shell. Leave that shell off outside development, because it can run code with your Discord session. For tests, `nu scripts/test-plugins.nu --linux <discord-phoenix> my_plugin` runs a plugin's `crates/plugin-harness` scenarios against a Discord build; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Rust plugins declare `grants` instead of `// @permissions`: `gateway` for gateway events and the message cache, `rewrite` to change or drop them, `discord_read` and `discord_write` for Discord API calls as you, `http` for `fetch`-style requests to other hosts, `messages` for outgoing message text, `native` for loading native libraries (which asks the user first), `gateway_send` for the frames the client sends, and `global_shortcuts` for shortcuts pressed in any app. Each grant adds the matching `with-*` world from [`wit/worlds.wit`](wit/worlds.wit), and a handler that needs a grant the plugin did not declare fails to compile.
+
+The repository's bundler also builds a JavaScript plugin from TypeScript: `plugins/<name>/src/index.ts` with a `manifest.ts` exporting a `Phoenix.Manifest`, which it turns into the same `// @` header lines.
 
 ## How it works
 
@@ -267,7 +362,9 @@ Most people only need the site above. To build Sunbird itself, start with the la
 | `crates/patcher`, `crates/patcher-web` | The APK and IPA patcher CLI, and its wasm build for the site. |
 | `crates/stand-in*` | A fake gateway library for testing hooks without Discord. |
 | `docs/` | Phoenix schema generated from the documented mobile build. |
-| `plugins/` | Bundled TypeScript plugins. |
+| `plugins/` | Bundled Rust plugins, compiled to WebAssembly. |
+| `crates/sdk`, `crates/plugin-pack` | `sunbird-sdk`, the one dependency a wasm plugin needs, and `plugin-pack`, which builds the plugins into components. |
+| `wit/` | The `sunbird:plugin` WIT interface; each grant is an import a plugin opts into. |
 | `scripts/` | Desktop installers and dev build helpers. |
 | `web/` | Assets CI deploys to assets.sunbird.tools. |
 | `frida/` | Frida gadget bootstrap. |
@@ -307,14 +404,6 @@ The site itself lives in [sunbird-tools/site](https://github.com/sunbird-tools/s
 Questions and bug reports are welcome in [Discord](https://discord.gg/HuJbSbZctZ) and [GitHub Issues](https://github.com/sunbird-tools/sunbird/issues). For a bug report, include your platform, the Sunbird version shown in Settings, the plugin involved if there is one, and what you did before it happened. Logs help, but remove tokens, message content, and anything private first.
 
 If you are changing code, read [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are reviewed, and [AGENTS.md](AGENTS.md) before touching code. AGENTS.md is the detailed map of the crates, build and debug workflows, signing and privacy rules, and code style. For Phoenix internals, start with the generated schema in [`docs/phoenix-356207.md`](docs/phoenix-356207.md) before decompiling anything again.
-
-## Stereo voice
-
-This fork adds a Stereo voice section to Discord's own Voice & Video settings page, just above Mic Test. It sends your mic in true stereo at a bitrate you pick (up to 510 kbps), with switches for constant bitrate, music mode, full bandwidth, silence skipping, encoder effort, sample depth and a gain boost with a soft limiter. Every control has its own reset and there is a Reset all button. Changes apply to a live call where the encoder allows; the stereo switch applies on the next call.
-
-The encoder settings and the limiter come from [Phoenix Stereo](https://github.com/99f9) by Zak ([99f9](https://github.com/99f9)). The Sunbird port finds the encoder in each Discord build by its code, not by fixed offsets, and turns itself off when it cannot.
-
-To pull the newest Sunbird under this work, run `scripts/halocord-update.ps1`. It merges upstream, rebuilds and installs. It builds for the channel picked in Sunbird's settings and writes that build's version to `version.txt`, so the launcher keeps this build on the prerelease channel too. Leave Sunbird's auto update off (the script turns it off): with it on, or after switching channel in Sunbird's settings, the launcher downloads Sunbird's own loader over this one until the script runs again.
 
 ## Contributors
 

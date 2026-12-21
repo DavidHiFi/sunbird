@@ -145,27 +145,17 @@ impl VideoId {
 }
 
 fn strip_gt(text: &str) -> String {
-   let bytes = text.as_bytes();
    let mut out = String::with_capacity(text.len());
-   let mut at = 0;
-   while at < bytes.len() {
-      if bytes[at] == b'>' {
-         let prev = if at == 0 { b' ' } else { bytes[at - 1] };
-         let next = bytes.get(at + 1).copied();
-         if let Some(next) = next
-            && (at == 0 || prev.is_ascii_whitespace())
-            && !next.is_ascii_whitespace()
-         {
-            if at > 0 {
-               out.push(prev as char);
-            }
-            out.push(next as char);
-            at += 2;
-            continue;
-         }
+   let mut before = None::<char>;
+   let mut chars = text.chars().peekable();
+   while let Some(letter) = chars.next() {
+      let arrow = letter == '>'
+         && before.is_none_or(char::is_whitespace)
+         && chars.peek().is_some_and(|next| !next.is_whitespace());
+      if !arrow {
+         out.push(letter);
       }
-      out.push(bytes[at] as char);
-      at += 1;
+      before = Some(letter);
    }
    out
 }
@@ -276,7 +266,7 @@ async fn rebrand(message: &Message) {
 
 struct Dearrow;
 
-#[sunbird_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", version: "0.2.1", author: "amaanq")]
+#[sunbird_sdk::plugin(settings: Options, grants: [rewrite, discord_write, http], description: "Replaces YouTube titles and thumbnails in embeds using DeArrow", version: "0.3.1", author: "amaanq")]
 impl Plugin for Dearrow {
    async fn init() -> Result<(), String> {
       let all = || {

@@ -1,6 +1,12 @@
 //! `phoenix.fetch` and `phoenix.discord`.
 
-use std::sync::Arc;
+use std::sync::{
+   Arc,
+   atomic::{
+      AtomicBool,
+      Ordering,
+   },
+};
 
 use rquickjs::{
    Ctx,
@@ -114,6 +120,11 @@ pub fn start_fetch<'js>(
    url: String,
    init: Option<Object<'js>>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   let hosts = init
+      .as_ref()
+      .map(|options| options.get::<_, Option<Vec<String>>>("redirectHosts"))
+      .transpose()?
+      .flatten();
    let Init {
       method,
       headers,
@@ -127,7 +138,7 @@ pub fn start_fetch<'js>(
       follow_redirects: false,
    };
    in_background(ctx, plugin, move || {
-      Settlement::Fetch(fetch::send_within(request, |url| permissions.fetch(url)))
+      Settlement::Fetch(fetch::send_plugin(request, &permissions, hosts.as_deref()))
    })
 }
 
@@ -169,41 +180,52 @@ fn allow(
    ))
 }
 
-/// `phoenix.discord.command(name, args)`, one of the client's named commands.
-fn add_command<'js>(
+/// Whether a `phoenix.discord.voice` call is still running.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// `phoenix.discord.voice(action)`, Discord's own mute, deafen and leave.
+fn voice<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
-   object: &Object<'js>,
    permissions: &Arc<Permissions>,
-) -> rquickjs::Result<()> {
+) -> rquickjs::Result<Function<'js>> {
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
-   object.set(
-      "command",
-      Function::new(
-         ctx.clone(),
-         move |ctx: Ctx<'js>, name: String, args: Opt<Object<'js>>| {
-            allow(&ctx, &granted, "command", &name)?;
-            let args = match args.0 {
-               Some(args) => {
-                  ctx.json_stringify(args)?
-                     .map_or_else(|| Ok("{}".to_owned()), |json| json.to_string())?
-               },
-               None => "{}".to_owned(),
-            };
-            in_background(&ctx, &owner, move || {
-               Settlement::Command(discord::command(&name, &args))
-            })
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>, action: String| {
+      allow(&ctx, &granted, "POST", "voice")?;
+      let action = match action.as_str() {
+         "toggleMute" => crate::VoiceAction::ToggleMute,
+         "toggleDeafen" => crate::VoiceAction::ToggleDeafen,
+         "leave" => crate::VoiceAction::Leave,
+         _ => {
+            return Err(Exception::throw_type(
+               &ctx,
+               "voice takes toggleMute, toggleDeafen or leave",
+            ));
          },
-      )?,
-   )
+      };
+      // One call at a time, so a burst never holds a thread per call.
+      if BUSY.swap(true, Ordering::Acquire) {
+         return Err(Exception::throw_message(
+            &ctx,
+            "voice: the last call is still running",
+         ));
+      }
+      in_background(&ctx, &owner, move || {
+         let done = crate::platform()
+            .ok_or(discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.voice(action));
+         BUSY.store(false, Ordering::Release);
+         Settlement::Unit(done)
+      })
+      .inspect_err(|_| BUSY.store(false, Ordering::Release))
+   })
 }
 
 /// `phoenix.discord`, Discord's API on the app's own client and session.
 ///
 /// It has `request(path, init)`, `get` and `delete(path, init)`, `post`, `put`
-/// and `patch(path, body, init)`, `command(name, args)`, and
-/// `onRequest(filter, handler)`.
+/// and `patch(path, body, init)`, and `onRequest(filter, handler)`.
 pub fn discord_object<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -240,6 +262,7 @@ pub fn discord_object<'js>(
          })
       })?,
    )?;
+   object.set("voice", voice(ctx, plugin, permissions)?)?;
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    object.set(
@@ -252,7 +275,6 @@ pub fn discord_object<'js>(
          })
       })?,
    )?;
-   add_command(ctx, plugin, &object, permissions)?;
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    object.set(

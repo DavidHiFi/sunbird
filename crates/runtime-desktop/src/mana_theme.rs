@@ -18,6 +18,7 @@ use std::{
       PathBuf,
    },
    sync::{
+      Arc,
       Condvar,
       LazyLock,
       Mutex,
@@ -38,14 +39,19 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::ManaThemeLayout;
+use phoenix_sigs::locate::mana_theme::{
+   GradientLayout,
+   ManaThemeLayout,
+};
 use phoenix_themes::{
    Color,
+   Param,
    Picked,
    ResolvedPalette,
    ThemeConfig,
    ThemeMode,
    ThemeSpec,
+   elements::Elements,
    load_active_spec,
    load_config,
    read_contained_theme,
@@ -54,6 +60,7 @@ use phoenix_themes::{
    valid_theme_file,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 /// Number of rotating owned `SemanticColors` buffers kept alive for tag-0
 /// publication. Consecutive `set_global` calls always receive distinct
@@ -77,6 +84,7 @@ struct Hooks {
    size:            usize,
    colors_size:     usize,
    layout:          ManaThemeLayout,
+   gradient:        Option<GradientLayout>,
    /// Harmless static placeholder installed into `BaseSnapshot`'s tag-0 slot
    /// so snapshotting never allocates or leaks a color table on Discord theme
    /// switches.
@@ -96,6 +104,12 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// `pool_set`'s trampoline, published like [`ORIG_SET_GLOBAL`].
 static ORIG_POOL_SET: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+/// The color Discord's own gradient shows where the user area floats, packed
+/// as `0xRRGGBBAA << 32 | share`, `0` for none. A Sunbird theme clears the
+/// gradient, so [`SUNBIRD_THEMED`] turns it off.
+static GRADIENT_TINT: AtomicU64 = AtomicU64::new(0);
+/// Lock-free mirror of `ThemeState::patched_installed` for render passes.
+static SUNBIRD_THEMED: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
 static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
@@ -106,6 +120,11 @@ static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 /// reach behind it: a see-through main surface would leave the chat's text
 /// readable through every Settings page.
 static SETTINGS_BACKING: AtomicU32 = AtomicU32::new(0);
+/// The glass `0xAARRGGBB` colour Settings is laid on instead while the chat
+/// under it is hidden (`modal::body_hidden`), so the window's own blur shows
+/// with nothing readable behind it: the main colour at the panels' `shade`.
+/// `0` without DWM glass, where nothing blurs.
+static SETTINGS_GLASS: AtomicU32 = AtomicU32::new(0);
 
 /// What Settings is laid on, see [`SETTINGS_BACKING`].
 #[must_use]
@@ -113,11 +132,33 @@ pub fn settings_backing() -> Option<u32> {
    Some(SETTINGS_BACKING.load(Ordering::Acquire)).filter(|&argb| argb != 0)
 }
 
-/// The main surface's colour made solid, or `0` when it already is.
+/// What Settings is laid on while the chat under it is hidden, see
+/// [`SETTINGS_GLASS`].
+#[must_use]
+pub fn settings_glass() -> Option<u32> {
+   Some(SETTINGS_GLASS.load(Ordering::Acquire)).filter(|&argb| argb != 0)
+}
+
+/// The main surface's colour made solid for Settings, or `0` when it is
+/// already solid.
 fn backing_for(main: Option<Color>) -> u32 {
-   main.filter(|color| color.a < u8::MAX).map_or(0, |color| {
-      0xFF00_0000 | (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
-   })
+   see_through(main).map_or(0, |color| argb(color, u8::MAX))
+}
+
+/// The main surface's colour at the glass `shade`, or `0` without glass or
+/// when the main surface is solid.
+fn glass_for(main: Option<Color>, glass: Option<u8>) -> u32 {
+   see_through(main)
+      .zip(glass)
+      .map_or(0, |(color, shade)| argb(color, shade.max(1)))
+}
+
+fn see_through(main: Option<Color>) -> Option<Color> {
+   main.filter(|color| color.a < u8::MAX)
+}
+
+fn argb(color: Color, alpha: u8) -> u32 {
+   (u32::from(alpha) << 24) | (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
 }
 
 /// Lock-free cached `SunbirdPalette` RGBA words, refreshed once whenever
@@ -212,25 +253,30 @@ impl AlignedBuf {
 /// CSS or expand `var()` chains under the state lock.
 #[derive(PartialEq)]
 struct CachedSpec {
-   dark:   ResolvedPalette,
-   light:  ResolvedPalette,
+   dark:     ResolvedPalette,
+   light:    ResolvedPalette,
    /// Whether the theme has a `@shader background` to show through its
    /// surfaces.
-   shader: bool,
-   /// Whether its colors read its `@param`s, so picking one resolves them
-   /// again.
-   params: bool,
+   shader:   bool,
+   /// Whether its colors or element rules read its `@param`s, so picking one
+   /// resolves them again.
+   params:   bool,
+   elements: Arc<Elements>,
 }
 
 impl CachedSpec {
    fn from_spec(spec: &ThemeSpec) -> Option<Self> {
       let dark = spec.resolve(ThemeMode::Dark);
       let light = spec.resolve(ThemeMode::Light);
-      (dark.is_active() || light.is_active()).then_some(Self {
-         dark,
-         light,
-         shader: spec.has_shader,
-         params: spec.reads_params(),
+      let elements = spec.elements();
+      (dark.is_active() || light.is_active() || !elements.is_empty()).then(|| {
+         Self {
+            dark,
+            light,
+            shader: spec.has_shader,
+            params: spec.reads_params(),
+            elements: Arc::new(elements),
+         }
       })
    }
 
@@ -285,6 +331,9 @@ struct ThemeState {
    /// Last `--radius-scale` bit pattern flushed on the UI thread, so
    /// radius-only edits still trigger a GPUI window refresh.
    flushed_radius_bits: u32,
+   /// Element rules went into effect outside the theme flush, which still has
+   /// to repaint for them.
+   repaint:             bool,
 }
 
 impl Default for ThemeState {
@@ -302,6 +351,7 @@ impl Default for ThemeState {
          color_ring:          Vec::new(),
          ring_next:           0,
          flushed_radius_bits: f32::NAN.to_bits(),
+         repaint:             false,
       }
    }
 }
@@ -381,7 +431,7 @@ fn validate_get_mut(get_mut: GetMutFn, colors_size: usize) -> bool {
 const fn layout_within_bounds(size: usize, colors_size: usize, layout: ManaThemeLayout) -> bool {
    size >= 0x30
       && colors_size >= 0x400
-      && colors_size.is_multiple_of(8)
+      && colors_size.is_multiple_of(4)
       && layout.theme_ref + 16 <= size
       && layout.colors_ref + 16 <= size
       && layout.pre_filter + 16 <= size
@@ -459,6 +509,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       size: found.size,
       colors_size: found.colors_size,
       layout: found.layout,
+      gradient: found.gradient,
       dummy_colors,
    });
    match found.pool_set {
@@ -704,7 +755,7 @@ fn reload_watched(watched: &WatchedTheme) -> Result<(bool, Option<FileStamp>), S
    {
       return Ok((false, stamp));
    }
-   sync_radius_scale_for_state(&state, cached.as_ref());
+   publish_for_state(&state, cached.as_ref());
    state.active_spec = cached;
    drop(state);
    request_apply();
@@ -745,11 +796,15 @@ pub fn load_persisted(home: &Path) {
       .then(|| load_active_spec(&themes_dir, &config))
       .flatten();
    let cached = loaded.as_ref().and_then(CachedSpec::from_spec);
-   if loaded.is_some() && cached.is_none() {
+   if let Some(spec) = loaded.as_ref().filter(|_| cached.is_none()) {
       log::warn!(
          "mana theme: saved theme {:?} sets no supported theme tokens, ignoring",
          config.active
       );
+      let file = config.active.as_deref().unwrap_or_default();
+      for problem in &spec.elements().problems {
+         log::warn!("element rules: {file}: {problem}");
+      }
    }
    let active_file = config.active.clone();
    let (gen_id, should_flush) = {
@@ -758,7 +813,7 @@ pub fn load_persisted(home: &Path) {
       state.home = Some(home.to_owned());
       state.config = config;
       state.ephemeral_active = false;
-      sync_radius_scale_for_state(&state, cached.as_ref());
+      publish_for_state(&state, cached.as_ref());
       state.active_spec = cached;
       (gen_id, state.base.is_some())
    };
@@ -781,7 +836,7 @@ pub fn set_css(css: &str) -> bool {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let gen_id = commit_generation(&mut state);
       state.ephemeral_active = true;
-      sync_radius_scale_for_state(&state, cached.as_ref());
+      publish_for_state(&state, cached.as_ref());
       state.active_spec = cached;
       gen_id
    };
@@ -799,6 +854,9 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
    // A pick can turn a token a default leaves out on, as startup sees it.
    let parsed = parsed.with_picked(state.config.picked(file));
    if !parsed.is_active() {
+      for problem in &parsed.elements().problems {
+         log::warn!("element rules: {file}: {problem}");
+      }
       return Err(format!("theme {file} sets no supported tokens"));
    }
    let layer = state.config.quick_css_layer();
@@ -811,7 +869,7 @@ pub fn apply_file(themes_dir: &Path, file: &str) -> Result<bool, String> {
    let gen_id = commit_generation(&mut state);
    state.ephemeral_active = false;
    state.config.active = Some(file.to_owned());
-   sync_radius_scale_for_state(&state, cached.as_ref());
+   publish_for_state(&state, cached.as_ref());
    state.active_spec = cached;
    drop(state);
    let watch = make_watch(themes_dir.to_owned(), file, true, gen_id, stamp);
@@ -863,7 +921,7 @@ pub fn restore_persisted() {
       };
       let gen_id = commit_generation(&mut state);
       state.ephemeral_active = false;
-      sync_radius_scale_for_state(&state, cached.as_ref());
+      publish_for_state(&state, cached.as_ref());
       state.active_spec = cached;
       drop(state);
       (gen_id, saved)
@@ -886,7 +944,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
       let (home, mut cfg) = {
          let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          let Some(home) = state.home.clone() else {
-            return Err("sunbird home directory is not initialized".to_owned());
+            return Err("HaloCord’s settings folder is not ready".to_owned());
          };
          (home, state.config.clone())
       };
@@ -916,7 +974,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
          None
       } else {
          let gen_id = commit_generation(&mut state);
-         sync_radius_scale_for_state(&state, cached.as_ref());
+         publish_for_state(&state, cached.as_ref());
          state.active_spec = cached;
          let watch = cfg
             .active
@@ -968,7 +1026,7 @@ pub fn set_quick_css_on(on: bool) -> Result<(), String> {
       let (home, mut cfg) = {
          let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          let Some(home) = state.home.clone() else {
-            return Err("sunbird home directory is not initialized".to_owned());
+            return Err("HaloCord’s settings folder is not ready".to_owned());
          };
          (home, state.config.clone())
       };
@@ -999,7 +1057,7 @@ pub fn set_quick_css_on(on: bool) -> Result<(), String> {
          None
       } else {
          let gen_id = commit_generation(&mut state);
-         sync_radius_scale_for_state(&state, cached.as_ref());
+         publish_for_state(&state, cached.as_ref());
          state.active_spec = cached;
          let watch = cfg
             .active
@@ -1042,7 +1100,7 @@ pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
    let recolor = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       if state.home.is_none() {
-         return Err("sunbird home directory is not initialized".to_owned());
+         return Err("HaloCord’s settings folder is not ready".to_owned());
       }
       if picked.is_empty() {
          state.config.settings.remove(file);
@@ -1062,6 +1120,57 @@ pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
    };
    persist()?;
    shown
+}
+
+/// One of a theme's `@param`s with what is picked for it, as
+/// `phoenix.themes.params` gives it.
+#[derive(Serialize)]
+pub struct ThemeParam {
+   #[serde(flatten)]
+   param: Param,
+   value: Value,
+}
+
+/// `file`'s `@param`s, read from the file now, each with what `themes.json`
+/// keeps picked for it or its default.
+pub fn theme_params(themes_dir: &Path, file: &str) -> Result<Vec<ThemeParam>, String> {
+   let (spec, _) = read_theme_file_stamped(themes_dir, file)?;
+   let picked = theme_settings(file);
+   Ok(spec
+      .meta
+      .params
+      .into_iter()
+      .map(|param| {
+         ThemeParam {
+            value: param.value(&picked),
+            param,
+         }
+      })
+      .collect())
+}
+
+/// Picks `value` for `file`'s `@param` `name` and saves it as
+/// [`set_theme_settings`] does, keeping what is picked for its others.
+/// Fails when the theme has no such `@param` or it doesn't take `value`.
+pub fn pick_theme_param(
+   themes_dir: &Path,
+   file: &str,
+   name: &str,
+   value: &Value,
+) -> Result<(), String> {
+   let (spec, _) = read_theme_file_stamped(themes_dir, file)?;
+   let param = spec
+      .meta
+      .params
+      .iter()
+      .find(|param| param.name == name)
+      .ok_or_else(|| format!("theme {file} has no @param {name}"))?;
+   let value = param
+      .accept(value)
+      .ok_or_else(|| format!("@param {name} of {file} doesn't take {value}"))?;
+   let mut picked = theme_settings(file);
+   picked.insert(name.to_owned(), value);
+   set_theme_settings(file, picked)
 }
 
 /// Resolves the active theme again with the settings and quick CSS `STATE`
@@ -1104,7 +1213,7 @@ fn show_settings() -> Result<(), String> {
          return Ok(());
       }
       let gen_id = commit_generation(&mut state);
-      sync_radius_scale_for_state(&state, cached.as_ref());
+      publish_for_state(&state, cached.as_ref());
       state.active_spec = cached;
       drop(state);
       let watch = make_watch(themes_dir, file, true, gen_id, initial_stamp);
@@ -1154,13 +1263,21 @@ fn sync_radius_scale(scale: Option<f32>) -> u32 {
    bits
 }
 
-fn sync_radius_scale_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
+/// Publishes what hooks read without the state lock: the radius scale and the
+/// element rules.
+fn publish_for_state(state: &ThemeState, cached: Option<&CachedSpec>) {
    let base_mode = state
       .base
       .as_ref()
       .map_or(state.active_mode, |base| base.base_mode);
    let scale = cached.and_then(|c| c.for_mode(base_mode).radius_scale);
    let _ = sync_radius_scale(scale);
+   let source = match state.config.active.as_deref() {
+      _ if state.ephemeral_active => "CSS set by a plugin",
+      Some(file) => file,
+      None => "quick CSS",
+   };
+   crate::elements::apply(cached.map(|c| &c.elements), source, state.home.as_deref());
 }
 
 /// Lock-free active `--radius-scale` multiplier, or `None` when unset.
@@ -1261,6 +1378,90 @@ pub fn sunbird_palette() -> SunbirdPalette {
       row_hover:  Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
       channel_text: Color::from_rgba_u32(PALETTE_CACHE[10].load(Ordering::Relaxed)),
    }
+}
+
+/// `color` with Discord's gradient mixed in the way its own surfaces show it,
+/// or `color` itself while there is no gradient or a Sunbird theme is on.
+#[must_use]
+pub fn gradient_tinted(color: Color) -> Color {
+   let packed = GRADIENT_TINT.load(Ordering::Relaxed);
+   if packed == 0 || SUNBIRD_THEMED.load(Ordering::Relaxed) {
+      return color;
+   }
+   #[expect(clippy::cast_possible_truncation, reason = "unpacks two u32 halves")]
+   let (tint, share) = (
+      Color::from_rgba_u32((packed >> 32) as u32),
+      f32::from_bits(packed as u32),
+   );
+   color.mix(tint, share)
+}
+
+/// What the gradient in `theme` (a `ManaTheme` whose gradient tag is `tag`)
+/// shows at the window's bottom left, where the user area floats, and the
+/// share of it Discord's surfaces let through. Discord lays an overlay of
+/// opacity `SURFACE` times the gradient's own factor over it, which for a
+/// custom gradient is `0.6 + 0.4 * (0.3 + 0.7 * (1 - mix / 100))` rounded to
+/// hundredths and for a preset its strength. `SURFACE` is the sidebar's 0.85
+/// on 2.0.101321. The window is taken as 16:10, close enough for where a
+/// corner falls.
+fn gradient_tint(hooks: &Hooks, theme: &[u8], tag: u8) -> Option<(Color, f32)> {
+   const ASPECT: f32 = 1.6;
+   const SURFACE: f32 = 0.85;
+
+   let layout = hooks.gradient?;
+   if tag == hooks.layout.gradient_none {
+      return None;
+   }
+   let byte = |offset: usize| theme.get(layout.at.checked_add(offset)?).copied();
+   let word = |offset: usize| -> Option<u32> {
+      let at = layout.at.checked_add(offset)?;
+      Some(u32::from_le_bytes(
+         theme.get(at..at.checked_add(4)?)?.try_into().ok()?,
+      ))
+   };
+   let float = |offset: usize| word(offset).map(f32::from_bits);
+   let count = usize::from(byte(layout.count)?).min(layout.capacity);
+   let stops = (0..count)
+      .map(|stop| {
+         let at = layout.stops + stop * 8;
+         Some((Color::from_rgba_u32(word(at)?), float(at + 4)?))
+      })
+      .collect::<Option<Vec<_>>>()?;
+   let angle = float(layout.angle)?.to_radians();
+   let factor = if byte(layout.custom)? == 1 {
+      let mix = f32::from(byte(layout.mix)?.min(100));
+      let base = (0.7f32.mul_add(1.0 - mix / 100.0, 0.3) * 100.0).round() / 100.0;
+      0.4f32.mul_add(base, 0.6)
+   } else {
+      float(layout.strength)?
+   };
+   if stops.is_empty() || !angle.is_finite() || !factor.is_finite() {
+      return None;
+   }
+   // CSS angles point up at 0 and turn clockwise, so the gradient runs along
+   // `(sin, -cos)` with y down, and the bottom left corner sits at
+   // `(-ASPECT, 1) / 2` from the middle.
+   let (sin, cos) = angle.sin_cos();
+   let along = (-ASPECT).mul_add(sin, -cos) / 2.0;
+   let length = (ASPECT * sin).abs() + cos.abs();
+   let at = (0.5 + along / length) * 100.0;
+   let color = match stops.iter().position(|&(_, position)| position >= at) {
+      None => stops[stops.len() - 1].0,
+      Some(0) => stops[0].0,
+      Some(next) => {
+         let (from, start) = stops[next - 1];
+         let (to, end) = stops[next];
+         from.mix(
+            to,
+            if end > start {
+               (at - start) / (end - start)
+            } else {
+               0.0
+            },
+         )
+      },
+   };
+   Some((color, SURFACE.mul_add(-factor, 1.0).clamp(0.0, 1.0)))
 }
 
 fn store_palette_cache(pal: SunbirdPalette) {
@@ -1392,7 +1593,7 @@ pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
    }
 }
 
-fn request_apply() {
+pub(crate) fn request_apply() {
    if HOOKS.get().is_some() {
       PENDING_APPLY.store(true, Ordering::Release);
       crate::modal::force_redraw();
@@ -1482,10 +1683,12 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) -> Flush {
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       let radius_bits = sync_radius_scale(radius);
-      let radius_changed = radius_bits != state.flushed_radius_bits;
+      let elements = crate::elements::flush(mode);
+      let repaint = radius_bits != state.flushed_radius_bits || elements || state.repaint;
       // Avoid replacing an unmodified theme on a no-op clear or a theme whose
-      // custom variables matched zero Mana tokens and did not change radius.
-      if hits == 0 && !state.patched_installed && !radius_changed {
+      // custom variables matched zero Mana tokens and changed neither radius
+      // nor element rules.
+      if hits == 0 && !state.patched_installed && !repaint {
          refresh_palette_cache(hooks, &colors);
          state.flushed_radius_bits = radius_bits;
          state.active_colors = Some(colors);
@@ -1493,8 +1696,9 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) -> Flush {
          return Flush::Applied;
       }
       let base_raw = base.raw.clone();
-      if radius_changed {
-         // A redraw request does not show new radii. `force_redraw` and GPUI's
+      if repaint {
+         // A redraw request does not show new radii or element rules, which
+         // cached views keep from their last layout. `force_redraw` and GPUI's
          // `App::refresh_windows` both repaint nothing until some primitive
          // changes. A table one bit off in every color repaints this frame
          // like a color edit, and the next flush installs the real one.
@@ -1504,7 +1708,9 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) -> Flush {
          }
          let theme = make_patched_theme(hooks, &mut state, &base_raw, &nudged);
          state.flushed_radius_bits = radius_bits;
+         state.repaint = false;
          state.patched_installed = true;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          drop(state);
          PENDING_APPLY.store(true, Ordering::Release);
          install_theme(hooks, app, theme);
@@ -1522,6 +1728,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) -> Flush {
       state.active_colors = Some(colors);
       state.active_mode = mode;
       state.patched_installed = hits > 0;
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       drop(state);
       patched
    };
@@ -1628,8 +1835,12 @@ fn patch_window_theme(hooks: &Hooks, theme: *mut u8) {
          (colors, mode)
       },
    };
-   let (table, _, hits, _) =
+   let (table, mode, hits, _) =
       build_active_colors(hooks, &base, base_mode, state.active_spec.as_ref());
+   // Discord can set a mode here that the global does not have. The window
+   // draws in it until a flush copies the global over every window's theme, so
+   // the repaint waits for one and does not ask for it.
+   state.repaint |= crate::elements::flush(mode);
    if hits == 0 {
       return;
    }
@@ -1674,6 +1885,10 @@ fn is_own_color_ptr(hooks: &Hooks, state: &ThemeState, incoming: &[u8]) -> bool 
          .any(|slot| slot.as_ptr().cast::<u8>() as usize == ptr)
 }
 
+#[expect(
+   clippy::too_many_lines,
+   reason = "one set_global, decoded to installed"
+)]
 fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consumed: &mut bool) {
    // SAFETY: `incoming` points to a live `hooks.size`-byte `ManaTheme`.
    let incoming_slice = unsafe { std::slice::from_raw_parts(incoming, hooks.size) };
@@ -1685,7 +1900,9 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let old_base = {
          let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          state.active_colors = None;
+         GRADIENT_TINT.store(0, Ordering::Relaxed);
          state.patched_installed = false;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          store_palette_cache(SunbirdPalette::default());
          sync_radius_scale(None);
          state.base.take()
@@ -1708,10 +1925,11 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       .then(|| read_usize(incoming_slice, hooks.layout.colors_ref + 8))
       .filter(|&ptr| ptr != 0);
 
-   let (old_base, patched, switched) = {
+   let (old_base, patched, again) = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let own_ptr = is_own_color_ptr(hooks, &state, incoming_slice);
-      let switched = !own_ptr && state.base.is_some();
+      let running = state.base.is_some();
+      let switched = !own_ptr && running;
       let mut snapshot_raw = snapshot_raw;
       let old = if own_ptr && state.base.is_some() {
          // Preserve Discord's unmodified base colors and saved `pre_filter`
@@ -1745,9 +1963,16 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let base_raw = base.raw.clone();
       let orig_grad = base.orig_gradient_tag;
       let orig_static = base.orig_static_colors_ptr;
+      GRADIENT_TINT.store(
+         gradient_tint(hooks, base_raw.as_bytes(), orig_grad).map_or(0, |(color, share)| {
+            u64::from(color.to_rgba_u32()) << 32 | u64::from(share.to_bits())
+         }),
+         Ordering::Relaxed,
+      );
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       sync_radius_scale(radius);
+      state.repaint |= crate::elements::flush(mode) && running;
       let patched = if hits > 0 {
          Some(make_patched_theme(hooks, &mut state, &base_raw, &colors))
       } else if own_ptr {
@@ -1766,9 +1991,14 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       state.active_colors = Some(colors);
       state.active_mode = if hits > 0 { mode } else { base_mode };
       state.patched_installed = hits > 0;
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       PENDING_APPLY.store(false, Ordering::Release);
+      // When Discord switches themes while running, as READY's settings sync
+      // does on a build's first start, the table installed here leaves
+      // Discord's colors on screen until a flush installs it again.
+      let again = state.repaint || switched && patched.is_some();
       drop(state);
-      (old, patched, switched)
+      (old, patched, again)
    };
 
    if let Some(mut old_raw) = old_base {
@@ -1785,16 +2015,13 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let _guard = DetourGuard::enter();
       // SAFETY: `patched` is a valid owned `ManaTheme`.
       unsafe { (hooks.orig_set_global)(app, patched.as_mut_ptr()) };
-      // When Discord switches themes while running, as READY's settings sync
-      // does on a build's first start, the table installed here leaves
-      // Discord's colors on screen until a flush installs it again.
-      if switched {
-         request_apply();
-      }
    } else {
       let _guard = DetourGuard::enter();
       // SAFETY: forwarding Discord's unmodified `incoming`.
       unsafe { (hooks.orig_set_global)(app, incoming) };
+   }
+   if again {
+      request_apply();
    }
 }
 
@@ -1991,7 +2218,12 @@ fn build_active_colors(
    }
    // The window's own surfaces take the glass's shade, so the titlebar and
    // body read as one sheet; floating ones stay opaque.
-   if let Some(shade) = glass {
+   // A light palette's dark text needs its opaque canvas over a dark window
+   // tint. Keep stock Discord, translucent themes and shaders unchanged.
+   let opaque_light = spec.is_some_and(|s| {
+      !s.shader && s.for_mode(base_mode).needs_opaque_canvas()
+   });
+   if let Some(shade) = glass.filter(|_| !opaque_light) {
       for name in phoenix_themes::glass::tokens() {
          if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
             // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
@@ -2024,14 +2256,18 @@ fn build_active_colors(
       // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
       .map(|ptr| Color::from_rgba_u32(unsafe { ptr.read() }));
    SETTINGS_BACKING.store(backing_for(main), Ordering::Release);
+   SETTINGS_GLASS.store(glass_for(main, glass), Ordering::Release);
    (table, mode, hits, radius)
 }
 
 /// Mirrors the lightness of every color in a `SemanticColors` table, which is
-/// a flat run of packed `0xRRGGBBAA` words. Returns how many words changed.
+/// a flat run of packed `0xRRGGBBAA` words ending in the `f32` saturation no
+/// token names. That last word is left as Discord's. Returns how many words
+/// changed.
 fn flip_table_to_dark(bytes: &mut [u8]) -> usize {
+   let colors = bytes.len().saturating_sub(4);
    let mut changed = 0;
-   for word in bytes.as_chunks_mut::<4>().0 {
+   for word in bytes[..colors].as_chunks_mut::<4>().0 {
       let packed = u32::from_ne_bytes(*word);
       let flipped = Color::from_rgba_u32(packed).flip_lightness().to_rgba_u32();
       if flipped != packed {
@@ -2068,13 +2304,17 @@ fn write_usize(buf: &mut [u8], at: usize, value: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
    use std::{
       cell::Cell,
+      ffi::c_void,
       sync::{
          Mutex,
          PoisonError,
-         atomic::Ordering,
+         atomic::{
+            AtomicUsize,
+            Ordering,
+         },
       },
    };
 
@@ -2086,16 +2326,26 @@ mod tests {
    };
 
    use super::{
+      AlignedBuf,
       Flush,
+      Hooks,
+      ManaThemeLayout,
       PENDING_APPLY,
-      backing_for,
       STATE,
+      ThemeMode,
       WATCH_STATE,
       apply_file,
       apply_pending,
+      backing_for,
       commit_generation,
       flip_table_to_dark,
+      flush_pending_inner,
+      glass_for,
+      handle_set_global,
+      layout_within_bounds,
       load_persisted,
+      patch_window_theme,
+      pick_theme_param,
       poll_watched_once,
       publish_watch,
       quick_css,
@@ -2109,9 +2359,10 @@ mod tests {
       set_theme_settings,
       show_saved,
       sync_radius_scale,
+      theme_params,
    };
 
-   static TEST_LOCK: Mutex<()> = Mutex::new(());
+   pub static TEST_LOCK: Mutex<()> = Mutex::new(());
 
    #[test]
    fn settings_backing_only_under_a_see_through_main_surface() {
@@ -2121,22 +2372,29 @@ mod tests {
       assert_eq!(backing_for(None), 0);
       assert_eq!(backing_for(Some(mocha.with_alpha(0))), 0xFF1E_1E2E);
       assert_eq!(backing_for(Some(mocha.with_alpha(128))), 0xFF1E_1E2E);
+      assert_eq!(glass_for(Some(mocha), Some(50)), 0);
+      assert_eq!(glass_for(Some(mocha.with_alpha(0)), None), 0);
+      assert_eq!(glass_for(Some(mocha.with_alpha(0)), Some(50)), 0x321E_1E2E);
+      assert_eq!(glass_for(Some(mocha.with_alpha(0)), Some(0)), 0x011E_1E2E);
    }
 
    #[test]
-   fn flip_table_to_dark_mirrors_every_word() {
+   fn flip_table_to_dark_mirrors_every_color_word() {
       let white = phoenix_themes::Color::rgb(255, 255, 255).to_rgba_u32();
       let grey = phoenix_themes::Color::rgb(128, 128, 128).to_rgba_u32();
+      let saturation = 1.0_f32.to_bits();
       let mut bytes = Vec::new();
-      for word in [white, white, grey] {
+      for word in [white, white, grey, saturation] {
          bytes.extend_from_slice(&word.to_ne_bytes());
       }
       assert_eq!(flip_table_to_dark(&mut bytes), 3);
       let first = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
       assert_eq!(first, phoenix_themes::Color::rgb(0, 0, 0).to_rgba_u32());
+      let tail = u32::from_ne_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+      assert_eq!(tail, saturation, "the unnamed saturation stays Discord's");
    }
 
-   fn reset_for_test() {
+   pub fn reset_for_test() {
       let gen_id = {
          let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          let next_gen = commit_generation(&mut state);
@@ -2150,6 +2408,165 @@ mod tests {
          next_gen
       };
       publish_watch(gen_id, None);
+   }
+
+   /// The color the theme showing gives `token` in dark mode.
+   pub fn shown(token: &str) -> Option<phoenix_themes::Color> {
+      let state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      state.active_spec.as_ref()?.dark.tokens.get(token).copied()
+   }
+
+   /// The rules follow a mode Discord sets through `set_global` or for one
+   /// window, and the next flush repaints for it once.
+   #[test]
+   fn a_mode_switch_outside_the_flush_leaves_a_repaint_pending() {
+      const COLORS: usize = 16;
+      unsafe extern "C" fn set_global(_: *mut c_void, _: *mut u8) {}
+      unsafe extern "C" fn sync_pool(_: *const c_void, _: *mut c_void) -> bool {
+         true
+      }
+      unsafe extern "C" fn sync_theme(_: *mut c_void) {}
+      unsafe extern "C" fn drop_in_place(_: *mut u8) {}
+      unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
+         // SAFETY: a token's name, as `lookup_token_mut` passes it.
+         match unsafe { std::slice::from_raw_parts(name, len) } {
+            b"background-base-low" => table.cast(),
+            b"text-default" => table.wrapping_add(4).cast(),
+            _ => std::ptr::null_mut(),
+         }
+      }
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let hooks = Hooks {
+         orig_set_global: set_global,
+         sync_pool,
+         sync_theme,
+         drop_in_place,
+         get_mut,
+         size: 56,
+         colors_size: COLORS,
+         layout: ManaThemeLayout {
+            theme_ref:        0,
+            colors_ref:       16,
+            pre_filter:       32,
+            arc_theme_colors: 0,
+            arc_colors_data:  0,
+            base_theme:       48,
+            gradient_tag:     49,
+            gradient_none:    0,
+         },
+         gradient: None,
+         dummy_colors: Box::new([0; COLORS / 8]),
+      };
+      let tables = [[0xFF00_0000_u32, 0xFFFF_FFFF, 0, 0], [0xFFFF_FFFF, 0xFF00_0000, 0, 0]];
+      let [mut dark, mut light] = tables.each_ref().map(|table| {
+         let mut words = [0_u64; 7];
+         words[3] = table.as_ptr() as u64;
+         words[4] = u64::MAX;
+         AlignedBuf {
+            words: words.to_vec(),
+            len:   hooks.size,
+         }
+      });
+      let app = std::ptr::null_mut();
+      let repaints = || {
+         PENDING_APPLY.store(false, Ordering::Release);
+         flush_pending_inner(&hooks, app);
+         PENDING_APPLY.swap(false, Ordering::AcqRel)
+      };
+      set_css("#a { gap: 1px; }\n.theme-light { #b { gap: 2px; } }");
+      handle_set_global(&hooks, app, dark.as_mut_ptr(), &mut false);
+      assert!(!repaints(), "nothing is drawn before the first theme");
+      handle_set_global(&hooks, app, light.as_mut_ptr(), &mut false);
+      assert!(!crate::elements::flush(ThemeMode::Light), "already in effect");
+      assert!(repaints(), "a switch");
+      assert!(!repaints(), "once");
+      patch_window_theme(&hooks, dark.as_mut_ptr());
+      assert!(!crate::elements::flush(ThemeMode::Dark), "already in effect");
+      assert!(repaints(), "a window's own mode");
+      STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
+      set_css("");
+      reset_for_test();
+   }
+
+   /// `SemanticColors` ends in an `f32` saturation no token names (`+0xbc0` of
+   /// 0xbc4 on 2.0.101321), which Discord reads from the table it is handed to
+   /// draw status colors.
+   #[test]
+   fn the_installed_table_keeps_the_unnamed_tail() {
+      const COLORS: usize = 0x404;
+      const TAIL: u32 = 0x1234_5678;
+      static INSTALLED: AtomicUsize = AtomicUsize::new(0);
+      unsafe extern "C" fn set_global(_: *mut c_void, theme: *mut u8) {
+         // SAFETY: a `ManaTheme` with its static `colors_ref` payload at 24.
+         let colors = unsafe { theme.add(24).cast::<usize>().read_unaligned() };
+         INSTALLED.store(colors, Ordering::Release);
+      }
+      unsafe extern "C" fn sync_pool(_: *const c_void, _: *mut c_void) -> bool {
+         true
+      }
+      unsafe extern "C" fn sync_theme(_: *mut c_void) {}
+      unsafe extern "C" fn drop_in_place(_: *mut u8) {}
+      unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
+         // SAFETY: a token's name, as `lookup_token_mut` passes it.
+         match unsafe { std::slice::from_raw_parts(name, len) } {
+            b"background-base-low" => table.cast(),
+            b"text-default" => table.wrapping_add(4).cast(),
+            _ => std::ptr::null_mut(),
+         }
+      }
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let layout = ManaThemeLayout {
+         theme_ref:        0,
+         colors_ref:       16,
+         pre_filter:       32,
+         arc_theme_colors: 0,
+         arc_colors_data:  0,
+         base_theme:       48,
+         gradient_tag:     49,
+         gradient_none:    0,
+      };
+      assert!(layout_within_bounds(56, COLORS, layout));
+      let hooks = Hooks {
+         orig_set_global: set_global,
+         sync_pool,
+         sync_theme,
+         drop_in_place,
+         get_mut,
+         size: 56,
+         colors_size: COLORS,
+         layout,
+         gradient: None,
+         dummy_colors: Box::new([0; COLORS.div_ceil(8)]),
+      };
+      let mut table = [0_u32; COLORS / 4];
+      table[0] = 0xFF00_0000;
+      table[1] = 0xFFFF_FFFF;
+      table[COLORS / 4 - 1] = TAIL;
+      let mut words = [0_u64; 7];
+      words[3] = table.as_ptr() as u64;
+      words[4] = u64::MAX;
+      let mut theme = AlignedBuf {
+         words: words.to_vec(),
+         len:   hooks.size,
+      };
+      set_css(":root { --text-default: #ff0000; }");
+      handle_set_global(&hooks, std::ptr::null_mut(), theme.as_mut_ptr(), &mut false);
+      let installed = INSTALLED.load(Ordering::Acquire) as *const u32;
+      assert_ne!(installed, table.as_ptr(), "a themed table is installed");
+      // SAFETY: a ring slot of at least `COLORS` bytes, which `STATE` keeps.
+      let (text, tail) = unsafe {
+         (
+            installed.add(1).read(),
+            installed.add(COLORS / 4 - 1).read(),
+         )
+      };
+      assert_ne!(text, 0xFFFF_FFFF, "the theme's token is written");
+      assert_eq!(tail, TAIL, "the unnamed tail is Discord's");
+      STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
+      set_css("");
+      reset_for_test();
    }
 
    #[test]
@@ -2348,6 +2765,58 @@ mod tests {
          load_config(&tmp.join("themes.json")).active.as_deref(),
          Some("base.theme.css")
       );
+
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn a_picked_param_shows_and_stays_in_themes_json() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-param-test-{}", std::process::id()));
+      let themes_dir = tmp.join("themes");
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(&themes_dir).expect("create temp themes dir");
+      std::fs::write(
+         themes_dir.join("base.theme.css"),
+         "/*\n * @param round number 1.2 0..2 Corners\n * @param glow switch off\n */\n:root { \
+          --radius-scale: var(--param-round); }",
+      )
+      .expect("write base css");
+      load_persisted(&tmp);
+      assert!(apply_file(&themes_dir, "base.theme.css").expect("apply"));
+      assert_eq!(radius_scale(), Some(1.2));
+
+      let glow = serde_json::json!(true);
+      pick_theme_param(&themes_dir, "base.theme.css", "glow", &glow).expect("pick glow");
+      // A number stays in its range, and the other pick stays with it.
+      let round = serde_json::json!(5);
+      pick_theme_param(&themes_dir, "base.theme.css", "round", &round).expect("pick round");
+      assert_eq!(radius_scale(), Some(2.0));
+      assert_eq!(
+         load_config(&tmp.join("themes.json")).picked("base.theme.css"),
+         Picked::from([
+            ("glow".to_owned(), glow),
+            ("round".to_owned(), serde_json::json!(2.0)),
+         ])
+      );
+      assert_eq!(
+         serde_json::to_value(theme_params(&themes_dir, "base.theme.css").expect("params"))
+            .expect("json"),
+         serde_json::json!([
+            {
+               "name": "round", "label": "Corners", "kind": "number",
+               "default": 1.2, "min": 0.0, "max": 2.0, "value": 2.0,
+            },
+            { "name": "glow", "label": "glow", "kind": "switch", "default": false, "value": true },
+         ])
+      );
+
+      for (name, value) in [("speed", &round), ("glow", &round)] {
+         assert!(pick_theme_param(&themes_dir, "base.theme.css", name, value).is_err());
+      }
+      assert_eq!(radius_scale(), Some(2.0));
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);

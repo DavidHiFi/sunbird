@@ -53,7 +53,6 @@ use crate::{
    modal,
 };
 
-type PushFn = unsafe extern "C" fn(*mut c_void, *mut u8, *const RcFnVtbl);
 
 const ALIGN_CENTER: u8 = 4;
 /// `JustifyContent::FlexEnd`: a column's content sits at its bottom.
@@ -158,7 +157,8 @@ pub fn track(div: &mut RawDiv, id: u64, owner: &str, label: &str) {
    // zero-sized, so GPUI never reads or frees its data, the button's id,
    // which is never 0.
    unsafe {
-      std::mem::transmute::<usize, PushFn>(moves.push)(
+      crate::gpui::push_listener(
+         moves.push,
          interactivity.add(moves.listeners).cast::<c_void>(),
          id as *mut u8,
          &raw const MOVE_VTBL,

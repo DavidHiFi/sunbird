@@ -28,7 +28,6 @@ use crate::{
    },
    modal::{
       self,
-      ModalButton,
       ModalSection,
       PageModalSpec,
    },
@@ -90,46 +89,36 @@ fn spec() -> PageModalSpec {
          }
       };
    PageModalSpec {
-      title:    "Welcome to Sunbird".to_owned(),
+      title:    "Welcome to HaloCord".to_owned(),
       sections: vec![
          ModalSection::Text {
             title: None,
-            text:  "Sunbird is running inside Discord. Choose how it starts; you can change this \
-                    any time in User Settings -> Sunbird -> General."
+            text:  "HaloCord is running inside Discord. Choose how it starts; you can change this \
+                    any time in User Settings -> HaloCord -> General."
                .to_owned(),
          },
          switch(
             "sunbird-onboard-auto-start",
-            "Start Sunbird on login",
-            "Open Discord with Sunbird when you sign in to your computer.",
+            "Start HaloCord on login",
+            "Open Discord with HaloCord when you sign in to your computer.",
             config.auto_start,
             |config, on| config.auto_start = on,
          ),
          switch(
             "sunbird-onboard-auto-update",
-            "Auto-update Sunbird on launch",
-            "Download the newest Sunbird loader each time the launcher starts Discord.",
+            "Auto-update HaloCord on launch",
+            "Download the newest HaloCord loader each time the launcher starts Discord.",
             config.auto_update,
             |config, on| config.auto_update = on,
          ),
-         ModalSection::Buttons {
-            title:   None,
-            buttons: vec![ModalButton {
-               label:    "Save & Continue".to_owned(),
-               danger:   false,
-               primary:  true,
-               on_press: Arc::new(|| {
-                  modal::close_page(PAGE.load(Ordering::Acquire));
-                  finish();
-               }),
-            }],
-         },
       ],
+      frames:   Vec::new(),
    }
 }
 
 fn toggle(change: impl FnOnce(&mut LauncherConfig)) {
    config::update(change);
+   config::save_or_report();
    if !modal::replace_page(PAGE.load(Ordering::Acquire), spec()) {
       // An `AppKit` panel can't be rebuilt in place, so it is reopened with
       // the new state; closing the old one saves it, which is harmless.

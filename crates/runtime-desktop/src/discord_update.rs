@@ -12,18 +12,15 @@
 //! together.
 
 use std::{
-   fmt::Write as _,
    fs::{
       self,
       File,
    },
    io::{
-      BufReader,
       BufWriter,
       Write as _,
    },
    path::{
-      Component,
       Path,
       PathBuf,
    },
@@ -52,9 +49,15 @@ use sha2::{
    Sha256,
 };
 
-use crate::discord_pins::{
-   self,
-   parts,
+use crate::{
+   discord_pins::{
+      self,
+      parts,
+   },
+   distro::{
+      MAX_SIZE,
+      hex,
+   },
 };
 
 /// Discord's Phoenix manifest platform parameter for this OS.
@@ -78,9 +81,6 @@ const MANUAL_LABEL: &str = "manual.label";
 const CHUNK: u64 = 4 << 20;
 const RETRIES: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(2);
-/// Discord's packages are a few hundred MB, so a wrong `size` can't fill the
-/// disk.
-const MAX_SIZE: u64 = 1 << 30;
 
 #[derive(serde::Deserialize)]
 struct ManifestResponse {
@@ -583,7 +583,7 @@ pub fn fetch_manifests() -> ManifestCatalog {
    {
       for entry in &mut entries {
          if !entry.pinned && past_pin(&entry.version, &pin) {
-            entry.label.push_str(" - held, newer than Sunbird supports");
+            entry.label.push_str(" - held, newer than HaloCord supports");
          }
       }
    }
@@ -644,7 +644,7 @@ fn fetch_pinned_entry() -> Result<Option<ManifestEntry>, String> {
       return Ok(None);
    };
    Ok(Some(ManifestEntry {
-      label:   format!("Pinned {} (Sunbird supported)", distro.version),
+      label:   format!("Pinned {} (HaloCord supported)", distro.version),
       channel: "pinned".to_owned(),
       version: distro.version,
       url:     distro.url,
@@ -733,8 +733,8 @@ pub fn install_manifest(entry: ManifestEntry) {
             && past_pin(&entry.version, &pin.version)
          {
             return Err(format!(
-               "Discord {} is newer than the build Sunbird supports ({}). Turn off \"Keep \
-                Discord on Sunbird's build\" to install it anyway.",
+               "Discord {} is newer than the build HaloCord supports ({}). Turn off \"Keep \
+                Discord on HaloCord's build\" to install it anyway.",
                entry.version, pin.version
             ));
          }
@@ -835,13 +835,7 @@ fn allowed_url(url: &str) -> bool {
    {
       return path.starts_with("/distro/phoenix/");
    }
-   let Some(rest) = url.strip_prefix("https://") else {
-      return false;
-   };
-   let Some((host, path)) = rest.split_once('/') else {
-      return false;
-   };
-   host.ends_with(".dl2.discordapp.net") && path.starts_with("distro/phoenix/")
+   crate::distro::allowed_url(url)
 }
 
 pub fn cancel() {
@@ -884,7 +878,7 @@ fn staging() -> Result<PathBuf, String> {
 #[cfg(target_os = "linux")]
 fn staging() -> Result<PathBuf, String> {
    let root = managed_root()
-      .ok_or("Sunbird can only update a Discord installed with install-discord.sh")?;
+      .ok_or("HaloCord can only update a Discord installed with install-discord.sh")?;
    let mut dir = root.into_os_string();
    dir.push(".update");
    Ok(PathBuf::from(dir))
@@ -1013,44 +1007,10 @@ fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
    Ok(())
 }
 
-/// Unpacks the `files/` of a package, a brotli-compressed tar, into `to`.
 fn unpack(package: &Path, to: &Path) -> Result<(), String> {
-   let file = File::open(package).map_err(|err| err.to_string())?;
-   let reader = brotli_decompressor::Decompressor::new(BufReader::new(file), 1 << 16);
-   let mut archive = tar::Archive::new(reader);
-   let unpacked = (|| -> std::io::Result<()> {
-      for entry in archive.entries()? {
-         let mut entry = entry?;
-         if !entry.header().entry_type().is_file() {
-            continue;
-         }
-         let path = entry.path()?.into_owned();
-         let Ok(rel) = path.strip_prefix("files") else {
-            continue;
-         };
-         if rel.as_os_str().is_empty()
-            || !rel
-               .components()
-               .all(|part| matches!(part, Component::Normal(_)))
-         {
-            continue;
-         }
-         let dest = to.join(rel);
-         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-         }
-         entry.unpack(&dest)?;
-      }
-      Ok(())
-   })();
-   unpacked.map_err(|err| format!("unpacking Discord's package: {err}"))
-}
-
-fn hex(bytes: &[u8]) -> String {
-   bytes.iter().fold(String::new(), |mut out, byte| {
-      let _ = write!(out, "{byte:02x}");
-      out
-   })
+   File::open(package)
+      .and_then(|file| crate::distro::unpack(file, to))
+      .map_err(|err| format!("unpacking Discord's package: {err}"))
 }
 
 /// The row's line, and the fraction downloaded while it downloads.
@@ -1064,7 +1024,7 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
    match state {
       State::Unchecked | State::Checking => {
          (
-            "Checking for the Discord build Sunbird supports...".to_owned(),
+            "Checking for the Discord build HaloCord supports...".to_owned(),
             None,
          )
       },
@@ -1074,7 +1034,7 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
       State::Unmanaged => {
          (
             format!(
-               "{summary} Sunbird updates Discord when it was installed with `curl -fsSL \
+               "{summary} HaloCord updates Discord when it was installed with `curl -fsSL \
                 https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An AppImage \
                 can't be updated in place."
             )
@@ -1087,7 +1047,7 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
       State::ChannelInstall => {
          (
             format!(
-               "{summary} Discord's own updater picks this install's builds, so Sunbird can't \
+               "{summary} Discord's own updater picks this install's builds, so HaloCord can't \
                 keep it on one it has tested."
             )
                .trim_start()
@@ -1221,19 +1181,5 @@ mod tests {
       assert!(parse_custom_manifest("canary ../2.0.1", &known).is_err());
       assert!(parse_custom_manifest("beta 2.0.1", &known).is_err());
       assert!(parse_custom_manifest("", &known).is_err());
-   }
-
-   #[test]
-   fn validates_discord_distro_urls() {
-      assert!(allowed_url(
-         "https://canary.dl2.discordapp.net/distro/phoenix/canary/win/x64/2.0.100809/full.distro"
-      ));
-      assert!(!allowed_url(
-         "http://canary.dl2.discordapp.net/distro/phoenix/canary/win/x64/2.0.100809/full.distro"
-      ));
-      assert!(!allowed_url(
-         "https://example.com/distro/phoenix/canary/win/x64/2.0.100809/full.distro"
-      ));
-      assert!(!allowed_url("https://canary.dl2.discordapp.net/other/file"));
    }
 }

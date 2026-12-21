@@ -205,6 +205,14 @@ mod imp {
       else {
          return;
       };
+      if shown && crate::voice_meters::moving() {
+         // A bar still glides towards its last reading: present again on the
+         // window's next frame, so it moves at the display's rate until it
+         // settles, and readings set it going again.
+         // SAFETY: as in `present_detour`, the window's live `needs_present`
+         // on the thread presenting it.
+         unsafe { std::ptr::with_exposed_provenance_mut::<u8>(flag).write(1) };
+      }
       let mut windows = METER_WINDOWS
          .lock()
          .unwrap_or_else(PoisonError::into_inner);

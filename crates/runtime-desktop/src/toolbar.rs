@@ -216,8 +216,11 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
       .read()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-   for button in &buttons {
-      let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
+   if !buttons.is_empty() {
+      for button in &buttons {
+         let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
+      }
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
    }
    toolbar
 }

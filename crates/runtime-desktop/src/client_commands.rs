@@ -14,7 +14,6 @@
 
 use std::{
    cell::Cell,
-   ffi::c_void,
    mem::MaybeUninit,
    sync::{
       Arc,
@@ -47,7 +46,6 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::commands;
 
 /// `Pin<Box<dyn Future<Output = Vec<u8>>>>`.
 #[repr(C)]
@@ -79,29 +77,14 @@ const PENDING: usize = usize::MAX;
 /// Rust ABI, the box and its vtable returned in two registers.
 type RunnerFn = unsafe fn(*const AtomicUsize, *const u8, usize) -> RawFuture;
 type GetFn = unsafe extern "C" fn(*mut u8, *const usize, u64) -> *mut u8;
-/// `Client::new`'s future poll, Rust ABI.
-type ClientPollFn = unsafe fn(*mut u8, *mut c_void) -> ClientPoll;
-
-/// `Poll<Result<Client, E>>` in two registers: the variant, then the
-/// client's `Arc` or the error.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ClientPoll {
-   variant: usize,
-   value:   usize,
-}
-
-const CLIENT_OK: usize = 0;
-
 static RUNNER: OnceLock<RunnerFn> = OnceLock::new();
 static ORIG_GET: OnceLock<GetFn> = OnceLock::new();
-static ORIG_CLIENT_POLL: OnceLock<ClientPollFn> = OnceLock::new();
 /// The chat bar's client once it has drawn.
 static ON_SCREEN: AtomicUsize = AtomicUsize::new(0);
-/// Every client seen, oldest first, each holding one strong count. Every
-/// signed-in account has its own, and a login signed out stays here (nothing
-/// is ever freed), so who is signed in is read from [`held_by_discord`] and
-/// the newest login of an account wins.
+/// Clients the chat bar showed, oldest first, each holding one strong count.
+/// With [`crate::clients`], every signed-in account has its own, and a login
+/// signed out stays (nothing is ever freed), so who is signed in is read from
+/// [`held_by_discord`] and the newest login of an account wins.
 static KEPT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Each client's user, which never changes: a client is one account's login.
 static USERS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
@@ -150,37 +133,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          log::warn!("commands: no pending reply getter, the newest account's client runs them");
       },
    }
-   match crate::located::get("commands::client_new", || commands::client_new(ix)) {
-      // SAFETY: runs from `prepare` before Discord builds a client, and
-      // `client_poll_detour` has the poll's Rust-ABI signature.
-      Ok(poll) => {
-         if let Some(orig) = unsafe {
-            crate::hook::<ClientPollFn>(
-               image,
-               poll,
-               client_poll_detour as *const () as usize,
-               "commands: Client::new hook failed",
-            )
-         } {
-            let _ = ORIG_CLIENT_POLL.set(orig);
-         }
-      },
-      Err(err) => log::warn!("commands: {err}, the client comes from the chat bar"),
-   }
-}
-
-/// Keeps each client `Client::new` builds, so commands run from startup.
-unsafe fn client_poll_detour(future: *mut u8, cx: *mut c_void) -> ClientPoll {
-   let orig = *ORIG_CLIENT_POLL
-      .get()
-      .expect("the detour only runs once ORIG_CLIENT_POLL is set");
-   // SAFETY: forwards the poll's arguments.
-   let polled = unsafe { orig(future, cx) };
-   if polled.variant == CLIENT_OK && polled.value != 0 {
-      keep(polled.value);
-      log::info!("commands: a client is ready");
-   }
-   polled
 }
 
 /// Keeps `arc` alive with one strong count, the first time it is seen.
@@ -196,11 +148,23 @@ fn keep(arc: usize) {
    }
 }
 
+/// Every client seen, oldest first: those `Client::new` built
+/// ([`crate::clients`]), then any only the chat bar showed.
+fn all_clients() -> Vec<usize> {
+   let mut all = crate::clients::all();
+   for arc in KEPT.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+      if !all.contains(arc) {
+         all.push(*arc);
+      }
+   }
+   all
+}
+
 /// The client of the account in front: the one signed in as Desktop's main
 /// account, which follows account switches before any chat bar draws, else
 /// the chat bar's once it has drawn, else the newest.
 fn client() -> Option<usize> {
-   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   let kept = all_clients();
    let on_screen = ON_SCREEN.load(Ordering::Acquire);
    main_client(&kept)
       .or_else(|| (on_screen != 0).then_some(on_screen))
@@ -211,79 +175,6 @@ fn client() -> Option<usize> {
 /// and this build hands them to its command thread.
 pub fn in_runtime() -> bool {
    RUNNER.get().is_some()
-}
-
-/// Whose session a plugin's Discord request goes out with.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Front {
-   /// The user id of the account in front.
-   User(String),
-   /// No client has come up yet, so no account is in front.
-   NotReady,
-   /// The accounts can't be told apart, for this reason.
-   Unknown(&'static str),
-}
-
-/// The account in front, the one [`run`] runs commands as.
-pub fn front() -> Front {
-   if RUNNER.get().is_none() {
-      return Front::Unknown("the command runner is not located");
-   }
-   if ORIG_CLIENT_POLL.get().is_none() && ORIG_GET.get().is_none() {
-      return Front::Unknown("neither Client::new nor the chat bar's client is hooked");
-   }
-   let Some(arc) = client() else {
-      return Front::NotReady;
-   };
-   user_of(arc).map_or(
-      Front::Unknown("the client's get_state names no user"),
-      Front::User,
-   )
-}
-
-/// Whether Discord's clients are kept as they come up, so their own memory
-/// can say which credential each account signs in with.
-pub fn clients_kept() -> bool {
-   ORIG_CLIENT_POLL.get().is_some() || ORIG_GET.get().is_some()
-}
-
-/// How far into a client's `ArcInner` its session is looked for. 2.0.100825
-/// keeps it at 0x338 on Linux.
-const SESSION_SPAN: usize = 0x800;
-/// A longer string is no credential, which keeps a stray match from reading
-/// far.
-const MAX_CREDENTIAL: usize = 0x400;
-
-/// The credentials Discord's clients signed in as `user` hold right now, read
-/// from each client's own memory to be compared and dropped, never logged or
-/// kept.
-///
-/// A client keeps its credential as an `Arc<String>` directly followed by the
-/// user id it signs in as, so a slot counts only when that user id sits right
-/// after it. Nothing assumes where the pair sits, and a build that splits it
-/// pairs no credential, so plugin requests get no session rather than another
-/// account's.
-///
-/// Only the account's current login counts: its newest client Discord still
-/// holds, else (for the account in front, whose requests must keep working
-/// if Discord's own count can't be told) its newest client. A login signed
-/// out and replaced never lends its credential.
-pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
-   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
-   front_login(&kept, user).map_or_else(Vec::new, |arc| credentials_of_client(arc, user))
-}
-
-/// The credentials of `user`'s login that Discord still holds, and none when
-/// that account has none signed in: for acting as a chosen account, where a
-/// login signed out must never be used.
-pub fn signed_in_credentials_of(user: &str) -> Vec<Vec<u8>> {
-   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
-   signed_in_login(&kept, user).map_or_else(Vec::new, |arc| credentials_of_client(arc, user))
-}
-
-fn credentials_of_client(arc: usize, user: &str) -> Vec<Vec<u8>> {
-   user.parse::<u64>()
-      .map_or_else(|_| Vec::new(), |user| credentials_in(arc, user))
 }
 
 /// Whether Discord itself still holds the client `arc`: its strong count is
@@ -324,51 +215,6 @@ fn newest_of(
       .copied()
       .filter(|&arc| live(arc))
       .find(|&arc| user_of(arc).as_deref() == Some(user))
-}
-
-/// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds
-/// alive. Reads go through `read_memory`, so a field Discord swaps meanwhile
-/// fails the comparison instead of faulting.
-fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
-   let Some(client) = phoenix_hook::x86::read_memory(arc, SESSION_SPAN) else {
-      return Vec::new();
-   };
-   let words = client
-      .as_chunks::<8>()
-      .0
-      .iter()
-      .map(|word| u64::from_le_bytes(*word))
-      .collect::<Vec<_>>();
-   words
-      .windows(2)
-      .filter(|pair| pair[1] == user)
-      .filter_map(|pair| usize::try_from(pair[0]).ok())
-      .filter_map(shared_string)
-      .collect()
-}
-
-/// The bytes of the `String` in the `ArcInner` at `inner`: the strong and
-/// weak counts, then `cap`, `ptr` and `len`.
-fn shared_string(inner: usize) -> Option<Vec<u8>> {
-   if inner == 0 || !inner.is_multiple_of(8) {
-      return None;
-   }
-   let header = phoenix_hook::x86::read_memory(inner, 0x28).filter(|bytes| bytes.len() == 0x28)?;
-   let word = |at: usize| {
-      header[at..at + 8]
-         .try_into()
-         .map_or(0, usize::from_le_bytes)
-   };
-   let (strong, weak, cap, ptr, len) = (word(0), word(8), word(0x10), word(0x18), word(0x20));
-   let shaped = (1..=u32::MAX as usize).contains(&strong)
-      && (1..=u32::MAX as usize).contains(&weak)
-      && ptr != 0
-      && (1..=MAX_CREDENTIAL).contains(&len)
-      && len <= cap;
-   if !shaped {
-      return None;
-   }
-   phoenix_hook::x86::read_memory(ptr, len).filter(|bytes| bytes.len() == len)
 }
 
 /// The client in `kept` of Desktop's main account's current login: never one
@@ -430,13 +276,6 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
             // An account switch redraws the chat bar with the new account's
             // client, before that account sends anything.
             phoenix_runtime::account::nudge_now();
-         }
-         #[cfg(any(x86_desktop, target_os = "macos"))]
-         if let Some(entity) = crate::composer::active_view() {
-            crate::redraw::register(
-               crate::redraw::Target::Composer { client: arc, channel },
-               entity,
-            );
          }
       }
    }
@@ -515,7 +354,7 @@ pub fn run_as(user: &str, request: &str) -> Result<String, Error> {
    if let Some(asked) = crate::announced_stream::parse(request) {
       return asked.and_then(crate::announced_stream::set);
    }
-   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   let kept = all_clients();
    let arc = signed_in_login(&kept, user).ok_or(Error::NoAccount)?;
    let reply = run_on(arc, request, true)?;
    if let Some(channel) = reply_invalidation(request, &reply) {
@@ -524,12 +363,8 @@ pub fn run_as(user: &str, request: &str) -> Result<String, Error> {
    Ok(reply)
 }
 
-#[cfg(any(x86_desktop, target_os = "macos"))]
-fn invalidate_reply(client: usize, channel: u64) {
-   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Composer { client, channel }]);
-}
-
-#[cfg(not(any(x86_desktop, target_os = "macos")))]
+/// Redraws the chat bar after its reply changed. The windows redraw whole,
+/// as the chat bar registers no view of its own.
 fn invalidate_reply(_client: usize, _channel: u64) {
    crate::accessories::invalidate_discord_windows();
 }
@@ -954,20 +789,6 @@ mod tests {
 
    const REQUEST: &str =
       r#"{"type":"set_pending_reply","channel_id":"9007199254740993","reply":null}"#;
-
-   #[test]
-   fn a_credential_counts_only_beside_its_user_id() {
-      let credential = std::sync::Arc::new("a-1".to_owned());
-      let inner = std::sync::Arc::as_ptr(&credential) as usize - 0x10;
-      // A client's words: something else, the credential, then its user id.
-      let mut client = vec![0; SESSION_SPAN / 8];
-      client[..5].copy_from_slice(&[7, inner, 42, inner, 43]);
-      let arc = client.as_ptr() as usize;
-      assert_eq!(credentials_in(arc, 42), vec![b"a-1".to_vec()]);
-      assert_eq!(credentials_in(arc, 43), vec![b"a-1".to_vec()]);
-      assert_eq!(credentials_in(arc, 7), Vec::<Vec<u8>>::new());
-      assert_eq!(credentials_in(arc, 1), Vec::<Vec<u8>>::new());
-   }
 
    #[test]
    fn an_account_acts_only_through_its_newest_login_discord_holds() {

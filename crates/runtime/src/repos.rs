@@ -55,7 +55,7 @@ pub enum RepoError {
    /// URL.
    #[error("{0}")]
    Fetch(String),
-   #[error("{0} lists no plugins Sunbird can install")]
+   #[error("{0} lists no plugins HaloCord can install")]
    Empty(String),
    #[error("the runtime has not started")]
    NotStarted,
@@ -105,6 +105,8 @@ struct Entry {
    name:        String,
    #[serde(default)]
    title:       Option<String>,
+   #[serde(default)]
+   version:     Option<String>,
    #[serde(default)]
    description: String,
    #[serde(default)]
@@ -158,6 +160,7 @@ impl Entry {
       Ok(Listed {
          name: self.name,
          title: self.title.filter(|title| !title.trim().is_empty()),
+         version: self.version,
          description: self.description,
          source: self.source.filter(|source| !source.trim().is_empty()),
          developer: self.developer.filter(|developer| !developer.trim().is_empty()),
@@ -171,7 +174,7 @@ impl Entry {
 }
 
 /// Whether `name` is safe as a file stem under `plugins/`.
-fn plugin_name(name: &str) -> bool {
+pub(crate) fn plugin_name(name: &str) -> bool {
    (1..=64).contains(&name.len())
       && name
          .bytes()
@@ -685,6 +688,22 @@ pub(crate) fn updates(installed: &[(String, String)]) -> Vec<Newer> {
          if crate::code_crc(name).is_none_or(|running| running == crc) {
             continue;
          }
+         let listed = if bytes.starts_with(crate::WASM_MAGIC) {
+            crate::wasm::version_of(&bytes)
+         } else {
+            std::str::from_utf8(&bytes)
+               .ok()
+               .and_then(|source| crate::Header::from(source).version)
+         };
+         let running = crate::plugins()
+            .into_iter()
+            .find(|plugin| plugin.name == name)
+            .and_then(|plugin| plugin.header.version);
+         if let (Some(listed), Some(running)) = (listed, running)
+            && crate::update::newer_version(&listed, &running) == Some(false)
+         {
+            continue;
+         }
          newer.push(Newer {
             name: name.to_owned(),
             download: Download {
@@ -737,8 +756,8 @@ mod tests {
    #[test]
    fn reads_site_and_release_indexes() {
       let site = br#"[
-         {"name": "translate", "title": "Translate", "description": "Translates",
-          "source": "Vencord", "developer": "Vendicated", "warning": ""},
+           {"name": "translate", "title": "Translate", "description": "Translates",
+            "source": "Vencord", "developer": "Vendicated", "warning": "", "version": "1.2.3"},
          {"name": "shader", "description": "Shades", "format": "wasm",
           "platform": ["linux-x86_64"]}
       ]"#;
@@ -748,6 +767,8 @@ mod tests {
       assert_eq!(listed[0].source.as_deref(), Some("Vencord"));
       assert_eq!(listed[0].developer.as_deref(), Some("Vendicated"));
       assert_eq!(listed[1].title, None);
+      assert_eq!(listed[0].version.as_deref(), Some("1.2.3"));
+      assert_eq!(listed[1].version, None);
       assert_eq!(listed[0].warning, None);
       assert_eq!(listed[0].repo.as_deref(), Some(INDEX));
       assert_eq!(

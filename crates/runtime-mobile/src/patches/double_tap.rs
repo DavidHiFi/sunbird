@@ -68,6 +68,7 @@ pub fn set(on: bool) {
       Vec::new(),
       vec!["rowDoubleTap".to_owned()],
       false,
+      false,
       None,
    );
    *LIST_PATCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(patch);
@@ -96,6 +97,7 @@ pub fn tapped(node: i32, event: Key, payload: &Value, message: &str) -> bool {
       ],
       Vec::new(),
       true,
+      false,
       Some(WINDOW),
    );
    events::dispatch_event(node, prop!("rowLongPress").key(), payload)

@@ -2,13 +2,11 @@
 
 use std::{
    ffi::c_void,
-   ptr,
+   mem,
    sync::{
+      Mutex,
       OnceLock,
-      atomic::{
-         AtomicPtr,
-         Ordering,
-      },
+      PoisonError,
    },
 };
 
@@ -23,10 +21,10 @@ type DropEvent = unsafe fn(*mut u8);
 static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
 static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
 static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
-static AFTER: AtomicPtr<[u8; 1]> = AtomicPtr::new(ptr::null_mut());
+static AFTER: Mutex<&[&[u8; 1]]> = Mutex::new(&[]);
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match phoenix_sigs::locate::gpui::keystroke_dispatch(ix) {
+   let found = match crate::located::KEYSTROKE_DISPATCH.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("gpui shortcuts: {err}");
@@ -99,16 +97,27 @@ fn alt_gr() -> bool {
    false
 }
 
-/// Presses `key` as [`press`] does once the input GPUI is dispatching now
-/// returns. A key-down inside a mouse listener redraws a dirty window while
+/// Presses `keys` in turn as [`press`] does once the input GPUI is dispatching
+/// now returns. A key-down inside a mouse listener redraws a dirty window while
 /// GPUI holds that frame's mouse listeners, and the redraw panics.
-pub fn press_after_input(key: &'static [u8; 1]) {
-   AFTER.store(ptr::from_ref(key).cast_mut(), Ordering::Relaxed);
+pub fn press_after_input(keys: &'static [&'static [u8; 1]]) {
+   *AFTER.lock().unwrap_or_else(PoisonError::into_inner) = keys;
 }
 
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
+   let mut copy = false;
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   // SAFETY: the event this call owns.
+   let lens = unsafe { crate::elements::lens::input(event) };
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if matches!(lens, crate::elements::lens::Input::Drop) {
+      // SAFETY: this call takes ownership of the same input the original would
+      // drop.
+      unsafe { (DROP_EVENT.wait())(event) };
+      return (false, true);
+   }
    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
@@ -135,6 +144,14 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       // SAFETY: the key string owns len live bytes until the event is dropped.
       let enter =
          len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter";
+      // SAFETY: as above.
+      copy = ctrl
+         && alt == 0
+         && shift == 0
+         && !extra_modifier
+         && len == 1
+         && !ptr.is_null()
+         && unsafe { ptr.read() } == b'c';
       if bare && enter && crate::modal::submit_on_enter(app) {
          // SAFETY: this call takes ownership of the same input the original would drop.
          unsafe { (DROP_EVENT.wait())(event) };
@@ -174,14 +191,20 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       }
    }
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
-   let result = unsafe { original(window, event, app) };
-   let after = AFTER.swap(ptr::null_mut(), Ordering::Relaxed);
-   // SAFETY: `after` came from a `&'static` key, and this dispatcher's
-   // window and app stay live until it returns.
-   unsafe {
-      if let Some(key) = after.as_ref() {
-         press(window, app, key);
-      }
+   let mut result = unsafe { original(window, event, app) };
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if let crate::elements::lens::Input::PutBack(at) = lens {
+      // SAFETY: the dispatcher's window stays live until it returns.
+      unsafe { crate::elements::lens::put_back(window, at) };
+   }
+   // SAFETY: this dispatcher's app stays live until it returns.
+   if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
+      result.1 = true;
+   }
+   let after = mem::take(&mut *AFTER.lock().unwrap_or_else(PoisonError::into_inner));
+   for key in after {
+      // SAFETY: this dispatcher's window and app stay live until it returns.
+      unsafe { press(window, app, key) };
    }
    result
 }

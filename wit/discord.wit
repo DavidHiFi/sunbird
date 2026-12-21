@@ -55,8 +55,8 @@ interface discord {
       endpoint: endpoint,
    }
 
-   /// Dropping it stops the calls. No interceptor sees `/auth/*` or `/oauth2/*`, whose bodies carry
-   /// passwords, MFA codes and tokens.
+   /// Dropping it stops the calls. No interceptor sees requests or replies that carry passwords,
+   /// MFA codes or login tokens, like `/auth/*`, `/mfa/*` and a password change.
    resource interceptor;
 
    get: async func(path: string) -> result<response, request-error>;
@@ -83,6 +83,33 @@ interface discord {
 
    /// Sees the client's own requests and their responses without changing them.
    observe: func(tag: u32, route: route) -> interceptor;
+
+   /// What a Go Live share captures and whether it shares sound.
+   record share {
+      /// A `screen-handle:`, `window:` or `camera:` id.
+      source: string,
+      sound: bool,
+   }
+
+   /// A source Go Live can share, by the id `discord-write.share-screen` takes.
+   record share-source {
+      id: string,
+      name: string,
+   }
+
+   record go-live-sources {
+      /// The displays, in the order Discord's Go Live window lists them.
+      screens: list<share-source>,
+      cameras: list<share-source>,
+      /// The window in front, unless it is Discord's. Discord captures a game's window as a game.
+      front-window: option<share-source>,
+   }
+
+   /// What Go Live can share. Windows only.
+   share-sources: async func() -> result<go-live-sources, string>;
+   /// What the account's last Go Live start shared, from any path (a plugin, Discord's own picker
+   /// or Change Stream), which is the running stream's while one runs. Windows x86-64 only.
+   last-share: func() -> option<share>;
 }
 
 interface discord-handler {
@@ -98,6 +125,7 @@ interface discord-write {
    use discord.{interceptor, request-error, response, route};
 
    enum write-method { post, put, patch, delete }
+   enum voice-action { toggle-mute, toggle-deafen, leave }
 
    record write {
       method: write-method,
@@ -121,15 +149,39 @@ interface discord-write {
    /// `files[0]`, `files[1]` and on. At most 10 uploads and 256 MiB in all; a bad
    /// name or type is `bad-path`.
    send-multipart: async func(request: write, files: list<upload>) -> result<response, request-error>;
-   /// Runs one of the client's own named commands, like `list_guilds`, with a JSON object of
-   /// arguments, and returns its JSON result. Desktop only. Many act as the account.
-   command: async func(name: string, args: string) -> result<string, string>;
    /// `send` as the signed-in account `account` (a user id) instead of the one in front, and
    /// never as another: `no-session-yet` when that account isn't signed in here. Desktop only.
    send-as: async func(account: snowflake, request: write) -> result<response, request-error>;
    /// `command` on the client of the signed-in account `account`, and never another's. Desktop
    /// only.
    command-as: async func(account: snowflake, name: string, args: string) -> result<string, string>;
+   /// Always an error: Discord 2.0.101321 removed the client's named commands. Kept so plugins
+   /// built with it still load.
+   command: async func(name: string, args: string) -> result<string, string>;
+   /// Marks each server in `guilds` read through the server menu's own Mark As Read. Desktop
+   /// only.
+   mark-read: async func(guilds: list<snowflake>) -> result<_, string>;
+   /// Changes whether Discord shares the games the account plays, through Discord's own user
+   /// settings update. Desktop only.
+   set-game-activity: async func(shown: bool) -> result<_, string>;
+   /// Turns the account's switch `key` on or off through Discord's own user settings update, as
+   /// its own toggles do. `key` is the switch's dotted name in Discord's settings, like
+   /// `status.show_current_game`, which the SDK's `AccountSwitch` names. Names stay strings so a
+   /// new one never changes this interface, and one the running build refuses is an error.
+   /// Desktop only.
+   set-account-switch: async func(key: string, on: bool) -> result<_, string>;
+   /// Toggles mute or deafen, or leaves the voice channel, the way Discord's own buttons do.
+   /// Desktop only.
+   voice: async func(action: voice-action) -> result<_, string>;
+   /// Starts Go Live on `source`, an id `discord.share-sources` lists, or switches the running
+   /// stream to it, the way the Go Live window's source tiles do. `sound` turns the share's sound
+   /// on or off (Windows x86-64 only), and without it Discord uses its saved Go Live setting.
+   /// Discord says itself why a start fails, as outside a voice call. Desktop only.
+   share-screen: async func(source: string, sound: option<bool>) -> result<_, string>;
+   /// Stops stream `key` the way its tile's stop does: the account's own Go Live, keyed
+   /// `guild:<guild>:<channel>:<user>` or `call:<channel>:<user>` in a DM call, or one it watches.
+   /// Desktop only.
+   stop-stream: async func(key: string) -> result<_, string>;
    /// Opens Discord's own authorize screen for OAuth2 application `client-id` and returns the
    /// redirect URL (`redirect-uri?code=...`) once the user approves, within 10 minutes. The URL
    /// holds a credential.

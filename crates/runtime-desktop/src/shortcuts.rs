@@ -18,6 +18,21 @@ static KEYS: Mutex<Vec<(Shortcut, usize)>> = Mutex::new(Vec::new());
 static WORKER: OnceLock<mpsc::Sender<Shortcut>> = OnceLock::new();
 /// The wasm plugins' shortcuts by their ids.
 static WASM: Mutex<Vec<(u64, Shortcut)>> = Mutex::new(Vec::new());
+/// Takes the next shortcut pressed instead of its handlers while a settings
+/// page records one, and says whether it did.
+type Recorder = Box<dyn FnOnce(&Shortcut) -> bool + Send>;
+static RECORDING: Mutex<Option<Recorder>> = Mutex::new(None);
+
+/// Hands the next key pressed with Ctrl or Alt to `then` instead of its
+/// handlers, unless `then` declines it.
+pub fn record(then: impl FnOnce(&Shortcut) -> bool + Send + 'static) {
+   *RECORDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(then));
+}
+
+/// Stops a [`record`] that has caught no key yet.
+pub fn stop_recording() {
+   RECORDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+}
 
 /// Holds `shortcut` for wasm shortcut `id`.
 pub fn hold_wasm(id: u64, shortcut: Shortcut) {
@@ -100,6 +115,22 @@ pub struct Modifiers {
 
 /// Matches GPUI's key name without allocating or waiting for a plugin.
 pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
+   // A modifier pressed alone comes as a key of its own name.
+   const MODIFIERS: [&str; 7] = ["control", "shift", "alt", "platform", "cmd", "super", "fn"];
+   if !held && !MODIFIERS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+      let recording = RECORDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+      if let Some(then) = recording {
+         let pressed = Shortcut {
+            key:   key.to_ascii_lowercase().into(),
+            ctrl:  mods.ctrl,
+            shift: mods.shift,
+            alt:   mods.alt,
+         };
+         if then(&pressed) {
+            return true;
+         }
+      }
+   }
    let shortcut = KEYS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -140,6 +171,274 @@ fn worker() -> &'static mpsc::Sender<Shortcut> {
    })
 }
 
+/// Plugin shortcuts that fire in any app, and a recording in progress, on a
+/// keyboard hook that stays set only while either is.
+#[cfg(windows)]
+pub mod global {
+   use std::{
+      sync::{
+         Mutex,
+         MutexGuard,
+         PoisonError,
+         atomic::{
+            AtomicU64,
+            Ordering,
+         },
+         mpsc,
+      },
+      time::{
+         Duration,
+         Instant,
+      },
+   };
+
+   use phoenix_runtime::ShortcutSpec as Shortcut;
+   use phoenix_ui_desktop::global_keys::{
+      self,
+      Press,
+      Unhooked,
+   };
+
+   /// Who a press goes to: a wasm shortcut or a `phoenix.ui.addGlobalShortcut`
+   /// handler, by id.
+   #[derive(Clone, Copy, PartialEq, Eq)]
+   pub enum Holder {
+      Wasm(u64),
+      Js(u64),
+   }
+
+   static HELD: Mutex<Vec<(Holder, Shortcut)>> = Mutex::new(Vec::new());
+   static GESTURE: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+
+   // A settings press can authorize one recording, never an unattended loop.
+   pub fn allow_recording(page: u64) {
+      *lock(&GESTURE) = Some((page, Instant::now()));
+   }
+
+   static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
+   static WORKER: Mutex<Option<mpsc::SyncSender<Vec<Holder>>>> = Mutex::new(None);
+   /// Presses waiting on a busy worker. Later ones are dropped rather than
+   /// run long after the user moved on.
+   const QUEUED: usize = 8;
+
+   struct Recording {
+      id:       u64,
+      /// The plugin that started it, whose unload ends it.
+      owner:    String,
+      page:     u64,
+      /// When it stops taking keys, checked by the hook itself so a key
+      /// pressed after its wait timed out reaches the app.
+      deadline: Instant,
+      sender:   mpsc::Sender<Option<Shortcut>>,
+   }
+
+   /// Why a recording can't start.
+   pub enum Unarmed {
+      /// The plugin's own settings page isn't on screen, so the user isn't the
+      /// one asking for the key.
+      PageClosed,
+      Unhooked,
+   }
+
+   const PAGE_CHECK: Duration = Duration::from_millis(200);
+
+   /// Why a shortcut can't be held.
+   pub enum Refused {
+      /// No key press is ever named so.
+      UnknownKey,
+      Unhooked,
+   }
+
+   fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+      mutex.lock().unwrap_or_else(PoisonError::into_inner)
+   }
+
+   pub fn hold(holder: Holder, shortcut: Shortcut) -> Result<(), Refused> {
+      if !global_keys::is_key_name(&shortcut.key) {
+         return Err(Refused::UnknownKey);
+      }
+      lock(&HELD).push((holder, shortcut));
+      watch().map_err(|Unhooked| {
+         release(holder);
+         Refused::Unhooked
+      })
+   }
+
+   pub fn release(holder: Holder) {
+      lock(&HELD).retain(|(held, _)| *held != holder);
+      // Taking the hook down can't fail.
+      let _ = watch();
+   }
+
+   /// A recording [`arm`] started, which [`Armed::wait`] waits on. Dropping
+   /// it ends the recording.
+   pub struct Armed {
+      id:       u64,
+      page:     u64,
+      deadline: Instant,
+      receiver: mpsc::Receiver<Option<Shortcut>>,
+   }
+
+   /// Consume one recent settings gesture on this exact page.
+   pub fn arm(owner: &str, timeout: Duration) -> Result<Armed, Unarmed> {
+      static NEXT: AtomicU64 = AtomicU64::new(0);
+      let page = crate::gpui::plugin_page::visible_page(owner).ok_or(Unarmed::PageClosed)?;
+      if lock(&GESTURE)
+         .take_if(|(id, at)| *id == page && at.elapsed() < Duration::from_secs(5))
+         .is_none()
+      {
+         return Err(Unarmed::PageClosed);
+      }
+      let id = NEXT.fetch_add(1, Ordering::Relaxed);
+      let deadline = Instant::now() + timeout;
+      let (sender, receiver) = mpsc::channel();
+      *lock(&RECORDING) = Some(Recording {
+         id,
+         owner: owner.to_owned(),
+         page,
+         deadline,
+         sender,
+      });
+      let armed = Armed {
+         id,
+         page,
+         deadline,
+         receiver,
+      };
+      // Dropping `armed` ends the recording.
+      watch()
+         .map(|()| armed)
+         .map_err(|Unhooked| Unarmed::Unhooked)
+   }
+
+   impl Armed {
+      pub fn wait(self) -> Option<Shortcut> {
+         loop {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            match self.receiver.recv_timeout(left.min(PAGE_CHECK)) {
+               Ok(recorded) => return recorded,
+               Err(mpsc::RecvTimeoutError::Disconnected) => break,
+               Err(mpsc::RecvTimeoutError::Timeout) => {},
+            }
+            if left <= PAGE_CHECK || !crate::modal::page_open(self.page) {
+               break;
+            }
+         }
+         // The hook sends while it holds the recording, so once `end` has it,
+         // a key the hook took at the deadline is queued.
+         end(self.id);
+         self.receiver.try_recv().ok().flatten()
+      }
+   }
+
+   impl Drop for Armed {
+      fn drop(&mut self) {
+         end(self.id);
+      }
+   }
+
+   fn end(id: u64) {
+      cancel_if(|recording| recording.id == id);
+   }
+
+   pub fn cancel(owner: &str) {
+      cancel_if(|recording| recording.owner == owner);
+   }
+
+   fn cancel_if(matches: impl FnOnce(&Recording) -> bool) {
+      let mut slot = lock(&RECORDING);
+      if slot.as_ref().is_some_and(matches) {
+         *slot = None;
+      }
+      drop(slot);
+      let _ = watch();
+   }
+
+   fn watch() -> Result<(), Unhooked> {
+      // Two threads deciding at once could set the hook from a stale view.
+      static DECIDING: Mutex<()> = Mutex::new(());
+      let _deciding = lock(&DECIDING);
+      global_keys::set_handler(pressed);
+      let on = !lock(&HELD).is_empty() || lock(&RECORDING).is_some();
+      global_keys::watch(on)
+   }
+
+   /// Runs on the hook's thread for every key press, so it only matches and
+   /// hands the ids to a worker.
+   fn pressed(press: &Press) -> bool {
+      let shortcut = Shortcut {
+         key:   press.key.as_str().into(),
+         ctrl:  press.ctrl,
+         shift: press.shift,
+         alt:   press.alt,
+      };
+      {
+         let mut slot = lock(&RECORDING);
+         let live = slot.as_ref().is_some_and(|recording| {
+            Instant::now() < recording.deadline && crate::modal::page_open(recording.page)
+         });
+         if live && let Some(recording) = slot.take() {
+            let cancel =
+               &*shortcut.key == "escape" && !shortcut.ctrl && !shortcut.shift && !shortcut.alt;
+            // Sent before the lock is let go, so a wait that just timed out
+            // still gets the key it takes from the app.
+            if recording
+               .sender
+               .send((!cancel).then_some(shortcut.clone()))
+               .is_ok()
+            {
+               return true;
+            }
+         }
+      }
+      let holders = lock(&HELD)
+         .iter()
+         .filter(|(_, held)| *held == shortcut)
+         .map(|(holder, _)| *holder)
+         .collect::<Vec<_>>();
+      if !holders.is_empty() {
+         dispatch(holders);
+      }
+      false
+   }
+
+   fn dispatch(holders: Vec<Holder>) {
+      let mut worker = lock(&WORKER);
+      if worker.is_none() {
+         let (tx, rx) = mpsc::sync_channel::<Vec<Holder>>(QUEUED);
+         let spawned = std::thread::Builder::new()
+            .name("sunbird-global-shortcuts".to_owned())
+            .spawn(move || {
+               while let Ok(holders) = rx.recv() {
+                  for holder in holders {
+                     match holder {
+                        Holder::Wasm(id) => phoenix_runtime::wasm_button_pressed(id),
+                        Holder::Js(id) => {
+                           if let Some(engine) = phoenix_runtime::engine() {
+                              crate::js::ui::run_global_shortcut(&engine, id);
+                           }
+                        },
+                     }
+                  }
+               }
+            });
+         match spawned {
+            Ok(_) => *worker = Some(tx),
+            Err(err) => {
+               log::warn!("global shortcuts: no worker thread: {err}");
+               return;
+            },
+         }
+      }
+      // The hook can't wait on a full queue, since Windows waits on the hook.
+      if let Some(tx) = worker.as_ref()
+         && let Err(mpsc::TrySendError::Full(_)) = tx.try_send(holders)
+      {
+         log::warn!("global shortcuts: busy, a press was dropped");
+      }
+   }
+}
+
 /// Linux GPUI reads keys from libwayland-client and libxcb, both shared
 /// libraries, so their event paths are hooked there and need no locator.
 /// Keys are matched by evdev code, the physical key, as `X11` key codes are
@@ -163,6 +462,7 @@ pub mod linux {
          OnceLock,
          PoisonError,
          atomic::{
+            AtomicBool,
             AtomicPtr,
             AtomicU32,
             Ordering,
@@ -211,21 +511,23 @@ pub mod linux {
 
    /// Hooks both libraries before GPUI connects, loading libwayland-client
    /// early when it is installed. libxkbcommon-x11, which Discord links,
-   /// always loads libxcb.
-   pub fn install() {
+   /// always loads libxcb. Whether any hook landed, since each one hears the
+   /// pointer as well as the keys.
+   pub fn install() -> bool {
+      let mut hooked = false;
       if let Some(xcb) = open(c"libxcb.so.1") {
-         attach(xcb, c"xcb_poll_for_event", poll_detour as *const (), &POLL);
-         attach(xcb, c"xcb_wait_for_event", wait_detour as *const (), &WAIT);
+         hooked |= attach(xcb, c"xcb_poll_for_event", poll_detour as *const (), &POLL);
+         hooked |= attach(xcb, c"xcb_wait_for_event", wait_detour as *const (), &WAIT);
       }
       let Some(wayland) = open(c"libwayland-client.so.0") else {
          log::info!("shortcuts: no libwayland-client, X11 keys only");
-         return;
+         return hooked;
       };
       // SAFETY: a live handle and a NUL-terminated name.
       let get_class = unsafe { libc::dlsym(wayland, c"wl_proxy_get_class".as_ptr()) };
       if get_class.is_null() {
          log::warn!("shortcuts: libwayland-client has no wl_proxy_get_class");
-         return;
+         return hooked;
       }
       // SAFETY: `wl_proxy_get_class` has this signature.
       let _ = GET_CLASS.set(unsafe { std::mem::transmute::<*mut c_void, GetClass>(get_class) });
@@ -234,7 +536,7 @@ pub mod linux {
          c"wl_proxy_add_dispatcher",
          add_dispatcher_detour as *const (),
          &ADD_DISPATCHER,
-      );
+      ) || hooked
    }
 
    fn open(name: &CStr) -> Option<*mut c_void> {
@@ -243,18 +545,45 @@ pub mod linux {
       (!lib.is_null()).then_some(lib)
    }
 
-   fn attach(lib: *mut c_void, name: &CStr, detour: *const (), slot: &'static AtomicPtr<c_void>) {
+   fn attach(
+      lib: *mut c_void,
+      name: &CStr,
+      detour: *const (),
+      slot: &'static AtomicPtr<c_void>,
+   ) -> bool {
       // SAFETY: a live handle and a NUL-terminated name.
       let target = NonNull::new(unsafe { libc::dlsym(lib, name.as_ptr()) });
       let (Some(target), Some(detour)) = (target, NonNull::new(detour.cast_mut().cast())) else {
          log::warn!("shortcuts: {} not found", name.to_string_lossy());
-         return;
+         return false;
       };
       // SAFETY: each detour has its target's C signature and reads the
       // original from `slot`, which sunhook fills before the jump.
       match unsafe { Inline::attach_into(target, detour, slot) } {
-         Ok(_) => log::info!("shortcuts: hooked {}", name.to_string_lossy()),
-         Err(err) => log::warn!("shortcuts: {}: {err}", name.to_string_lossy()),
+         Ok(_) => {
+            log::info!("shortcuts: hooked {}", name.to_string_lossy());
+            true
+         },
+         Err(err) => {
+            log::warn!("shortcuts: {}: {err}", name.to_string_lossy());
+            false
+         },
+      }
+   }
+
+   const BACKSPACE: u32 = 14;
+
+   /// Whether Backspace is down, which no modifier mask carries.
+   static BACKSPACE_DOWN: AtomicBool = AtomicBool::new(false);
+
+   /// The keys held down in Discord's window, as its key events left them.
+   pub fn held() -> phoenix_runtime::HeldKeys {
+      let state = MODIFIERS.load(Ordering::Relaxed);
+      phoenix_runtime::HeldKeys {
+         backspace: BACKSPACE_DOWN.load(Ordering::Relaxed),
+         shift:     state & SHIFT != 0,
+         ctrl:      state & CONTROL != 0,
+         alt:       state & ALT != 0,
       }
    }
 
@@ -268,6 +597,9 @@ pub mod linux {
          (44, b"ZXCVBNM"),
       ];
 
+      if code == BACKSPACE {
+         BACKSPACE_DOWN.store(pressed, Ordering::Relaxed);
+      }
       if !pressed {
          return HELD
             .compare_exchange(code, 0, Ordering::Relaxed, Ordering::Relaxed)
@@ -310,6 +642,7 @@ pub mod linux {
    fn next_event(connection: *mut c_void, slot: &AtomicPtr<c_void>) -> *mut u8 {
       const KEY_PRESS: u8 = 2;
       const KEY_RELEASE: u8 = 3;
+      const FOCUS_OUT: u8 = 10;
       const EVDEV: u32 = 8;
 
       // SAFETY: sunhook filled `slot` with the original before hooking.
@@ -330,6 +663,10 @@ pub mod linux {
                u32::from(event.add(28).cast::<u16>().read_unaligned()),
             )
          };
+         // Keys released in another window never reach this one.
+         if kind == FOCUS_OUT {
+            BACKSPACE_DOWN.store(false, Ordering::Relaxed);
+         }
          let key = matches!(kind, KEY_PRESS | KEY_RELEASE)
             && filter(code.wrapping_sub(EVDEV), kind == KEY_PRESS, state);
          // X11 button, motion and crossing events carry the same modifier
@@ -412,8 +749,10 @@ pub mod linux {
          MODIFIERS_EVENT => MODIFIERS.store(word(1) | word(2), Ordering::Relaxed),
          // SAFETY: `enter(serial, surface, keys)`, whose surface is a word.
          ENTER => input::keyboard_focus(usize::try_from(unsafe { args.add(1).read() }).ok()),
+         // Keys released in another window never reach this one.
          LEAVE => {
             MODIFIERS.store(0, Ordering::Relaxed);
+            BACKSPACE_DOWN.store(false, Ordering::Relaxed);
             input::keyboard_focus(None);
          },
          KEY if filter(word(2), word(3) != 0, MODIFIERS.load(Ordering::Relaxed)) => {
@@ -448,15 +787,33 @@ pub mod linux {
       })
    }
 
+   /// The pointer now, for `phoenix_ui_desktop`'s drags, in the points GPUI
+   /// lays out in: a Wayland surface reports its coordinates in points
+   /// already, and an X11 window in device pixels, which are the same where X
+   /// is unscaled.
+   ///
+   /// Unscaled on purpose, unlike [`query_window_input`], which multiplies by
+   /// the surface scale for the physical pixels a plugin asks in.
+   pub fn pointer_now() -> Option<phoenix_ui_desktop::Pointer> {
+      let ([x, y], down) = input::pointer_now()?;
+      Some(phoenix_ui_desktop::Pointer {
+         x,
+         y,
+         primary_down: down,
+      })
+   }
+
    /// Tracks pointer, focus and buffer scale across Discord's Linux windows
    /// from the Wayland and XCB hooks above.
    mod input {
       use super::{
          CStr,
          Dispatcher,
+         MODIFIERS,
          Mutex,
          MutexGuard,
          OnceLock,
+         Ordering,
          PoisonError,
          c_int,
          c_void,
@@ -545,6 +902,15 @@ pub mod linux {
             focused: !state.focus_seen || state.focus == Some(window),
             scale,
          }
+      }
+
+      /// The last position reported for the window the pointer is over, with
+      /// the left button, unscaled.
+      pub fn pointer_now() -> Option<([f32; 2], bool)> {
+         let state = state();
+         let over = state.over?;
+         let at = state.places.iter().find(|(known, _)| *known == over)?.1;
+         Some((at, state.down))
       }
 
       pub fn keyboard_focus(surface: Option<usize>) {
@@ -690,6 +1056,7 @@ pub mod linux {
          const FOCUS_IN: u8 = 9;
          const FOCUS_OUT: u8 = 10;
          const GENERIC: u8 = 35;
+         const XI_DEVICE_WORDS: u32 = 12;
          const LEFT: u32 = 1;
          const NOTIFY_POINTER: u8 = 5;
 
@@ -713,6 +1080,14 @@ pub mod linux {
                let Ok(ty @ BUTTON_PRESS..=FOCUS_OUT) = u8::try_from(ty) else {
                   return;
                };
+               if ty <= MOTION {
+                  // XI2 device events have a longer tail than crossing events.
+                  // XCB inserts full_sequence before it, shifting mods.effective to 76.
+                  if read_u32(4) < XI_DEVICE_WORDS {
+                     return;
+                  }
+                  MODIFIERS.store(read_u32(76), Ordering::Relaxed);
+               }
                let x = i16::try_from(read_u32(44).cast_signed() >> 16).map_or(0.0, f32::from);
                let y = i16::try_from(read_u32(48).cast_signed() >> 16).map_or(0.0, f32::from);
                let detail = if matches!(ty, FOCUS_IN | FOCUS_OUT) {
@@ -748,6 +1123,29 @@ pub mod linux {
             },
             _ => {},
          }
+      }
+   }
+
+   #[test]
+   fn xi2_pointer_events_update_modifiers_only_with_a_complete_device_event() {
+      let mut event = [0_u8; 84];
+      event[0] = 35;
+      event[16..20].copy_from_slice(&1_u32.to_ne_bytes());
+      for (kind, words, mask, expected) in [
+         (4_u16, 12_u32, CONTROL, (true, false)),
+         (6, 11, 0, (true, false)),
+         (6, 12, CONTROL | SHIFT, (true, true)),
+         (5, 12, SHIFT, (false, true)),
+         (4, 12, 0, (false, false)),
+         (5, 12, 0, (false, false)),
+      ] {
+         event[4..8].copy_from_slice(&words.to_ne_bytes());
+         event[8..10].copy_from_slice(&kind.to_ne_bytes());
+         event[76..80].copy_from_slice(&mask.to_ne_bytes());
+         // SAFETY: the buffer holds the 36-byte XCB header and up to 12 more words.
+         unsafe { input::x11_event(event.as_ptr()) };
+         let held = tap_modifiers();
+         assert_eq!((held.ctrl, held.shift), expected);
       }
    }
 }

@@ -65,6 +65,27 @@ pub fn stream_quality(ix: &Index<'_>) -> Found<StreamQuality> {
    })
 }
 
+/// Whether `func` holds the 10 MiB and 1 GiB upload limits, itself or in
+/// a small callee as macOS x86-64 2.0.101557 does.
+fn holds_limits(ix: &Index<'_>, func: Func<'_>) -> bool {
+   const LIMITS: [u64; 2] = [0x00A0_0000, 0x4000_0000];
+   const SMALL: usize = 0x80;
+   let callees = func
+      .calls()
+      .into_iter()
+      .filter_map(|callee| ix.func(callee).ok())
+      .filter(|callee| callee.size() <= SMALL);
+   let steps = std::iter::once(func)
+      .chain(callees)
+      .flat_map(|func| func.steps())
+      .collect::<Vec<_>>();
+   LIMITS.iter().all(|&imm| {
+      steps
+         .iter()
+         .any(|step| matches!(step.op, Op::Imm { value, .. } if value == imm))
+   })
+}
+
 fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
    let steps = func.steps();
    imms.iter().all(|&imm| {
@@ -194,7 +215,7 @@ fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
       .flat_map(|func| func.calls())
       .filter(|&at| {
          ix.func(at)
-            .is_ok_and(|func| has_imms(func, &[0x00A0_0000, 0x4000_0000]))
+            .is_ok_and(|func| holds_limits(ix, func))
       })
       .collect();
    let mut ranked = builders
@@ -247,7 +268,9 @@ fn perk_offsets(ix: &Index<'_>, func: Func<'_>) -> Option<(u8, u8)> {
 }
 
 /// The function that copies the picked stream source out of the client
-/// state when a stream starts: the only caller of the apply function that
+/// state when a stream starts.
+///
+/// It is the only caller of the apply function that
 /// writes the applied source markers (the channel at state `+0x65d0`, its
 /// kind byte at `+0x65d8`). The apply function is the one naming the source
 /// kinds in one string blob (`camera`, `prepicked`, ...). The pick function
@@ -283,7 +306,9 @@ pub fn pick_apply(ix: &Index<'_>) -> Found<usize> {
 }
 
 /// Discord's Go Live start function, the one that logs "go live: preset
-/// allowed". Its third argument is the source id `String` it captures
+/// allowed".
+///
+/// Its third argument is the source id `String` it captures
 /// (`screen-handle:<monitor>`, ...); it writes what it shared back into the
 /// client state's pick at `+0x1fb8` afterwards, so a source written into the
 /// pick before the start is overwritten. A plugin choosing a screen puts it

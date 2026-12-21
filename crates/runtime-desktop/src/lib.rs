@@ -18,11 +18,13 @@ mod capture;
 mod channel_gate;
 mod channels;
 #[cfg(windows)]
-#[cfg(windows)]
 mod channel_hold;
+#[cfg(windows)]
 mod channel_sidebar_rows;
 mod client_commands;
 mod video_source;
+mod clients;
+mod codecs;
 mod commands;
 mod completions;
 mod composer;
@@ -31,18 +33,31 @@ mod context_menu;
 mod counts;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod ctrl_enter;
+mod custom_sounds;
+mod delete_confirm;
 mod discord;
 mod discord_pins;
 #[cfg(any(windows, target_os = "linux"))] mod discord_prompt;
+mod discord_text;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
+mod dm_list;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "../../inject/src/distro.rs"]
+mod distro;
 mod edge_scroll;
+mod elements;
 mod double_click;
+mod edits;
 mod emoji;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
+mod floating_panels;
+mod folder_column;
 mod folder_icons;
+mod folder_toggle;
+#[cfg(x86_desktop)] mod folds;
 mod forward;
 mod frames;
 mod gateway_send;
@@ -51,6 +66,8 @@ mod gif_menu;
 mod gif_paste;
 mod gif_picker;
 mod gpui;
+#[cfg(any(x86_desktop, target_os = "macos"))]
+mod gpui_actions;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_shortcuts;
 mod gpui_font;
@@ -64,6 +81,7 @@ mod here_guild;
 mod hidden_video;
 mod holds;
 mod icons;
+mod idle_timeout;
 mod js;
 #[cfg(target_os = "macos")]
 mod krisp;
@@ -75,9 +93,9 @@ mod linux_calls;
 mod advanced_permissions;
 #[cfg(all(windows, x86_desktop))]
 mod upload_button;
-#[cfg(all(windows, x86_desktop))]
 #[cfg(x86_desktop)]
 mod rail_height;
+#[cfg(all(windows, x86_desktop))]
 mod role_click;
 #[cfg(all(windows, x86_desktop))]
 mod gif_favorites;
@@ -97,8 +115,8 @@ mod managed;
 mod markup;
 mod members;
 mod message;
-#[cfg(x86_desktop)]
-mod message_fade;
+#[cfg(x86_desktop)] mod message_fade;
+#[cfg(x86_desktop)] mod message_toolbar;
 mod modal;
 #[cfg(all(windows, x86_desktop))]
 mod mosaic;
@@ -114,10 +132,14 @@ mod panel_footer;
 mod panel_fit;
 mod panel_menu;
 mod panel_tune;
-mod pending_delete;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod place_watch;
+#[cfg(x86_desktop)]
+mod profiles;
+mod rail_row;
 mod reactions;
+#[cfg(any(x86_desktop, target_os = "macos"))]
+mod read_state;
 mod ready;
 mod recovery;
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -127,21 +149,26 @@ mod restart;
 mod roles;
 mod rows;
 mod safe_mode;
+mod scrolling;
 mod selectable;
+mod server_icon;
 mod server_list;
 mod server_tooltip;
 mod settings;
 mod shortcuts;
 mod sidebar;
+mod slider;
 mod sound_volume;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod speech;
 mod spotify;
 mod staff;
-#[cfg(all(target_os = "linux", x86_desktop))]
-mod streamer_mode;
 mod sticker;
 mod stream;
+#[cfg(all(windows, x86_desktop))]
+mod stream_source;
+#[cfg(all(target_os = "linux", x86_desktop))]
+mod streamer_mode;
 mod super_reactions;
 #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has the strip to draw in"))]
 mod title_bar;
@@ -150,6 +177,7 @@ mod titlebar;
 mod toolbar;
 #[cfg(all(windows, x86_desktop))]
 mod typing_dots;
+mod unread_badge;
 mod user_link;
 mod user_panel;
 #[cfg(all(windows, x86_desktop))]
@@ -161,17 +189,23 @@ mod voice_rows;
 #[cfg(all(windows, x86_desktop))]
 mod voice_tiles;
 mod user_volume;
+mod user_settings;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
 #[cfg(windows)]
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
+mod views;
 #[cfg(all(windows, x86_desktop))]
 mod viewer_wheel;
-mod views;
+#[cfg(any(x86_desktop, target_os = "macos"))]
+mod voice;
+#[cfg(any(x86_desktop, arm64_desktop))]
+mod voice_join;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 mod window;
+#[cfg(all(target_os = "linux", x86_desktop))] mod window_track;
 
 use std::{
    collections::HashMap,
@@ -186,7 +220,10 @@ use std::{
       Mutex,
       PoisonError,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -195,12 +232,17 @@ use phoenix_runtime::{
    ButtonStyle,
    ChoiceSpec,
    Decoration,
+   DiscordBuild,
    Error,
+   FloatingPanelLook,
+   HeldKeys,
    Here,
    Holding,
    IconSpec,
    Look,
    LookError,
+   MenuTarget,
+   MenuSide,
    MountSlot,
    Notice,
    PageEvent,
@@ -213,7 +255,7 @@ use phoenix_runtime::{
    Platform,
    Plugin,
    ShortcutSpec,
-   SidebarAnchor,
+   SoundSource,
    SpeechVoice,
    Started,
    ThemeInfo,
@@ -248,7 +290,13 @@ use phoenix_runtime::{
       StoreError,
    },
 };
-use phoenix_sigs::registry::GatewayRegistry;
+use phoenix_sigs::{
+   locate::{
+      Family,
+      pending,
+   },
+   registry::GatewayRegistry,
+};
 use rquickjs::{
    Ctx,
    Object,
@@ -273,28 +321,61 @@ static MOUNTED: LazyLock<Mutex<HashMap<u64, (MountSlot, String)>>> = LazyLock::n
 /// The modal each open wasm page is drawn in, by the page's id.
 static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
 
+/// What a wasm plugin's `floating-panel` record draws around its nodes.
+const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
+   floating_panels::Chrome {
+      drag_anywhere: look.drag_anywhere,
+      minimizable:   look.minimizable,
+      closable:      look.closable,
+      max_height:    look.max_height,
+      width:         look.width,
+      min_width:     look.min_width,
+      max_width:     look.max_width,
+   }
+}
+
+/// Wasm page `id`'s header tree, which only a floating panel draws.
+fn page_header(id: u64, page: &PageSpec) -> Option<Arc<floating_panels::HeaderExtra>> {
+   page.header.as_ref().map(|root| {
+      Arc::new(floating_panels::HeaderExtra {
+         root:     root.clone(),
+         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+      })
+   })
+}
+
 /// Wasm page `id` as a modal page holding its tree.
-fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+/// `footer` for a page drawn as a modal; a floating panel has none, so its
+/// last button stays in the tree.
+fn page_modal(id: u64, page: &PageSpec, footer: bool) -> modal::PageModalSpec {
    let mut root = page.root.clone();
    let mut sections = Vec::with_capacity(3);
    // A page's last child, when it is a primary button, is its main action:
    // drawn in the footer as Discord's dialogs do, and run by Enter. A dialog
    // has a footer of its own.
-   let main = root.children.last().filter(|_| page.dialog.is_none()).and_then(|last| {
-      match &last.kind {
-         PageKind::Button {
-            label,
-            style: ButtonStyle::Primary,
-            disabled: false,
-            ..
-         } => Some((last.key, label.clone())),
-         _ => None,
-      }
-   });
+   let main = root
+      .children
+      .last()
+      .filter(|_| footer && page.dialog.is_none())
+      .and_then(|last| {
+         match &last.kind {
+            PageKind::Button {
+               label,
+               style: ButtonStyle::Primary,
+               disabled: false,
+               ..
+            } => Some((last.key, label.clone())),
+            _ => None,
+         }
+      });
    if let Some((key, label)) = main {
       root.children.pop();
       sections.push(modal::ModalSection::Footer(vec![modal::ModalButton {
          label,
+         // A footer draws Discord's own dialog button, which takes neither an
+         // icon nor a size.
+         icon: None,
+         size: None,
          danger: false,
          primary: true,
          on_press: Arc::new(move || {
@@ -307,11 +388,11 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
          subtitle: dialog.subtitle.clone(),
          size:     dialog.size,
       });
-      let mut buttons = Vec::new();
       if let Some(footer) = &dialog.footer {
+         let mut buttons = Vec::new();
          footer_buttons(id, footer, &mut buttons);
+         sections.push(modal::ModalSection::Footer(buttons));
       }
-      sections.push(modal::ModalSection::Footer(buttons));
    }
    sections.insert(0, modal::ModalSection::Tree {
       page: id,
@@ -321,6 +402,8 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
    modal::PageModalSpec {
       title: page.title.clone(),
       sections,
+      // A wasm page lays itself out in its own node tree.
+      frames:   Vec::new(),
    }
 }
 
@@ -348,6 +431,9 @@ fn footer_buttons(id: u64, node: &PageNode, buttons: &mut Vec<modal::ModalButton
       let (key, disabled) = (node.key, *disabled);
       buttons.push(modal::ModalButton {
          label:    label.clone(),
+         // Discord's own dialog button, which takes neither of these.
+         icon:     None,
+         size:     None,
          danger:   *style == ButtonStyle::Danger && !disabled,
          primary:  (*style == ButtonStyle::Primary || *active) && !disabled,
          on_press: Arc::new(move || {
@@ -396,6 +482,7 @@ struct HealthReply {
    patches:        Vec<health::Patch>,
    window_seen:    bool,
    modal_rendered: bool,
+   drawn_slots:    Vec<MountSlot>,
 }
 
 /// Whether Discord's code is x86-64, which every locator in
@@ -515,6 +602,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);
    located::prefetch(&ix);
+   discord_version::read_date(&ix);
    critical("access_gate", open_access_gate(&image, &ix));
    open_gate_extras(&image, &ix);
    match config::read(home) {
@@ -553,10 +641,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("modal_dismiss", || modal::install_dismiss(&ix));
    if X86_CODE {
       selectable::install(&ix);
+      scrolling::install(&ix);
       edge_scroll::install(&ix);
       gpui::virtual_list::install(&ix);
       panel_menu::install(&ix);
    }
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   feature("window_track", || window_track::install(&ix));
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
@@ -564,13 +655,28 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gif_menu", || gif_menu::install(&image, &ix));
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
-   feature("client_commands", || client_commands::install(&image, &ix));
    feature("video_source", || video_source::install(&image, &ix));
+   feature("clients", || clients::install(&image, &ix));
+   feature("client_commands", || client_commands::install(&image, &ix));
+   feature("user_settings", || user_settings::install(&ix));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   feature("voice", || voice::install(&ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("go_live_controls", || stream_source::install(&ix));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   feature("mark_read", || read_state::install(&ix));
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   feature("gpui_actions", || gpui_actions::install(&ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("place_watch", place_watch::start);
    feature("builtin_commands", || builtins::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
+   feature("message_edits", || edits::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("message_toolbar", || message_toolbar::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("message_folds", || folds::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    // Locate the original label call before channels rewrites it.
@@ -578,18 +684,21 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("channel_hold", || channel_hold::install(&image, &ix));
    #[cfg(windows)]
    feature("channel_sidebar_rows", || channel_sidebar_rows::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("profiles", || profiles::install(&image, &ix));
    feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
-      feature("message", || message::install(&ix));
    } else {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));
    }
+   feature("unread_badge", || unread_badge::install(&image, &ix));
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
+   feature("dm_list", || dm_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("favorite_media", || favorite_media::install(&image, &ix));
@@ -611,6 +720,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(x86_desktop)]
    feature("rail_height", || rail_height::install(&image, &ix));
    feature("forward", || forward::install(&ix));
+   feature("delete_confirm", || delete_confirm::install(&image, &ix));
    feature("user_link", || user_link::install(&ix));
    feature("reactions", || reactions::install(&ix));
    feature("super_reactions", || super_reactions::install(&image, &ix));
@@ -628,7 +738,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sticker", || sticker::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("gif_paste", || gif_paste::install(&image, &ix));
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   feature("voice_join", || voice_join::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   feature("stream_source", || stream_source::install_sound(&image, &ix));
+   feature("codecs", || codecs::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -667,9 +782,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("streamer_mode", || streamer_mode::install(&ix, home));
    feature("user_volume", || user_volume::install(&image, &ix, home));
+   feature("custom_sounds", || custom_sounds::install(&image, &ix));
+   #[cfg(windows)]
+   feature("idle_timeout", idle_timeout::windows::install);
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+   feature("element_rules", || elements::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    // After the two above, whose hooks the meters draw through.
    #[cfg(all(windows, x86_desktop))]
@@ -678,7 +797,14 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(target_os = "macos")]
    feature("krisp", || krisp::install(&image));
    #[cfg(target_os = "linux")]
-   feature("shortcuts", shortcuts::linux::install);
+   feature("shortcuts", || {
+      // The same Wayland and XCB hooks answer the pointer, which GPUI keeps
+      // where no locator reaches and this OS answers nowhere else, so a
+      // track is offered only once one of them landed.
+      if shortcuts::linux::install() {
+         phoenix_ui_desktop::set_pointer_source(shortcuts::linux::pointer_now);
+      }
+   });
    let walked = located::get("registry::gateway", || {
       GatewayRegistry::locate(&image)
          .map(|walked| walked.entries().to_vec())
@@ -709,10 +835,26 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("optimistic_delete", || {
          accessories::install_optimistic_delete(&image, &ix);
       });
-      feature("pending_delete", || pending_delete::install(&image, &ix));
+      feature("pending_delete", || {
+         match located::get("pending::pending_delete", || {
+            pending::pending_delete(&ix, Family::Desktop)
+         }) {
+            Ok(found) => {
+               // SAFETY: `found` is of this client, whose threads have not
+               // started, and `hook` returns the trampoline.
+               unsafe {
+                  phoenix_runtime::pending_delete::install(found, |target, detour| {
+                     hook::<usize>(&image, target, detour, "pending delete hook failed")
+                  });
+               }
+            },
+            Err(err) => {
+               log::warn!("pending delete: {err}, your own deleted messages leave the screen");
+            },
+         }
+      });
    }
-   #[cfg(arm64_desktop)]
-   feature("message_writer", || message::writer::install(&ix));
+   feature("message", || message::install(&ix));
    health::log_summary();
    located::save();
    // The indexes are tens of MB and nothing reads them after startup.
@@ -745,6 +887,9 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
 /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    safe_mode::begin(&home);
+   if let Err(error) = phoenix_themes::community::install(&home.join("themes")) {
+      log::warn!("could not install the included themes: {error}");
+   }
    mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
@@ -759,6 +904,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
       let image = phoenix_runtime::target()?;
       let registry = phoenix_runtime::hook(&image)?;
       let ix = located::LazyIndex::new(&image);
+      discord_version::read_date(&ix);
       discord::install(&image, &ix);
       gateway_send::install(&image, &ix);
       observers::install(&image, &ix);
@@ -821,17 +967,31 @@ fn open_gate_extras(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 
 /// Makes `client_access::enforced` answer false, so no check drops message
 /// alerts for a gated account, notifications and their sounds included.
+/// Builds that inline it get each inlined test's branch rewritten instead.
 fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   use phoenix_sigs::locate::{RETURN_FALSE, X86_RETURN_FALSE};
+   use phoenix_sigs::locate::{RETURN_FALSE, X86_RETURN_FALSE, apply_all};
    let answer: &[u8] = if X86_CODE { &X86_RETURN_FALSE } else { &RETURN_FALSE };
    let enforced = located::get("locate::access_enforced", || {
       phoenix_sigs::locate::access_enforced(ix).map(|func| func.start)
    });
-   // SAFETY: as for the access function in `open_access_gate`.
-   match enforced.map(|at| unsafe { image.write_code(at, answer) }) {
-      Ok(Ok(())) => log::info!("access gate: not enforced, message alerts are on"),
-      Ok(Err(err)) => log::error!("access gate: {err}"),
-      Err(err) => log::warn!("access gate: {err}, message alerts stay off"),
+   let written = enforced.map_or_else(
+      |_| {
+         located::get("locate::access_enforced_inline", || {
+            phoenix_sigs::locate::access_enforced_inline(ix)
+         })
+         .map_err(|err| format!("{err}, message alerts stay off"))
+         // SAFETY: each patch rewrites one branch, and a thread at it takes
+         // either path, both of which Discord runs.
+         .and_then(|patches| {
+            unsafe { apply_all(image, &patches, true) }.map_err(|err| err.to_string())
+         })
+      },
+      // SAFETY: as for the access function in `open_access_gate`.
+      |at| unsafe { image.write_code(at, answer) }.map_err(|err| err.to_string()),
+   );
+   match written {
+      Ok(()) => log::info!("access gate: not enforced, message alerts are on"),
+      Err(err) => log::warn!("access gate: {err}"),
    }
 }
 
@@ -840,18 +1000,30 @@ fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 /// `LIBDISCORD_MAC_PAGES_OVER_FRAME`).
 #[cfg(target_os = "macos")]
 fn keep_pages_over_frame(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   let func = match located::get("macos::pages_under_frame", || {
+   use phoenix_sigs::locate::macos::PagesGate;
+
+   let gate = match located::get("macos::pages_under_frame", || {
       phoenix_sigs::locate::macos::pages_under_frame(ix)
    }) {
-      Ok(func) => func,
+      Ok(gate) => gate,
       Err(err) => {
          log::warn!("webview pages_under_frame: {err}, leaving it");
          return;
       },
    };
-   // SAFETY: Discord's own code, written from the constructor before it runs.
-   match unsafe { image.write_code(func, &phoenix_sigs::locate::RETURN_FALSE) } {
-      Ok(()) => log::info!("webview: pages_under_frame disabled @ {func:#x}"),
+   let written = match &gate {
+      // SAFETY: Discord's own code, written from the constructor before it runs.
+      PagesGate::Func(func) => unsafe {
+         image.write_code(*func, &phoenix_sigs::locate::RETURN_FALSE)
+      },
+      PagesGate::Loads(loads) => loads.iter().try_for_each(|load| {
+         let zero = (0x5280_0000_u32 | u32::from(load.reg)).to_le_bytes();
+         // SAFETY: as above, `mov w{reg}, #0` in place of the gate byte's `ldrb`.
+         unsafe { image.write_code(load.at, &zero) }
+      }),
+   };
+   match written {
+      Ok(()) => log::info!("webview: pages_under_frame disabled @ {gate:x?}"),
       Err(err) => log::error!("webview pages_under_frame: {err}"),
    }
 }
@@ -883,40 +1055,30 @@ fn route_direct_calls(image: &Image<'static>) {
    );
 }
 
-/// Rewrites `build_expiry`'s state to its own "not expiring" path, so a build
-/// past its 14-day window keeps connecting instead of dropping the gateway
-/// and blocking on "Build expired". Then the same for its twin that answers
-/// through the return slot, where a build has one: 2.0.100825 reads that one
-/// for the "This build expires in N days" nag and the "Build expired" state.
+/// Rewrites `build_expiry`'s state functions to their own "not expiring" path,
+/// so a build past its 14-day window keeps connecting instead of dropping the
+/// gateway, showing expiry banners, or blocking on "Build expired".
 fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   match located::BUILD_EXPIRY.get(ix) {
-      Ok(found) => rewrite_expiry(image, "build expiry", found),
-      Err(err) => log::warn!("build expiry: {err}, leaving it"),
-   }
-   match located::BUILD_EXPIRY_TWIN.get(ix) {
-      Ok(Some(found)) => rewrite_expiry(image, "build expiry twin", found),
-      Ok(None) => log::info!("build expiry twin: none in this build"),
-      Err(err) => log::warn!("build expiry twin: {err}, leaving it"),
-   }
-}
-
-/// Writes `found`'s own "not expiring" tail over its state site.
-fn rewrite_expiry(
-   image: &Image<'static>,
-   what: &str,
-   found: phoenix_sigs::locate::build_expiry::BuildExpiry,
-) {
-   // The function's own "not expiring" tail, which reads nothing relative to
-   // where it runs.
-   let Some(never) = image.read(found.tail, found.len).map(<[u8]>::to_vec) else {
-      log::warn!("{what}: the tail at {:#x} is not mapped, leaving it", found.tail);
-      return;
+   let found = match located::BUILD_EXPIRY.get(ix) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("build expiry: {err}, leaving it");
+         return;
+      },
    };
-   // SAFETY: Discord's own code, written from `DllMain` or the constructor
-   // before it runs.
-   match unsafe { image.write_code(found.state, &never) } {
-      Ok(()) => log::info!("{what}: off"),
-      Err(err) => log::error!("{what}: {err}"),
+   for entry in found {
+      // The function's own "not expiring" tail, which reads nothing relative to
+      // where it runs.
+      let Some(never) = image.read(entry.tail, entry.len).map(<[u8]>::to_vec) else {
+         log::warn!("build expiry: the tail at {:#x} is not mapped, leaving it", entry.tail);
+         continue;
+      };
+      // SAFETY: Discord's own code, written from `DllMain` or the constructor
+      // before it runs.
+      match unsafe { image.write_code(entry.state, &never) } {
+         Ok(()) => log::info!("build expiry: off ({:#x})", entry.state),
+         Err(err) => log::error!("build expiry: {err}"),
+      }
    }
 }
 
@@ -962,6 +1124,44 @@ impl Platform for Desktop {
       discord::send_as(account, method, path, headers, body)
    }
 
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
+      read_state::mark_read(guilds)
+   }
+
+   fn set_game_activity(&self, shown: bool) -> Result<(), DiscordError> {
+      user_settings::set_switch(user_settings::GAME_ACTIVITY, shown)
+   }
+
+   fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {
+      user_settings::set_switch(key, on)
+   }
+
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   fn voice(&self, action: phoenix_runtime::VoiceAction) -> Result<(), DiscordError> {
+      voice::run(action)
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn share_screen(&self, source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
+      stream_source::share(source, sound)
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn stop_stream(&self, key: &str) -> Result<(), DiscordError> {
+      stream_source::stop(key)
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn last_share(&self) -> Option<phoenix_runtime::Share> {
+      stream_source::last_share()
+   }
+
+   #[cfg(all(windows, x86_desktop))]
+   fn share_sources(&self) -> Result<phoenix_runtime::ShareSources, DiscordError> {
+      Ok(stream_source::sources())
+   }
+
    fn front_account(&self) -> FrontAccount {
       // Discord's own record of the account switched to last, a file it
       // writes on every switch. Asking a client instead runs Discord's
@@ -970,9 +1170,17 @@ impl Platform for Desktop {
       let Some(state) = phoenix_runtime::state() else {
          return FrontAccount::NotReady;
       };
-      phoenix_runtime::store::main_account(&state.files_dir())
+      phoenix_runtime::store::front_account(&state.files_dir())
          .and_then(|id| id.parse().ok())
          .map_or(FrontAccount::Untracked, FrontAccount::User)
+   }
+
+   fn only_account(&self, user: u64) -> bool {
+      clients::only(user)
+   }
+
+   fn runs_account(&self, user: u64) -> bool {
+      clients::runs(user)
    }
 
    fn mount_button(
@@ -1021,7 +1229,7 @@ impl Platform for Desktop {
                .unwrap_or_else(|| mana_theme::sunbird_palette().danger),
          ))
       } else {
-         button.active.then_some(ACCENT)
+         button.active.then(|| button.color.unwrap_or(ACCENT))
       };
       let background = danger.then_some(DIMMED);
       match slot {
@@ -1070,6 +1278,7 @@ impl Platform for Desktop {
             id,
             label,
             icon: button.icon.as_ref().and_then(icons::path),
+            ghost: button.style == ButtonStyle::Ghost,
             name: owner,
          }),
          Some(MountSlot::GifPicker) => gif_picker::set_button(
@@ -1138,12 +1347,34 @@ impl Platform for Desktop {
       shortcuts::release_wasm(id);
    }
 
+   #[cfg(target_os = "windows")]
    fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
-      Os::hold_global_key(id, &shortcut)
+      shortcuts::global::hold(shortcuts::global::Holder::Wasm(id), shortcut).map_err(|refused| {
+         match refused {
+            shortcuts::global::Refused::UnknownKey => UiRefusal::NotFoundInThisBuild,
+            shortcuts::global::Refused::Unhooked => UiRefusal::Failed,
+         }
+      })
    }
 
+   #[cfg(target_os = "windows")]
    fn remove_global_shortcut(&self, id: u64) {
-      Os::release_global_key(id);
+      shortcuts::global::release(shortcuts::global::Holder::Wasm(id));
+   }
+
+   #[cfg(target_os = "windows")]
+   fn record_shortcut(
+      &self,
+      owner: &str,
+      timeout: std::time::Duration,
+   ) -> Result<phoenix_runtime::ShortcutWait, UiRefusal> {
+      let armed = shortcuts::global::arm(owner, timeout).map_err(|_| UiRefusal::Failed)?;
+      Ok(Box::new(move || armed.wait()))
+   }
+
+   #[cfg(target_os = "windows")]
+   fn cancel_shortcut_recording(&self, owner: &str) {
+      shortcuts::global::cancel(owner);
    }
 
    fn add_global_shortcut_up(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
@@ -1203,6 +1434,61 @@ impl Platform for Desktop {
       user_panel::faces(id, urls, more);
    }
 
+   fn set_dm_list(
+      &self,
+      id: u64,
+      layout: phoenix_runtime::DmListLayoutSpec,
+   ) -> Result<(), UiRefusal> {
+      dm_list::set_layout(id, layout)
+   }
+
+   fn update_dm_list(&self, id: u64, layout: phoenix_runtime::DmListLayoutSpec) {
+      dm_list::update_layout(id, layout);
+   }
+
+   fn remove_dm_list(&self, id: u64) {
+      dm_list::remove_layout(id);
+   }
+
+   fn open_floating_panel(
+      &self,
+      id: u64,
+      page: &PageSpec,
+      look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      // Without the builders a title needs a card draws nothing.
+      if !floating_panels::supported() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      let dismissed: Arc<dyn Fn() + Send + Sync> =
+         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
+      floating_panels::open(
+         id,
+         // A wasm plugin's panels close with its page resources, not by
+         // owner, and no plugin is named the empty string.
+         "",
+         page_modal(id, page, false),
+         floating_panels::Look {
+            // The import refused a corner that is not finite.
+            at:        look.at.unwrap_or((24.0, 80.0)),
+            minimized: look.minimized,
+            chrome:    panel_chrome(look),
+            header:    page_header(id, page),
+            on_close:  Some(dismissed),
+         },
+      );
+      Ok(())
+   }
+
+   fn set_floating_panel(&self, id: u64, look: &FloatingPanelLook) -> Result<(), UiRefusal> {
+      // One change under one lock: the close cross can take the panel away
+      // between separate ones.
+      if !floating_panels::restyle(id, panel_chrome(look), look.minimized, look.at) {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      Ok(())
+   }
+
    fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
       if !modal::hooked() {
          return Err(UiRefusal::NotFoundInThisBuild);
@@ -1212,10 +1498,12 @@ impl Platform for Desktop {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-         modal::recycle_sliders(id);
+         // Its nodes carry the page's own id, and its boxes are freed once
+         // the modal has faded, since its closing frames still draw them.
+         modal::recycle_page_later(None, &[id]);
          phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
       });
-      let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
+      let shown = modal::open_page_closing(page_modal(id, page, true), Some(dismissed));
       PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -1224,28 +1512,42 @@ impl Platform for Desktop {
    }
 
    fn update_page(&self, id: u64, page: &PageSpec) {
-      let shown = PAGES
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .get(&id)
-         .copied();
-      if let Some(shown) = shown {
-         modal::replace_page(shown, page_modal(id, page));
+      if floating_panels::holds(id) && floating_panels::update(id, page_modal(id, page, false)) {
+         // A panel's header is its own tree, replaced beside the body.
+         floating_panels::set_header(id, page_header(id, page));
+      } else {
+         let shown = PAGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .copied();
+         if let Some(shown) = shown {
+            modal::replace_page(shown, page_modal(id, page, true));
+         }
       }
+      // After the swap, so the next frame draws only the new trees. A panel's
+      // header is drawn as the page outside a modal.
+      modal::retire_sliders(id, Some(&page.root));
+      modal::retire_sliders(modal::page_outside_modal(id), page.header.as_ref());
    }
 
    fn close_page(&self, id: u64) {
+      if floating_panels::close(id) {
+         return;
+      }
       let shown = PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .remove(&id);
       if let Some(shown) = shown {
          modal::close_page(shown);
+         modal::recycle_page_later(None, &[id]);
       }
-      modal::recycle_sliders(id);
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
+      tweak.check_desktop(self.host())?;
+
       let hold = match tweak {
          Tweak::HideFriendRequestCount => Hold::HiddenCount(Count::FriendRequests),
          Tweak::HideMessageRequestCount => Hold::HiddenCount(Count::MessageRequests),
@@ -1254,21 +1556,26 @@ impl Platform for Desktop {
          Tweak::SaveAvatars => Hold::AvatarViewer,
          Tweak::FavoriteMedia => Hold::FavoriteMedia,
          Tweak::CollapseChannels => Hold::CollapsedChannels,
+         Tweak::FolderColumn => Hold::FolderColumn,
+         Tweak::HorizontalServers(look) => Hold::HorizontalServers(look),
          Tweak::ExpandProfileRoles => Hold::ExpandRoles,
          Tweak::StayAfterForward => Hold::StayAfterForward,
+         Tweak::NoDeleteConfirm => Hold::NoDeleteConfirm,
          Tweak::OpenUnloadedUsers => Hold::OpenUnloadedUsers,
          Tweak::SuperReactions => Hold::SuperReactions,
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
          Tweak::SpotifyKeepActivityWhenIdle => Hold::Spotify(spotify::Tweak::IdleActivity),
+         Tweak::SpotifyFreeListenAlong => Hold::SpotifyPremium,
          Tweak::UnlockStreamQuality => Hold::StreamQuality,
-         Tweak::WheelLineHeight if cfg!(all(target_os = "linux", x86_desktop)) => {
-            Hold::WheelLineHeight
-         },
-         Tweak::NativeTitlebar if cfg!(target_os = "linux") => Hold::NativeTitlebar,
-         Tweak::NoAnimationMessageFade if cfg!(x86_desktop) => Hold::NoMessageFade,
+         Tweak::WheelLineHeight => Hold::WheelLineHeight,
+         Tweak::NativeTitlebar => Hold::NativeTitlebar,
+         Tweak::NoAnimationMessageFade => Hold::NoMessageFade,
          Tweak::NoAnimationTypingDots if cfg!(all(windows, x86_desktop)) => Hold::NoTypingDots,
-         Tweak::CtrlEnterSend if cfg!(any(x86_desktop, target_os = "macos")) => Hold::CtrlEnterSend,
+         Tweak::CtrlEnterSend => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
+         Tweak::PlainFolderIcons => Hold::PlainFolders,
+         Tweak::Folders(act) => Hold::Folders(act),
+         Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
          Tweak::CommandsInRuntime => Hold::CommandsInRuntime,
          Tweak::StreamerMode if cfg!(all(target_os = "linux", x86_desktop)) => Hold::StreamerMode,
          Tweak::AppLinks => Hold::AppLinks,
@@ -1292,6 +1599,7 @@ impl Platform for Desktop {
             Hold::QuickReactions(count)
          },
          Tweak::SoundVolume(percent) if percent <= 100 => Hold::SoundVolume(percent),
+         Tweak::IdleTimeout(minutes) => Hold::IdleTimeout(minutes),
          Tweak::QuickReactions(_) | Tweak::SoundVolume(_) => return Err(UiRefusal::Failed),
          #[cfg(all(windows, x86_desktop))]
          Tweak::GifQuality(level) if (1..=gif_quality::MOST).contains(&level) => {
@@ -1317,11 +1625,7 @@ impl Platform for Desktop {
          },
          Tweak::ViewerZoomSpeed(_) => return Err(UiRefusal::Failed),
          Tweak::NoHaptics
-         | Tweak::WheelLineHeight
-         | Tweak::NativeTitlebar
-         | Tweak::NoAnimationMessageFade
          | Tweak::NoAnimationTypingDots
-         | Tweak::CtrlEnterSend
          | Tweak::StreamerMode
          | Tweak::AlwaysTrust
          | Tweak::TrustDomains
@@ -1371,9 +1675,27 @@ impl Platform for Desktop {
 
    fn let_go(&self, holding: Holding) {
       match holding {
+         Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
          Holding::Tweak(id) | Holding::Hidden(id) => holds::release(id),
          Holding::View(id) => views::remove(Some(id), ""),
       }
+   }
+
+   fn sounds(&self) -> Result<Vec<String>, UiRefusal> {
+      custom_sounds::names().ok_or(UiRefusal::NotFoundInThisBuild)
+   }
+
+   fn replace_sound(
+      &self,
+      plugin: &str,
+      name: &str,
+      source: SoundSource,
+   ) -> Result<Holding, UiRefusal> {
+      custom_sounds::replace(plugin, name, source)
+   }
+
+   fn import_sound(&self, _plugin: &str, name: &str) -> Result<bool, UiRefusal> {
+      custom_sounds::import(name)
    }
 
    fn pickers(&self, picker: Picker, on: bool) {
@@ -1447,10 +1769,6 @@ impl Platform for Desktop {
       Ok(())
    }
 
-   fn pointer_held(&self) -> Option<bool> {
-      Os::primary_held()
-   }
-
    #[cfg(all(windows, x86_desktop))]
    fn role_presses(&self, on: bool) -> Result<(), UiRefusal> {
       if on && !role_click::ready() {
@@ -1458,6 +1776,22 @@ impl Platform for Desktop {
       }
       role_click::enable(on);
       Ok(())
+   }
+
+   fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      {
+         if on && !voice_join::ready() {
+            return Err(UiRefusal::NotFoundInThisBuild);
+         }
+         voice_join::set_wasm_active(on);
+         Ok(())
+      }
+      #[cfg(not(any(x86_desktop, arm64_desktop)))]
+      {
+         let _ = on;
+         Err(UiRefusal::NotOnThisPlatform)
+      }
    }
 
    fn command_added(
@@ -1469,6 +1803,29 @@ impl Platform for Desktop {
 
    fn command_removed(&self, id: u64) {
       commands::remove_wasm(id);
+   }
+
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn edited_clicks(&self, on: bool) -> Result<(), UiRefusal> {
+      edits::set_clicks(on)
+   }
+
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn image_lens(&self, lens: Option<(u64, phoenix_runtime::ImageLens)>) -> Result<(), UiRefusal> {
+      elements::lens::set(lens)
+   }
+
+   fn message_clicks(&self, on: bool) -> Result<(), UiRefusal> {
+      double_click::set_wasm_clicks(on);
+      Ok(())
+   }
+
+   fn pointer_held(&self) -> Option<bool> {
+      Os::primary_held()
+   }
+
+   fn keys_held(&self) -> Option<HeldKeys> {
+      Os::keys_held()
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
@@ -1488,11 +1845,15 @@ impl Platform for Desktop {
          .collect())
    }
 
-   fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
+   fn set_look(&self, plugin: &str, id: u64, look: &Look) -> Result<(), LookError> {
       let owner = looks::Owner::Wasm(id);
       match look {
          Look::ThemeFile(file) => looks::apply_file(owner, file).map_err(LookError::Failed),
          Look::ThemeCss(css) => {
+            // Retain the user's explicit selection across plugin startup.
+            if phoenix_themes::community::keep_selection(plugin, looks::active_file().as_deref()) {
+               return Ok(());
+            }
             if !gpui_theme::is_supported() {
                return Err(LookError::NotOnThisPlatform);
             }
@@ -1670,6 +2031,14 @@ impl Platform for Desktop {
       Ok(true)
    }
 
+   fn discord_texts(&self, asked: &[(String, String)]) -> Vec<String> {
+      discord_text::texts(asked)
+   }
+
+   fn open_image(&self, url: &str) -> Result<(), UiRefusal> {
+      avatar_viewer::open(url)
+   }
+
    fn init(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
       ctx.store_userdata(js::Desktop::default())
          .map_err(|err| rquickjs::Exception::throw_internal(ctx, &err.to_string()))?;
@@ -1703,6 +2072,10 @@ impl Platform for Desktop {
       // SAFETY: every registry handler takes the store state first, and this
       // runs inside one.
       unsafe { staff::apply(store) };
+   }
+
+   fn deliver(&self, event: &str, data: &str, expires: Instant) {
+      gateway_send::inject_raw(event, data, expires);
    }
 
    fn started(&self, _first_run: bool, _plugins: &[String]) {
@@ -1788,6 +2161,7 @@ impl Platform for Desktop {
 
    fn refresh(&self) {
       settings::refresh();
+      gpui::plugin_page::refresh_open();
    }
 
    fn toast(&self, message: &str) {
@@ -1871,6 +2245,8 @@ impl Platform for Desktop {
    fn notify(&self, notice: Notice<'_>) {
       match notice {
          Notice::UpdateAvailable(update) => {
+            // The newest update notice, waiting for banners to draw.
+            static PENDING: Mutex<Option<(notices::Notice, String)>> = Mutex::new(None);
             let mut parts = Vec::new();
             if let Some(version) = &update.loader {
                if let Some(why) = managed::kept(version)
@@ -1899,7 +2275,46 @@ impl Platform for Desktop {
             } else {
                parts.join(" · ")
             };
-            phoenix_ui_desktop::notify("HaloCord update available", Some(&body));
+            // The same buttons the Updater tab offers: Restart once the batch is
+            // staged, Apply Updates while it still needs installing.
+            let actions = if update.loader.is_some() && update_is_staged(update) {
+               vec![notices::NoticeAction::new("Restart", true, restart_after_update)]
+            } else if !update.plugins.is_empty()
+               || (update.loader.is_some() && recovery::installs_loader())
+            {
+               vec![notices::NoticeAction::new(
+                  "Update",
+                  true,
+                  phoenix_runtime::update::apply,
+               )]
+            } else {
+               Vec::new()
+            };
+            let notice = notices::Notice {
+               duration: actions.is_empty().then_some(notices::DURATION),
+               actions,
+               ..notices::Notice::plain("HaloCord", "HaloCord update available", Some(&body))
+            };
+            // The startup check usually beats the overlay hook, and waiting for
+            // it here would hold up the launcher refresh that follows the check.
+            // One waiter shows the newest notice in PENDING, so checks that land
+            // while it waits don't stack banners.
+            let waiting = PENDING
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .replace((notice, body))
+               .is_some();
+            if !waiting {
+               std::thread::spawn(|| {
+                  notices::wait_ready(channel_gate::BANNER_WAIT);
+                  let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+                  if let Some((notice, body)) = pending
+                     && notices::show(notice).is_none()
+                  {
+                     phoenix_ui_desktop::notify("HaloCord update available", Some(&body));
+                  }
+               });
+            }
          },
          Notice::PluginsUpdated(names) if !names.is_empty() => {
             let body = format!("Reloaded: {}", names.join(", "));
@@ -1919,8 +2334,15 @@ impl Platform for Desktop {
       }
    }
 
-   fn discord_build(&self) -> Option<String> {
-      discord_version::installed()
+   fn discord_build(&self) -> Option<DiscordBuild> {
+      discord_version::installed().map(|build| DiscordBuild {
+         build,
+         distro: discord_pins::KEY,
+      })
+   }
+
+   fn discord_date(&self) -> Option<String> {
+      discord_version::date()
    }
 
    fn update_loader(
@@ -1959,11 +2381,9 @@ impl Platform for Desktop {
                patches:        health::snapshot().patches,
                window_seen:    modal::window_seen(),
                modal_rendered: modal::rendered(),
+               drawn_slots:    health::drawn_slots(),
             }))
          },
-         // A libdiscord command (`{"type": name, ...args}`) and its JSON reply,
-         // for developing plugins. Like `/eval`, it acts as the account.
-         ("POST", "/commands") => Some(command_route(&request.body)),
          ("GET", "/themes/tokens") => {
             let names = remote::query_param(&request.query, "names").and_then(|raw| {
                let list: Vec<String> = raw
@@ -1998,41 +2418,11 @@ impl Platform for Desktop {
                ))
             }
          },
-         ("GET", "/themes/quick-css") => {
-            #[derive(serde::Serialize)]
-            struct QuickCssReply {
-               quick_css: String,
-            }
-            Some(remote::ok_json(&QuickCssReply {
-               quick_css: mana_theme::quick_css(),
-            }))
+         (method @ ("GET" | "POST"), "/themes/quick-css") => {
+            Some(quick_css_route(method, &request.body))
          },
-         ("POST", "/themes/quick-css") => {
-            #[derive(serde::Deserialize)]
-            struct QuickCssBody {
-               css: String,
-            }
-            #[derive(serde::Serialize)]
-            struct QuickCssSaved {
-               saved: bool,
-            }
-            if !mana_theme::is_supported() {
-               return Some(remote::err(
-                  "503 Service Unavailable",
-                  "themes are not supported on this build",
-               ));
-            }
-            let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(&request.body) else {
-               return Some(remote::err(
-                  "400 Bad Request",
-                  "expected JSON body {\"css\": \"...\"}",
-               ));
-            };
-            match mana_theme::set_quick_css(&parsed.css) {
-               Ok(()) => Some(remote::ok_json(&QuickCssSaved { saved: true })),
-               Err(err) => Some(remote::err("409 Conflict", &err)),
-            }
-         },
+         (m, p) if p.starts_with("/themes/elements") => elements_route(m, p, &request.body),
+         (method @ ("GET" | "POST"), "/gpui/actions") => Some(gpui_actions(method, &request.body)),
          #[cfg(all(target_os = "macos", debug_assertions))]
          ("GET", "/ui/screen") => Some(screen()),
          #[cfg(all(target_os = "macos", debug_assertions))]
@@ -2043,12 +2433,16 @@ impl Platform for Desktop {
 
    fn routes(&self) -> &'static str {
       if cfg!(all(target_os = "macos", debug_assertions)) {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css, GET \
-          /ui/screen, POST /ui/input"
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
+          GET /themes/elements, POST /themes/elements, POST /themes/elements/light, \
+          POST /themes/reload, GET /themes/quick-css, \
+          POST /themes/quick-css, GET /gpui/actions, POST /gpui/actions, GET /ui/screen, \
+          POST /ui/input"
       } else {
-         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
-          /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
+         ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, GET /themes/tokens, \
+          GET /themes/elements, POST /themes/elements, POST /themes/elements/light, \
+          POST /themes/reload, GET /themes/quick-css, \
+          POST /themes/quick-css, GET /gpui/actions, POST /gpui/actions"
       }
    }
 
@@ -2079,7 +2473,7 @@ impl Platform for Desktop {
          ("Patches", patches),
       ];
       if config::load().developer_mode {
-         info.push(("Sunbird developer mode", "on".to_owned()));
+         info.push(("HaloCord developer mode", "on".to_owned()));
       }
       info
    }
@@ -2105,7 +2499,7 @@ impl Platform for Desktop {
             }
          })
          .collect();
-      let title = title.unwrap_or("Sunbird").to_owned();
+      let title = title.unwrap_or("HaloCord").to_owned();
       let picked = modal::ask(title, body, items, Duration::from_secs(600));
       Ok(u32::try_from(picked).ok())
    }
@@ -2115,9 +2509,20 @@ impl Platform for Desktop {
          PageControl::Segmented => gpui::hosted::has_segmented(),
          PageControl::Progress => gpui::hosted::has_progress(),
          PageControl::Slider => gpui::hosted::has_slider() && modal::has_entities(),
+         // Drawn out of plain divs: its thumbs need a press listener and
+         // the pointer to follow.
+         PageControl::Range => modal::listens() && phoenix_ui_desktop::has_pointer(),
          PageControl::Radio => gpui::hosted::has_radio(),
          PageControl::Checkbox => gpui::hosted::has_checkbox(),
          PageControl::Badge => gpui::hosted::has_badge(),
+         PageControl::Markup | PageControl::Panes => true,
+         PageControl::Tabs => modal::listens(),
+         PageControl::ContextMenu => modal::listens() && phoenix_ui_desktop::has_pointer(),
+         #[cfg(x86_desktop)]
+         PageControl::HoverRow => gpui::supports_hover_style(),
+         #[cfg(not(x86_desktop))]
+         PageControl::HoverRow => return Err(UiRefusal::NotOnThisPlatform),
+         PageControl::ServerIcon => server_icon::ready(),
       };
       if drawn && modal::hooked() && gpui::supports_push_any() {
          Ok(())
@@ -2138,6 +2543,29 @@ impl Platform for Desktop {
       context_menu::wasm_removed(action.id);
    }
 
+   fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+      if decoration == Decoration::MessageEdits
+            && !(edits::installed() && accessories::tints_body())
+         || decoration == Decoration::MessageToolbar
+            && !context_menu::supports(MenuTarget::MessageToolbar)
+         || decoration == Decoration::MessageMedia && !elements::grays()
+      {
+         // All of these are for x86-64 Windows and Linux alone.
+         return Err(if cfg!(x86_desktop) {
+            UiRefusal::NotFoundInThisBuild
+         } else {
+            UiRefusal::NotOnThisPlatform
+         });
+      }
+      Ok(())
+   }
+
+   fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
+      let place = context_menu::RowPlace::new(side, row).ok_or(UiRefusal::NotFoundInThisBuild)?;
+      context_menu::wasm_placed(id, place);
+      Ok(())
+   }
+
    fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
       gif_menu::added(action)
    }
@@ -2154,12 +2582,30 @@ impl Platform for Desktop {
       completions::removed(id);
    }
 
+   #[cfg(x86_desktop)]
+   fn fold_added(&self, fold: phoenix_runtime::MessageFold) -> Result<(), UiRefusal> {
+      folds::added(fold)
+   }
+
+   #[cfg(x86_desktop)]
+   fn fold_updated(&self, id: u64, messages: Vec<u64>) {
+      folds::updated(id, messages);
+   }
+
+   #[cfg(x86_desktop)]
+   fn fold_removed(&self, id: u64) {
+      folds::removed(id);
+   }
+
    fn decorator_added(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
+      // The hook that grays pictures goes in and out at a flush.
+      mana_theme::request_apply();
    }
 
    fn decorator_removed(&self, decorator: &WasmDecorator) {
       redecorate(decorator.decoration, None);
+      mana_theme::request_apply();
    }
 
    fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
@@ -2172,7 +2618,7 @@ impl Platform for Desktop {
    }
 
    #[cfg(windows)]
-   fn set_channel_sidebar_rows(&self, plugin: &str, anchors: &[SidebarAnchor]) {
+   fn set_channel_sidebar_rows(&self, plugin: &str, anchors: &[phoenix_runtime::SidebarAnchor]) {
       channel_sidebar_rows::publish(plugin, anchors);
    }
 
@@ -2197,7 +2643,11 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       Decoration::MessageContent
       | Decoration::MessageHeader
       | Decoration::MessageContentMarkup
-      | Decoration::MessageText => accessories::redecorate(id),
+      | Decoration::MessageText
+      | Decoration::MessageEdits
+      | Decoration::MessageRow
+      | Decoration::MessageToolbar
+      | Decoration::MessageMedia => accessories::redecorate(id),
       Decoration::ServerTooltip => server_tooltip::redecorate(id),
       Decoration::ProfileSection => {},
       Decoration::MemberName
@@ -2356,6 +2806,125 @@ fn start_shell() -> String {
    remote::dashboard_url()
 }
 
+/// The debug shell's `/gpui/actions`: `GET` lists Discord's unit actions, and
+/// `POST` runs the one `{"name"}` names, as its keystroke would.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn gpui_actions(method: &str, body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct Body {
+      name: String,
+   }
+   #[derive(serde::Serialize)]
+   struct Dispatched<'name> {
+      dispatched: &'name str,
+   }
+   if method == "GET" {
+      return remote::ok_json(&gpui_actions::names());
+   }
+   let Ok(Body { name }) = serde_json::from_slice::<Body>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"name\": \"namespace::Action\"}",
+      );
+   };
+   if !gpui_actions::names().contains(&name.as_str()) {
+      return remote::err(
+         "404 Not Found",
+         &format!("Discord has no unit action {name}"),
+      );
+   }
+   match gpui_actions::dispatch(&name) {
+      Ok(()) => remote::ok_json(&Dispatched { dispatched: &name }),
+      Err(err) => remote::err("503 Service Unavailable", &err.to_string()),
+   }
+}
+
+/// A GPUI action waits for a redraw of the main window, which only targeted
+/// redraw's targets can ask for.
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+fn gpui_actions(_method: &str, _body: &[u8]) -> remote::Reply {
+   remote::err(
+      "503 Service Unavailable",
+      "GPUI actions are not on this platform",
+   )
+}
+
+/// The debug shell's `/themes/quick-css` routes.
+fn quick_css_route(method: &str, body: &[u8]) -> remote::Reply {
+   #[derive(serde::Serialize)]
+   struct QuickCssReply {
+      quick_css: String,
+   }
+   #[derive(serde::Deserialize)]
+   struct QuickCssBody {
+      css: String,
+   }
+   #[derive(serde::Serialize)]
+   struct QuickCssSaved {
+      saved: bool,
+   }
+   if method == "GET" {
+      return remote::ok_json(&QuickCssReply {
+         quick_css: mana_theme::quick_css(),
+      });
+   }
+   if !mana_theme::is_supported() {
+      return remote::err(
+         "503 Service Unavailable",
+         "themes are not supported on this build",
+      );
+   }
+   let Ok(parsed) = serde_json::from_slice::<QuickCssBody>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"css\": \"...\"}",
+      );
+   };
+   match mana_theme::set_quick_css(&parsed.css) {
+      Ok(()) => remote::ok_json(&QuickCssSaved { saved: true }),
+      Err(err) => remote::err("409 Conflict", &err),
+   }
+}
+
+/// The debug shell's `/themes/elements` routes.
+fn elements_route(method: &str, path: &str, body: &[u8]) -> Option<remote::Reply> {
+   match (method, path) {
+      ("GET", "/themes/elements") => Some(remote::ok_json(&elements::recorded())),
+      ("POST", "/themes/elements") => Some(record_elements(body)),
+      ("POST", "/themes/elements/light") => Some(light_elements(body)),
+      _ => None,
+   }
+}
+
+/// Starts or stops recording the IDs of the containers Discord lays out.
+fn record_elements(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct RecordBody {
+      record: bool,
+      #[serde(default)]
+      reset:  bool,
+   }
+   let Ok(body) = serde_json::from_slice::<RecordBody>(body) else {
+      return remote::err(
+         "400 Bad Request",
+         "expected JSON body {\"record\": true, \"reset\": false}",
+      );
+   };
+   remote::ok_json(&elements::record(body.record, body.reset))
+}
+
+/// Paints over the containers at an ID path, or stops with none.
+fn light_elements(body: &[u8]) -> remote::Reply {
+   #[derive(serde::Deserialize)]
+   struct LightBody {
+      path: Option<Vec<String>>,
+   }
+   let Ok(body) = serde_json::from_slice::<LightBody>(body) else {
+      return remote::err("400 Bad Request", "expected JSON body {\"path\": [\"id\", ...] or null}");
+   };
+   remote::ok_json(&elements::light(body.path))
+}
+
 fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
    let Ok(request) = serde_json::from_slice::<DialogRequest>(body) else {
       return remote::err("400 Bad Request", "expected a JSON dialog request");
@@ -2400,7 +2969,7 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
          },
       );
    }
-   let title = request.title.unwrap_or_else(|| "Sunbird".to_owned());
+   let title = request.title.unwrap_or_else(|| "HaloCord".to_owned());
    let index = modal::ask(title, content, options, Duration::from_secs(120));
    remote::ok_json(&DialogAnswer { index })
 }
@@ -2443,12 +3012,12 @@ fn update_is_staged(update: &phoenix_runtime::update::Update) -> bool {
 }
 
 fn restart_after_update() {
-   let Some(slot) = phoenix_runtime::update::begin("Restarting Sunbird...") else {
+   let Some(slot) = phoenix_runtime::update::begin("Restarting HaloCord...") else {
       return;
    };
    std::thread::spawn(move || {
       if let Err(err) = recovery::restart() {
-         let msg = format!("Couldn't restart Sunbird: {err}");
+         let msg = format!("Couldn't restart HaloCord: {err}");
          slot.finish(Some(msg.clone()));
          phoenix_ui_desktop::toast(&msg);
       }
@@ -2462,7 +3031,7 @@ fn install_update(
 ) -> Result<String, String> {
    use phoenix_runtime::update;
 
-   let ready = format!("Updated to Sunbird {version}. Restart Sunbird to apply.");
+   let ready = format!("Updated to HaloCord {version}. Restart HaloCord to apply.");
    if update_is_staged(update) {
       return Ok(ready);
    }
@@ -2471,7 +3040,7 @@ fn install_update(
       // restart installs together with it.
       #[cfg(any(windows, target_os = "linux"))]
       discord_update::stage_for_loader(&|step| slot.step(step))?;
-      slot.step(format!("Downloading Sunbird {version}..."));
+      slot.step(format!("Downloading HaloCord {version}..."));
       recovery::install_loader(version, update)?;
       *INSTALLED_UPDATE
          .lock()
@@ -2503,8 +3072,8 @@ fn install_update(
       ready
    } else {
       format!(
-         "Updated loader to Sunbird {version}, but failed to stage {} plugin(s) ({}). Restart \
-          Sunbird to apply.",
+         "Updated loader to HaloCord {version}, but failed to stage {} plugin(s) ({}). Restart \
+          HaloCord to apply.",
          failed_plugins.len(),
          failed_plugins.join("; ")
       )
@@ -2547,15 +3116,24 @@ fn command_error(name: &str, err: &client_commands::Error) -> DiscordError {
    }
 }
 
-/// Runs the JSON command in `body` for the debug shell's `POST /commands`.
-fn command_route(body: &[u8]) -> remote::Reply {
-   match client_commands::run(&String::from_utf8_lossy(body)) {
-      Ok(reply) => {
-         serde_json::from_str::<serde_json::Value>(&reply).map_or_else(
-            |_| remote::err("502 Bad Gateway", "the command answered with invalid JSON"),
-            |reply| remote::ok_json(&reply),
-         )
-      },
-      Err(err) => remote::err("409 Conflict", &format!("{err:?}")),
+fn open_url(url: &str) -> Result<(), UiRefusal> {
+   // Windows may route discord:// to another client. Phoenix forwards a link
+   // passed on its command line to the running window.
+   #[cfg(windows)]
+   if url.strip_prefix("discord://-/users/").is_some_and(|id| id.parse::<u64>().is_ok()) {
+      return std::env::current_exe()
+         .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
+         .map(drop)
+         .map_err(|_| UiRefusal::Failed);
    }
+   phoenix_ui_desktop::open_url(url).map_err(|err| {
+      log::warn!("open {url}: {err}");
+      UiRefusal::Failed
+   })
+}
+
+/// Opens user `id`'s profile, off the UI thread since opening a URL can pump
+/// window messages.
+pub fn open_profile(id: u64) {
+   std::thread::spawn(move || open_url(&format!("discord://-/users/{id}")));
 }

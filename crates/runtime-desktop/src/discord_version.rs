@@ -5,6 +5,7 @@
 
 use std::{
    cmp::Ordering,
+   sync::OnceLock,
    time::Duration,
 };
 
@@ -21,6 +22,27 @@ use crate::{
 
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;
+
+/// The UTC day the running Discord's source was committed, once [`read_date`]
+/// read it.
+static DATE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Reads [`date`] from Discord's image, before the plugins load.
+pub fn read_date(ix: &crate::located::LazyIndex<'_>) {
+   DATE.get_or_init(|| {
+      let date = crate::located::BUILD_DATE.get(ix);
+      match &date {
+         Ok(date) => log::info!("discord build date: {date}"),
+         Err(err) => log::info!("discord build date: {err}, every plugin's min-discord passes"),
+      }
+      date.ok()
+   });
+}
+
+/// What `min-discord` is compared to.
+pub fn date() -> Option<String> {
+   DATE.get().cloned().flatten()
+}
 
 /// Compares the running Discord with the tested builds and shows a notice
 /// when it is none of them. Blocks on the network, so it runs off Discord's
@@ -68,11 +90,11 @@ pub fn check() {
    if dismissed(&supported) {
       return;
    }
-   let body = format!("Running {installed}, Sunbird is tested with {supported}. {advice}");
+   let body = format!("Running {installed}, HaloCord is tested with {supported}. {advice}");
    let actions = actions(prerelease, installable.as_ref(), supported);
    // Stays until closed, and comes back each start until it is dismissed.
    let notice = Notice {
-      source: "Sunbird".to_owned(),
+      source: "HaloCord".to_owned(),
       title: title.to_owned(),
       body: Some(body.clone()),
       accent: Some(WARNING),
@@ -99,14 +121,14 @@ fn wording(
    match order {
       Some(Ordering::Greater) if prerelease => {
          (
-            "Discord is newer than Sunbird Stable supports",
+            "Discord is newer than HaloCord Stable supports",
             if installable {
                format!(
-                  "Sunbird Prerelease is tested with this build. Switch to it, or install \
+                  "HaloCord Prerelease is tested with this build. Switch to it, or install \
                    Discord {supported} to stay on Stable."
                )
             } else {
-               "Sunbird Prerelease is tested with this build. Switch to it to keep every \
+               "HaloCord Prerelease is tested with this build. Switch to it to keep every \
                 feature on."
                   .to_owned()
             },
@@ -114,7 +136,7 @@ fn wording(
       },
       Some(Ordering::Less) => {
          (
-            "Discord is older than Sunbird supports",
+            "Discord is older than HaloCord supports",
             if installable {
                format!("Install Discord {supported} to update it.")
             } else {
@@ -124,7 +146,7 @@ fn wording(
       },
       Some(Ordering::Greater) => {
          (
-            "Discord is newer than Sunbird supports",
+            "Discord is newer than HaloCord supports",
             if installable {
                format!(
                   "Some features may not work on this build. Install Discord {supported} to go \
@@ -137,7 +159,7 @@ fn wording(
       },
       Some(Ordering::Equal) | None => {
          (
-            "Discord is not a build Sunbird supports",
+            "Discord is not a build HaloCord supports",
             "Some features may not work.".to_owned(),
          )
       },

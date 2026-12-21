@@ -42,8 +42,6 @@ const SUBTEXT: &[u8] = b"account-subtext";
 const QUEST_OPEN: [&[u8]; 2] = [b"quest-bar-expansion", b"quest-bar-bounty-expansion"];
 /// Drawn while the Quest bar is shut.
 const QUEST_SHUT: &[u8] = b"quest-bar-collapsed";
-/// The Quest bar's outer boxes, whose layout is logged once.
-const QUEST_PARTS: [&[u8]; 3] = [b"quest-bar", b"quest-bar-container", b"quest-bar-card"];
 /// `Display::Flex`, a row unless the div says otherwise.
 const DISPLAY_FLEX: u8 = 1;
 const OVERFLOW_HIDDEN: u8 = 2;
@@ -64,7 +62,9 @@ pub enum Fit {
 pub enum Quest {
    Open,
    Shut,
-   Part,
+   Bar,
+   Container,
+   Card,
 }
 
 /// Which fit `id` takes. `account` is whether the account row's arrows are
@@ -82,8 +82,11 @@ pub fn fit_for(id: &[u8], account: bool) -> Option<Fit> {
    if id == QUEST_SHUT {
       return Some(Fit::Quest(Quest::Shut));
    }
-   if QUEST_PARTS.contains(&id) {
-      return Some(Fit::Quest(Quest::Part));
+   match id {
+      b"quest-bar" => return Some(Fit::Quest(Quest::Bar)),
+      b"quest-bar-container" => return Some(Fit::Quest(Quest::Container)),
+      b"quest-bar-card" => return Some(Fit::Quest(Quest::Card)),
+      _ => {},
    }
    if !account {
       return None;
@@ -126,7 +129,7 @@ pub fn apply(fit: Fit, div: *mut RawDiv) {
       Fit::Gear => square(div, &tune, true),
       Fit::Button => square(div, &tune, false),
       Fit::Subtext => subtext(div, &tune),
-      Fit::Quest(part) => crate::user_panel::note_quest(part, div),
+      Fit::Quest(part) => crate::user_panel::note_quest(part, div, &tune),
    }
 }
 
@@ -271,7 +274,9 @@ mod tests {
       assert_eq!(fit_for(b"quest-bar-expansion", false), Some(Fit::Quest(Quest::Open)));
       assert_eq!(fit_for(b"quest-bar-bounty-expansion", true), Some(Fit::Quest(Quest::Open)));
       assert_eq!(fit_for(b"quest-bar-collapsed", false), Some(Fit::Quest(Quest::Shut)));
-      assert_eq!(fit_for(b"quest-bar-container", false), Some(Fit::Quest(Quest::Part)));
+      assert_eq!(fit_for(b"quest-bar-container", false), Some(Fit::Quest(Quest::Container)));
+      assert_eq!(fit_for(b"quest-bar", true), Some(Fit::Quest(Quest::Bar)));
+      assert_eq!(fit_for(b"quest-bar-card", false), Some(Fit::Quest(Quest::Card)));
       assert_eq!(fit_for(b"quest-bar-cta", false), None);
    }
 

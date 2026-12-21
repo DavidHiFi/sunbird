@@ -71,7 +71,10 @@ pub(super) fn render(
          let installed: HashSet<String> = all.iter().map(|plugin| plugin.name.clone()).collect();
          catalog::render_tab(b, column, &installed, ui, search)
       },
-      Tab::Themes => themes::render_tab(b, column),
+      Tab::Themes => {
+         let search = crate::modal::store_search_field(app, window);
+         themes::render_tab(b, column, search)
+      },
       Tab::General => general::render_tab(b, column),
       Tab::Updater => b.push_div(column, general::updater_card(b)),
    };

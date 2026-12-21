@@ -6,9 +6,7 @@ use std::{
    ffi::{
       CStr,
       c_char,
-      c_void,
    },
-   mem::transmute,
    ptr,
    slice,
 };
@@ -21,44 +19,18 @@ use phoenix_runtime::fetch::{
    TIMEOUT_MS,
 };
 
-type Id = *mut c_void;
-type Sel = *const c_void;
+use crate::objc::{
+   Id,
+   class,
+   objc_autoreleasePoolPop,
+   objc_autoreleasePoolPush,
+   send,
+};
 
 const UTF8: usize = 4;
 
-#[link(name = "objc")]
-unsafe extern "C" {
-   fn objc_getClass(name: *const c_char) -> Id;
-   fn sel_registerName(name: *const c_char) -> Sel;
-   fn objc_msgSend();
-   fn objc_autoreleasePoolPush() -> *mut c_void;
-   fn objc_autoreleasePoolPop(pool: *mut c_void);
-}
-
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
-
-/// `objc_msgSend` cast to one method's signature, which arm64 requires since
-/// it passes no argument count.
-macro_rules! send {
-   ($receiver:expr, $selector:literal $(, $arg:expr => $kind:ty)* ; $ret:ty) => {{
-      // SAFETY: the signature matches the selector's Foundation declaration.
-      let send = unsafe {
-         transmute::<unsafe extern "C" fn(), unsafe extern "C" fn(Id, Sel $(, $kind)*) -> $ret>(
-            objc_msgSend,
-         )
-      };
-      // SAFETY: a NUL-terminated selector name.
-      let selector = unsafe { sel_registerName(concat!($selector, "\0").as_ptr().cast()) };
-      // SAFETY: the receiver is a live object of a class that has the selector.
-      unsafe { send($receiver, selector $(, $arg)*) }
-   }};
-}
-
-fn class(name: &CStr) -> Id {
-   // SAFETY: a NUL-terminated class name.
-   unsafe { objc_getClass(name.as_ptr()) }
-}
 
 /// An autoreleased `NSString` of `text`.
 fn string(text: &str) -> Id {
@@ -86,6 +58,58 @@ fn text(string: Id) -> String {
    unsafe { CStr::from_ptr(utf8) }
       .to_string_lossy()
       .into_owned()
+}
+
+/// Points the fat client at the Phoenix engine before it reads its launch
+/// defaults, so it boots into Phoenix instead of switching engines mid-flight
+pub fn force_engine() {
+   // SAFETY: popped below on the same thread.
+   let pool = unsafe { objc_autoreleasePoolPush() };
+   let defaults = send!(
+      send!(class(c"NSUserDefaults"), "alloc"; Id),
+      "initWithSuiteName:",
+      string("discord_fat_client") => Id;
+      Id
+   );
+   if defaults.is_null() {
+      log::warn!("engine: NSUserDefaults unavailable, keeping the current engine");
+   } else {
+      let launch = text(send!(
+         defaults,
+         "stringForKey:",
+         string("launch_client") => Id;
+         Id
+      ));
+      let unhealthy = send!(
+         defaults,
+         "integerForKey:",
+         string("unhealthy_phoenix_launches") => Id;
+         isize
+      );
+      if launch != "phoenix" {
+         log::info!("engine: launch_client {launch:?} -> \"phoenix\"");
+         send!(
+            defaults,
+            "setObject:forKey:",
+            string("phoenix") => Id,
+            string("launch_client") => Id;
+            ()
+         );
+      }
+      if unhealthy != 0 {
+         log::info!("engine: unhealthy_phoenix_launches {unhealthy} -> 0");
+         send!(
+            defaults,
+            "setInteger:forKey:",
+            0isize => isize,
+            string("unhealthy_phoenix_launches") => Id;
+            ()
+         );
+      }
+      send!(defaults, "release"; ());
+   }
+   // SAFETY: the pool pushed above.
+   unsafe { objc_autoreleasePoolPop(pool) };
 }
 
 pub fn send(request: &Request) -> Result<Response, FetchError> {

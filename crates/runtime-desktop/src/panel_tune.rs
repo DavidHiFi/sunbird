@@ -29,6 +29,12 @@ pub struct Tune {
    pub quest_room:     f32,
    /// How far down the room the Quest bar starts.
    pub quest_top:      f32,
+   /// Extra clearance for the expiry line above the collapsed card's body.
+   pub quest_header:   f32,
+   /// Extra space at the top and left of the completed collapsed body.
+   pub quest_indent: f32,
+   pub quest_shift: f32,
+   pub quest_outer: f32,
    /// Draws an opaque card behind the Quest bar, so nothing reads through.
    pub quest_card:     bool,
    /// The card's corner radius.
@@ -75,6 +81,9 @@ pub struct Tune {
    pub rail_icon:      f32,
    /// A plugin's counts, like online friends and servers, share one button.
    pub rail_stack:     bool,
+   /// Settings sits on the window's own blur, with the chat under it hidden
+   /// while it is open. Off lays it on the theme's main colour made solid.
+   pub settings_glass: bool,
    /// Milliseconds the pointer rests on an account button before its
    /// tooltip shows, up to 5000.
    pub tooltip_delay:  u16,
@@ -83,6 +92,11 @@ pub struct Tune {
 const DEFAULT: Tune = Tune {
    quest_room:    96.0,
    quest_top:     0.0,
+   // The deadline ends 22 px from the top. Leave a gap before the progress ring.
+   quest_header:  32.0,
+   quest_indent:  0.0,
+   quest_shift:   0.0,
+   quest_outer:   0.0,
    quest_card:    true,
    quest_radius:  8.0,
    account_box:   36.0,
@@ -104,6 +118,7 @@ const DEFAULT: Tune = Tune {
    rail_radius:   16.0,
    rail_icon:     22.0,
    rail_stack:    true,
+   settings_glass: true,
    tooltip_delay: 250,
 };
 
@@ -146,6 +161,10 @@ impl Tune {
          match key.trim() {
             "quest_room" => set_px(&mut tune.quest_room),
             "quest_top" => set_px(&mut tune.quest_top),
+            "quest_header" => set_px(&mut tune.quest_header),
+            "quest_indent" => set_px(&mut tune.quest_indent),
+            "quest_shift" => set_px(&mut tune.quest_shift),
+            "quest_outer" => set_px(&mut tune.quest_outer),
             "quest_card" => set_on(&mut tune.quest_card),
             "quest_radius" => set_px(&mut tune.quest_radius),
             "account_box" | "pair_width" => set_px(&mut tune.account_box),
@@ -167,6 +186,7 @@ impl Tune {
             "rail_radius" => set_px(&mut tune.rail_radius),
             "rail_icon" => set_px(&mut tune.rail_icon),
             "rail_stack" => set_on(&mut tune.rail_stack),
+            "settings_glass" => set_on(&mut tune.settings_glass),
             "tooltip_delay" => {
                if let Ok(ms) = value.parse::<u16>() {
                   tune.tooltip_delay = ms.min(5000);
@@ -176,6 +196,10 @@ impl Tune {
          }
       }
       tune.ping_every = tune.ping_every.max(5.0);
+      tune.quest_header = tune.quest_header.min(40.0);
+      tune.quest_indent = tune.quest_indent.min(64.0);
+      tune.quest_shift = tune.quest_shift.min(32.0);
+      tune.quest_outer = tune.quest_outer.min(32.0);
       tune.rail_blob = tune.rail_blob.max(24.0);
       tune
    }
@@ -229,6 +253,19 @@ mod tests {
    use super::Tune;
 
    #[test]
+   fn collapsed_quest_offsets_are_bounded() {
+      let tune = Tune::parse("quest_shift=300\nquest_indent=900\nquest_outer=-12");
+      assert_eq!((tune.quest_shift, tune.quest_indent, tune.quest_outer), (32.0, 64.0, 0.0));
+   }
+
+   #[test]
+   fn quest_header_is_bounded_and_resettable() {
+      assert_eq!(Tune::parse("quest_header=0").quest_header, 0.0);
+      assert_eq!(Tune::parse("quest_header=90").quest_header, 40.0);
+      assert_eq!(Tune::parse("quest_header=NaN").quest_header, 32.0);
+   }
+
+   #[test]
    fn the_static_cache_starts_at_the_defaults() {
       assert_eq!(super::CACHE.lock().unwrap().tune, Tune::default());
    }
@@ -245,6 +282,12 @@ mod tests {
       assert!(!tune.footer_memory);
       assert!((tune.rail_blob - 48.0).abs() < f32::EPSILON);
       assert!(tune.footer_ping);
+   }
+
+   #[test]
+   fn settings_glass_is_on_by_default_and_can_be_turned_off() {
+      assert!(Tune::default().settings_glass);
+      assert!(!Tune::parse("settings_glass=off").settings_glass);
    }
 
    #[test]

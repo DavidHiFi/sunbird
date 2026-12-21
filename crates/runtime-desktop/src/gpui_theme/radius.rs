@@ -288,6 +288,8 @@ mod abi {
          unsafe { crate::gpui_theme::meters::paint(a1) }
       };
       let _draw = super::NativeDraw::enter(a0);
+      #[cfg(x86_desktop)]
+      let _drawn = crate::elements::sharp::Drawn::enter(a1);
       // SAFETY: forwarding Win64 register arguments to `orig`.
       unsafe { orig(a0, a1, a2, a3) }
    }

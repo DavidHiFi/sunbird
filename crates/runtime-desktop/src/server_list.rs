@@ -59,6 +59,7 @@ pub struct Button {
    pub id:    u64,
    pub label: String,
    pub icon:  Option<&'static str>,
+   pub ghost: bool,
    /// The owning plugin's name, so the row draws in one stable order
    /// instead of the order the plugins happened to start in.
    pub name:  String,
@@ -127,7 +128,6 @@ const LABELLED_ICON_PX: f32 = 12.0;
 const ICON_GAP_PX: f32 = 4.0;
 /// Room kept between a pill's content and its left and right edges.
 const PAD_X_PX: f32 = 2.0;
-const PAD_Y_PX: f32 = 4.0;
 const LINE_PX: f32 = FONT_PX + 3.0;
 /// One line of label sits in a box as tall as an icon alone, so a row of
 /// pills lines up.
@@ -240,6 +240,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = ORIGINAL.set(original);
       log::info!("server list: hooked the entries @ {entries:#x}");
+      crate::folder_column::install(image, ix);
+      crate::rail_row::install(image, ix);
+      crate::folder_toggle::install(ix);
+      crate::server_icon::install(ix);
    }
 }
 
@@ -271,6 +275,12 @@ pub fn remove(ids: &[u64]) {
       REMEASURE.store(true, Ordering::Release);
       invalidate();
    }
+}
+
+/// Has the list measure every entry again at its next render, and redraws.
+pub fn remeasure() {
+   REMEASURE.store(true, Ordering::Release);
+   invalidate();
 }
 
 pub fn invalidate() {
@@ -309,8 +319,48 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
          }
       }
    }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folder_toggle::apply(rail, cx)));
+   // SAFETY: the render hands its live `Context<Rail>` on the UI thread.
+   unsafe { crate::server_icon::capture(cx) };
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
-   unsafe { (heights.render)(out, rail, window, cx) }
+   let out = unsafe { (heights.render)(out, rail, window, cx) };
+   if crate::folder_column::ready() {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         // The row stands in for the list, so it gets the buttons too.
+         let entry = |slot, index, state: crate::rail_row::State| {
+            let [count, marked, media] = state.arguments();
+            let (window, cx) = (window as usize, cx as usize);
+            !item(slot, rail, index, count, marked, media, window, cx).is_null()
+         };
+         if crate::rail_row::wrap(out, rail, window, entry) {
+            crate::folder_column::give_way();
+         } else {
+            crate::folder_column::wrap(out, rail, window, cx, |slot, index| {
+               draw(slot, rail, index, window, cx)
+            });
+         }
+      }));
+   }
+   out
+}
+
+/// Draws entry `index` into `slot` as the list does, with the render's own
+/// window and `cx`.
+fn draw(
+   slot: *mut RawAnyElement,
+   rail: *mut u8,
+   index: usize,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> bool {
+   let Some(original) = ORIGINAL.get() else {
+      return false;
+   };
+   // SAFETY: the list calls the drawer with its `Rail`, the window, `cx` and
+   // zero for the three small arguments between, as here inside the list's
+   // render.
+   let returned = unsafe { original(slot, rail, index, 0, 0, 0, window as usize, cx as usize) };
+   !returned.is_null()
 }
 
 extern "C" fn item(
@@ -326,17 +376,29 @@ extern "C" fn item(
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
+   if !crate::rail_row::drawing() {
+      let _ = panic::catch_unwind(|| crate::rail_row::saw(index, a3, a4, a5, a6));
+   }
+   let hidden = panic::catch_unwind(|| crate::folder_column::hide(rail, index))
+      .ok()
+      .flatten();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
+   drop(hidden);
    if index == HOME && !returned.is_null() {
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         if crate::folder_toggle::wants_home() {
+            crate::folder_toggle::listen_home(returned);
+         }
+         decorate(returned);
+      }));
    }
    returned
 }
 
-/// Puts Home's element, which `sret` holds, in a column above the buttons.
-/// Everything is built before Home moves, so nothing that can fail runs
-/// while `sret` is empty.
+/// Puts Home's element, which `sret` holds, in a column above the buttons, or
+/// before them in the server row. Everything is built before Home moves, so
+/// nothing that can fail runs while `sret` is empty.
 fn decorate(sret: *mut RawAnyElement) {
    let tune = crate::panel_tune::get();
    let mut buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -369,12 +431,18 @@ fn decorate(sret: *mut RawAnyElement) {
    if cells.is_empty() {
       return;
    }
-   let Some(mut column) = v_stack(GAP_PX) else {
+   let row = crate::rail_row::drawing();
+   let stack = if row { h_row(0.0, false) } else { v_stack(GAP_PX) };
+   let Some(mut column) = stack else {
       return;
    };
    style_div(&mut column, |s| {
       s.set(s.at.align_items, ALIGN_CENTER);
-      s.length(s.at.padding[2], gpui_px(GAP_PX));
+      if row {
+         crate::rail_row::beside_home(s);
+      } else {
+         s.length(s.at.padding[2], gpui_px(GAP_PX));
+      }
    });
    // SAFETY: moves Home's element out of `sret`, which gets it back or the
    // column holding it.
@@ -384,7 +452,12 @@ fn decorate(sret: *mut RawAnyElement) {
       unsafe { ptr::write(sret, home) };
       return;
    }
-   for (id, label, cell) in cells {
+   let mut first = true;
+   for (id, label, mut cell) in cells {
+      if row && first {
+         style_div(&mut cell, crate::rail_row::next_to_home);
+      }
+      first = false;
       if crate::composer::buttons::tooltips_ready() {
          if let Some(mut any) =
             crate::composer::buttons::wrap_tooltip(cell, id, &label, "sunbird-server-list")
@@ -396,6 +469,7 @@ fn decorate(sret: *mut RawAnyElement) {
       }
    }
    write_any(column, sret);
+   crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
 }
 
 /// Whether a button is an icon with a short number or word, which fits a
@@ -409,7 +483,7 @@ fn is_count(button: &Button, tune: &Tune) -> bool {
 
 /// A button shaped like a server folder: `width` wide, at least as tall as
 /// the rail's blobs, on the surface the rail's own controls use.
-fn blob(id: u64, width: f32, stacked: bool, tune: &Tune) -> Option<RawDiv> {
+fn blob(id: u64, width: f32, stacked: bool, ghost: bool, tune: &Tune) -> Option<RawDiv> {
    let palette = sunbird_palette();
    let mut blob = if stacked { v_stack(0.0)? } else { h_row(0.0, false)? };
    style_div(&mut blob, |s| {
@@ -421,14 +495,27 @@ fn blob(id: u64, width: f32, stacked: bool, tune: &Tune) -> Option<RawDiv> {
       s.set(s.at.justify_content, JUSTIFY_CENTER);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      s.solid_background(color_to_hsla(palette.bg_surface, None));
+      if ghost {
+         // On the pill, since a color of the label's own would hide the hover's.
+         s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
+      } else {
+         s.solid_background(color_to_hsla(palette.bg_surface, None));
+      }
    });
+   #[cfg(x86_desktop)]
+   if ghost {
+      gpui::hover_style(&mut blob, &format!("sunbird-server-list-ghost-{id}"), |s| {
+         s.hsla(s.at.text_color, color_to_hsla(palette.text, None));
+      });
+   }
    #[cfg(all(windows, x86_desktop))]
-   gpui::hover_background(
-      &mut blob,
-      &format!("sunbird-server-list-button-{id}"),
-      color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
-   );
+   if !ghost {
+      gpui::hover_background(
+         &mut blob,
+         &format!("sunbird-server-list-button-{id}"),
+         color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
+      );
+   }
    #[cfg(not(all(windows, x86_desktop)))]
    let _ = id;
    Some(blob)
@@ -479,7 +566,7 @@ fn badge(text: &str) -> Option<RawDiv> {
 /// count's press.
 fn stack(group: &[Button], tune: &Tune) -> Option<RawDiv> {
    let color = color_to_hsla(sunbird_palette().text_muted, None);
-   let mut blob = blob(group.first()?.id, tune.rail_blob, true, tune)?;
+   let mut blob = blob(group.first()?.id, tune.rail_blob, true, group.first()?.ghost, tune)?;
    for button in group {
       let mut row = h_row(ICON_GAP_PX, false)?;
       style_div(&mut row, |s| {
@@ -526,7 +613,7 @@ fn pill(button: &Button, tune: &Tune) -> Option<RawDiv> {
    } else {
       layout(&parts, tune.rail_blob)
    };
-   let mut pill = blob(button.id, layout.width, layout.stacked, tune)?;
+   let mut pill = blob(button.id, layout.width, layout.stacked, button.ghost, tune)?;
    if !layout.stacked && parts.icon && parts.text.is_some() && !badged {
       style_div(&mut pill, |s| s.length(s.at.gap[0], gpui_px(ICON_GAP_PX)));
    }
@@ -641,6 +728,7 @@ mod tests {
          label: label.to_owned(),
          icon:  icon.then_some("icon"),
          name:  "plugin".to_owned(),
+         ghost: false,
       };
       is_count(&button, &Tune::default())
    }

@@ -26,6 +26,7 @@ use crate::patches::{
       message_part,
    },
    menu::SheetBody,
+   profile::profile_avatar,
    tabs,
 };
 
@@ -46,8 +47,17 @@ pub enum Target {
    Timestamp,
    /// The message long-press menu, above Delete.
    Action,
+   /// The first rows of the message long-press menu.
+   ActionTop,
+   /// The menu a held channel opens, above its last group.
+   ChannelAction,
+   /// A server's menu, above its last group.
+   ServerAction,
    /// The end of a profile's main tab.
    Profile,
+   /// After the display name in a profile's header, drawing the member
+   /// decorations.
+   ProfileName,
    /// A tab after a profile's own tabs. Plugins add these; the page that goes
    /// with each is drawn at [`Target::TabPage`].
    Tab,
@@ -62,13 +72,17 @@ pub enum Target {
 }
 
 impl Target {
-   pub const ALL: [Self; 11] = [
+   pub const ALL: [Self; 15] = [
       Self::Header,
       Self::Composer,
       Self::Content,
       Self::Timestamp,
       Self::Action,
+      Self::ActionTop,
+      Self::ChannelAction,
+      Self::ServerAction,
       Self::Profile,
+      Self::ProfileName,
       Self::Tab,
       Self::TabPage,
       Self::Member,
@@ -80,6 +94,7 @@ impl Target {
    pub const fn drawn_by(self) -> Self {
       match self {
          Self::TabPage => Self::Tab,
+         Self::ProfileName => Self::Member,
          other => other,
       }
    }
@@ -90,8 +105,13 @@ impl Target {
          Self::Composer => aid == aids::COMPOSER_EXPRESSIONS,
          Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
-         Self::Action => aid == aids::MESSAGE_ACTIONS,
-         Self::Profile | Self::Tab | Self::TabPage => aid == aids::PROFILE_TAB_PAGES,
+         Self::Action | Self::ActionTop => aid == aids::MESSAGE_ACTIONS,
+         // Discord names nothing in this menu, so its sheet is the anchor.
+         Self::ChannelAction => aid.is_empty(),
+         Self::ServerAction => aid == aids::SERVER_MENU_BUTTON,
+         Self::Profile | Self::ProfileName | Self::Tab | Self::TabPage => {
+            aid == aids::PROFILE_TAB_PAGES
+         },
          Self::Member => {
             aids::snowflake(aid, aids::MEMBER_ROW_PREFIX).is_some()
                || aids::snowflake(aid, aids::DM_ROW_PREFIX).is_some()
@@ -135,11 +155,19 @@ impl Target {
             Some(Placement {
                parent: groups,
                before: delete,
-               place:  seen
-                  .long_pressed
-                  .clone()
-                  .unwrap_or(Place::Screen),
+               place:  seen.menu_on.clone().unwrap_or(Place::Screen),
             })
+         },
+         Self::ActionTop => {
+            let first = *mirror.kids(*mirror.kids(id).last()?).first()?;
+            Some(Placement {
+               parent: first,
+               before: mirror.kids(first).first().copied(),
+               place:  seen.menu_on.clone().unwrap_or(Place::Screen),
+            })
+         },
+         Self::ChannelAction | Self::ServerAction => {
+            self.place_in_menu(mirror, id, seen.menu_on.clone()?)
          },
          Self::Profile => {
             // Phoenix nests the sections six levels under the pages row.
@@ -152,6 +180,10 @@ impl Target {
                before: None,
                place:  Place::User(seen.profile_user.clone()),
             })
+         },
+         Self::ProfileName => {
+            let user = seen.profile_user.clone()?;
+            after(mirror, profile_name(mirror, id)?, Place::User(Some(user)))
          },
          Self::Tab => {
             let strip = tab_row(mirror, id)?;
@@ -173,7 +205,7 @@ impl Target {
                Some(user) => Place::User(Some(user.to_owned())),
                None => Place::Channel(aids::snowflake(aid, aids::DM_ROW_PREFIX)?.to_owned()),
             };
-            after(mirror, member_name(mirror, id)?.0, place)
+            after(mirror, member_name(mirror, id, aid)?.0, place)
          },
          Self::Author => after(mirror, id, Place::Message(message_part(aid)?.1.to_owned())),
          Self::GifPicker => {
@@ -186,6 +218,28 @@ impl Target {
       }
    }
 
+   /// Where rows go in the menu on `place`, above its last group, which holds
+   /// Leave Server in servers that are not yours.
+   fn place_in_menu(self, mirror: &Mirror, id: i32, place: Place) -> Option<Placement> {
+      let groups = match (self, &place) {
+         (Self::ChannelAction, Place::Channel(_)) => channel_groups(mirror, id)?,
+         (Self::ServerAction, Place::Guild(_)) => server_groups(mirror, id)?,
+         _ => return None,
+      };
+      let last = *mirror.kids(groups).last()?;
+      mirror.has_kids(last).then_some(Placement {
+         parent: groups,
+         before: Some(last),
+         place,
+      })
+   }
+
+   /// Whether this target is a menu's rows, whose `visible` is asked each time
+   /// one opens.
+   pub const fn menu(self) -> bool {
+      matches!(self, Self::ChannelAction | Self::ServerAction)
+   }
+
    /// Whether drawing this target needs a plugin's `render` or `visible`.
    pub const fn evaluates(self) -> bool {
       matches!(
@@ -193,6 +247,7 @@ impl Target {
          Self::Content
             | Self::Timestamp
             | Self::Profile
+            | Self::ProfileName
             | Self::TabPage
             | Self::Member
             | Self::Author
@@ -203,7 +258,7 @@ impl Target {
    /// without tags, which would leave decorations at the row's far end.
    pub fn stretched_name(mirror: &Mirror, id: i32, aid: &str) -> Option<i32> {
       aids::snowflake(aid, aids::DM_ROW_PREFIX)?;
-      match member_name(mirror, id)? {
+      match member_name(mirror, id, aid)? {
          (name, 2) => Some(name),
          _ => None,
       }
@@ -216,21 +271,79 @@ impl Target {
    }
 }
 
-/// The name in member or DM row `id`, the first leaf of its name column,
-/// and how deep it is there.
-///
-/// `row > [avatar, column > [names > [name, tags…], …]]`, where a DM with
-/// tags has its names one row further down, and one without has the name
-/// right in the row with the time.
-fn member_name(mirror: &Mirror, id: i32) -> Option<(i32, usize)> {
-   let mut name = *mirror.kids(id).get(1)?;
-   for depth in 0..4 {
-      let Some(first) = mirror.kids(name).first() else {
-         return Some((name, depth));
-      };
-      name = *first;
+/// Whether there is text at or under `node`, at most six levels down.
+fn has_text(mirror: &Mirror, node: i32) -> bool {
+   mirror
+      .search(node, 6, &|node| {
+         (mirror.kind(node) == Some(&ViewKind::Text)).then_some(())
+      })
+      .is_some()
+}
+
+/// The display name of the profile whose tab pages are `pages`: the first
+/// text in the block after the avatar's, at the nearest level that has one.
+fn profile_name(mirror: &Mirror, pages: i32) -> Option<i32> {
+   let mut avatar = profile_avatar(mirror, pages)?;
+   loop {
+      let parent = mirror.parent(avatar)?;
+      let siblings = mirror.kids(parent);
+      if let Some(at) = siblings.iter().position(|node| *node == avatar)
+         && let Some(info) = siblings.get(at + 1)
+         && let Some(heading) = mirror.kids(*info).first()
+         && let Some(name) = mirror.kids(*heading).first().copied()
+         && has_text(mirror, name)
+      {
+         return Some(name);
+      }
+      if mirror.accessibility_id(parent) == Some(aids::PROFILE_SCROLL) {
+         return None;
+      }
+      avatar = parent;
    }
-   None
+}
+
+/// The display-name node in member or DM row `id`, and how deep it sits under
+/// the row's content column.
+///
+/// Member rows hold `column > names > [name, tags…]` (depth 2). DM rows wrap
+/// `names` in `top > [names, time]` (depth 3), or put plain `Text` directly in
+/// `top` (depth 2). Stopping at `max_depth` keeps Nitro display-name wrapper
+/// views intact so icons sit in `names` beside the wrapper rather than inside
+/// its gradient layers.
+fn member_name(mirror: &Mirror, id: i32, aid: &str) -> Option<(i32, usize)> {
+   let max_depth = if aids::snowflake(aid, aids::DM_ROW_PREFIX).is_some() {
+      3
+   } else {
+      2
+   };
+   let mut name = *mirror.kids(id).get(1)?;
+   for depth in 0..max_depth {
+      if mirror.kind(name) == Some(&ViewKind::Text) {
+         return Some((name, depth));
+      }
+      name = *mirror.kids(name).first()?;
+   }
+   has_text(mirror, name).then_some((name, max_depth))
+}
+
+/// The groups of rows in a channel's menu:
+/// `sheet > scroll > view > column > [header, groups]`.
+fn channel_groups(mirror: &Mirror, sheet: i32) -> Option<i32> {
+   let mut column = sheet;
+   for _ in 0..3 {
+      column = *mirror.kids(column).first()?;
+   }
+   match mirror.kids(column) {
+      [_, .., groups] => Some(*groups),
+      _ => None,
+   }
+}
+
+/// The groups of rows in a server's menu:
+/// `column > [view > header > [name, buttons > [.., button, ..]], groups]`.
+fn server_groups(mirror: &Mirror, button: i32) -> Option<i32> {
+   let header = mirror.parent(mirror.parent(mirror.parent(button)?)?)?;
+   after(mirror, header, Place::Screen)?.before
 }
 
 /// Right after `node`, among its siblings.
@@ -306,7 +419,9 @@ pub fn tab_row(mirror: &Mirror, pager: i32) -> Option<TabRow> {
 /// What the dispatches and batches showed about the screen.
 #[derive(Default)]
 pub struct Seen {
-   pub long_pressed: Option<Place>,
+   /// What the menu that opens next is on: the row last held, or the server
+   /// whose name was pressed.
+   pub menu_on:      Option<Place>,
    pub profile_user: Option<String>,
 }
 
@@ -563,15 +678,28 @@ impl Templates {
                })
                .collect()
          },
-         Target::Action => self.action_group(contributions, place, outcome),
-         Target::Member | Target::Author => {
+         Target::Action | Target::ChannelAction => {
+            self.group(Self::action_rows(contributions, place, outcome))
+         },
+         Target::ServerAction => {
+            without_icons(self.group(Self::action_rows(contributions, place, outcome)))
+         },
+         Target::ActionTop => {
+            // In Discord's first group, so its own first row is never last.
+            let mut kids = self.group_kids(Self::action_rows(contributions, place, outcome), false);
+            if !kids.is_empty() {
+               kids.push(Draft::from_node(&templates().divider));
+            }
+            kids
+         },
+         Target::Member | Target::Author | Target::ProfileName => {
             contributions
                .iter()
                .filter_map(|contribution| {
                   let Some(Outcome::Text(Some(rendered))) = outcome(contribution) else {
                      return None;
                   };
-                  decoration(&rendered, target == Target::Member)
+                  decoration(&rendered, target != Target::Author)
                })
                .collect()
          },
@@ -670,13 +798,12 @@ impl Templates {
          .collect()
    }
 
-   fn action_group(
-      &self,
+   fn action_rows(
       contributions: &[&Contribution],
       place: &Place,
       outcome: &impl Fn(&Contribution) -> Option<Outcome>,
-   ) -> Vec<Draft> {
-      let rows = contributions
+   ) -> Vec<MenuRow> {
+      contributions
          .iter()
          .filter(|contribution| {
             !contribution.conditional || matches!(outcome(contribution), Some(Outcome::Shown(true)))
@@ -697,12 +824,22 @@ impl Templates {
                )),
             }
          })
-         .collect();
-      self.group(rows)
+         .collect()
    }
 
    /// `rows` in one rounded group, styled like the message menu's rows.
    fn group(&self, rows: Vec<MenuRow>) -> Vec<Draft> {
+      if rows.is_empty() {
+         return Vec::new();
+      }
+      let mut group = Draft::from_node(&templates().group);
+      group.kids = self.group_kids(rows, true);
+      vec![group]
+   }
+
+   /// A group's `rows` and the lines between them, the last one rounded when
+   /// the group `ends` there.
+   fn group_kids(&self, rows: Vec<MenuRow>, ends: bool) -> Vec<Draft> {
       let layouts = templates();
       let count = rows.len();
       let mut kids = Vec::new();
@@ -718,12 +855,12 @@ impl Templates {
             draft.set(corner, None);
          }
          let round = Some(Value::F64(12.0));
-         if count == 1 {
+         if count == 1 && ends {
             draft.set(Prop::RADIUS, round);
          } else if index == 0 {
             draft.set(Prop::RADIUS_TOP_LEFT, round.clone());
             draft.set(Prop::RADIUS_TOP_RIGHT, round);
-         } else if index == count - 1 {
+         } else if index == count - 1 && ends {
             draft.set(Prop::RADIUS_BOTTOM_LEFT, round.clone());
             draft.set(Prop::RADIUS_BOTTOM_RIGHT, round);
          }
@@ -755,12 +892,7 @@ impl Templates {
          }
          kids.push(draft);
       }
-      if kids.is_empty() {
-         return Vec::new();
-      }
-      let mut group = Draft::from_node(&layouts.group);
-      group.kids = kids;
-      vec![group]
+      kids
    }
 
    /// Resolves a menu icon name: a URI with `://` passes through; an
@@ -833,6 +965,18 @@ impl Templates {
          },
       )
    }
+}
+
+/// `groups` of rows like the server menu's, whose rows have no icons.
+fn without_icons(mut groups: Vec<Draft>) -> Vec<Draft> {
+   for row in groups.iter_mut().flat_map(|group| &mut group.kids) {
+      if row.press.is_some() {
+         row.kids[0].kids.remove(0);
+      } else {
+         row.set(Prop::PADDING, Some(Value::Rect([12.0, 0.0, 0.0, 0.0])));
+      }
+   }
+   groups
 }
 
 fn first_image(node: &Node) -> Option<String> {
@@ -915,4 +1059,194 @@ pub fn text(props: &Props, rendered: &Rendered) -> Draft {
       node.set(Prop::COLOR, Some(Value::I64(color)));
    }
    node
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_ui_mobile::Op;
+
+   use super::*;
+
+   fn kids(id: i32, ids: &[i32]) -> Op {
+      Op::Children {
+         id,
+         ids: ids.to_vec(),
+      }
+   }
+
+   fn view(id: i32) -> Op {
+      create(id, ViewKind::View, None)
+   }
+
+   #[test]
+   fn places_rows_in_the_menus_of_channels_and_servers() {
+      let mut mirror = Mirror::default();
+      let ops = [
+         Op::Root { id: 1 },
+         view(1),
+         // sheet > scroll > view > column > [header, groups > [first, last]]
+         create(10, ViewKind::Sheet, None),
+         create(11, ViewKind::Scroll, None),
+         view(12),
+         view(13),
+         view(14),
+         view(15),
+         view(16),
+         view(17),
+         view(18),
+         kids(10, &[11]),
+         kids(11, &[12]),
+         kids(12, &[13]),
+         kids(13, &[14, 15]),
+         kids(15, &[16, 17]),
+         kids(17, &[18]),
+         // column > [view > header > [name, buttons > [button]],
+         // groups > [first, last]]
+         view(20),
+         view(21),
+         view(28),
+         view(29),
+         create(22, ViewKind::Flow, None),
+         create(23, ViewKind::View, Some(aids::SERVER_MENU_BUTTON)),
+         view(24),
+         view(25),
+         view(26),
+         view(27),
+         kids(20, &[21, 24]),
+         kids(21, &[28]),
+         kids(28, &[29, 22]),
+         kids(22, &[23]),
+         kids(24, &[25, 26]),
+         kids(26, &[27]),
+         kids(1, &[10, 20]),
+      ];
+      mirror.apply(&ops, true);
+      let on = |place| {
+         Seen {
+            menu_on:      Some(place),
+            profile_user: None,
+         }
+      };
+      let channel = on(Place::Channel("5".to_owned()));
+      let server = on(Place::Guild(None));
+
+      let placed = Target::ChannelAction
+         .place(&mirror, 10, "", &channel)
+         .unwrap();
+      assert_eq!((placed.parent, placed.before), (15, Some(17)));
+      let aid = aids::SERVER_MENU_BUTTON;
+      let placed = Target::ServerAction
+         .place(&mirror, 23, aid, &server)
+         .unwrap();
+      assert_eq!((placed.parent, placed.before), (24, Some(26)));
+
+      // Other sheets look like a channel's, so they need a held channel.
+      assert!(
+         Target::ChannelAction
+            .place(&mirror, 10, "", &server)
+            .is_none()
+      );
+      assert!(
+         Target::ServerAction
+            .place(&mirror, 23, aid, &channel)
+            .is_none()
+      );
+   }
+
+   fn create(id: i32, kind: ViewKind, aid: Option<&str>) -> Op {
+      let props = aid.map_or_else(Vec::new, |aid| {
+         vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))]
+      });
+      Op::Create { id, kind, props }
+   }
+
+   #[test]
+   fn places_dm_row_after_plain_and_nitro_names() {
+      let mut mirror = Mirror::default();
+      let ops = [
+         Op::Root { id: 1 },
+         create(1, ViewKind::View, None),
+         // Plain DM row: dm.row > [avatar, col > [top > [names > [Text], time], sub]]
+         create(10, ViewKind::View, Some("dm.row:100000000000000001")),
+         create(11, ViewKind::View, None),
+         create(12, ViewKind::View, None),
+         create(13, ViewKind::View, None),
+         create(14, ViewKind::View, None),
+         create(15, ViewKind::Text, None),
+         create(16, ViewKind::Text, None),
+         create(17, ViewKind::View, None),
+         kids(10, &[11, 12]),
+         kids(12, &[13, 17]),
+         kids(13, &[14, 16]),
+         kids(14, &[15]),
+         // Nitro DM row with a guild tag:
+         // names > [styled_wrap > frame > stack > [glow > Text, Text], tag]
+         create(20, ViewKind::View, Some("dm.row:100000000000000002")),
+         create(21, ViewKind::View, None),
+         create(22, ViewKind::View, None),
+         create(23, ViewKind::View, None),
+         create(24, ViewKind::View, None),
+         create(25, ViewKind::View, None),
+         create(26, ViewKind::View, None),
+         create(27, ViewKind::View, None),
+         create(28, ViewKind::View, None),
+         create(29, ViewKind::Text, None),
+         create(30, ViewKind::Text, None),
+         create(31, ViewKind::View, None),
+         create(32, ViewKind::Text, None),
+         create(33, ViewKind::Text, None),
+         kids(20, &[21, 22]),
+         kids(22, &[23, 33]),
+         kids(23, &[24, 32]),
+         kids(24, &[25, 31]),
+         kids(25, &[26]),
+         kids(26, &[27]),
+         kids(27, &[28, 30]),
+         kids(28, &[29]),
+         // Nitro server member row: col > names > [styled_wrap > frame > Text, tag]
+         create(
+            40,
+            ViewKind::View,
+            Some("channel.details.member:100000000000000003"),
+         ),
+         create(41, ViewKind::View, None),
+         create(42, ViewKind::View, None),
+         create(43, ViewKind::View, None),
+         create(44, ViewKind::View, None),
+         create(45, ViewKind::View, None),
+         create(46, ViewKind::Text, None),
+         create(47, ViewKind::View, None),
+         kids(40, &[41, 42]),
+         kids(42, &[43]),
+         kids(43, &[44, 47]),
+         kids(44, &[45]),
+         kids(45, &[46]),
+         kids(1, &[10, 20, 40]),
+      ];
+      mirror.apply(&ops, true);
+      let seen = Seen::default();
+
+      let plain = Target::Member
+         .place(&mirror, 10, "dm.row:100000000000000001", &seen)
+         .unwrap();
+      assert_eq!(plain.parent, 14);
+      assert_eq!(plain.before, None);
+
+      let nitro_dm = Target::Member
+         .place(&mirror, 20, "dm.row:100000000000000002", &seen)
+         .unwrap();
+      assert_eq!(nitro_dm.parent, 24);
+      assert_eq!(nitro_dm.before, Some(31));
+
+      let nitro_member = Target::Member
+         .place(
+            &mirror,
+            40,
+            "channel.details.member:100000000000000003",
+            &seen,
+         )
+         .unwrap();
+      assert_eq!(nitro_member.parent, 43);
+      assert_eq!(nitro_member.before, Some(47));
+   }
 }

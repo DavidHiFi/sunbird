@@ -69,6 +69,75 @@ pub fn register(svg: &str) -> Option<&'static str> {
    Some(path)
 }
 
+/// The first `fill="#rrggbb"` in `svg` as opaque ARGB. GPUI draws an SVG as
+/// one shape tinted a single color, so a page icon takes its own fill the way
+/// phones, which show the SVG as an image, already draw it.
+pub fn fill(svg: &str) -> Option<u32> {
+   first_color(svg, "fill").map(|(_, color)| color)
+}
+
+/// `svg`'s first `fill="#rrggbb"` shapes and its first `stroke="#rrggbb"`
+/// lines apart, each with its color, for a tint to draw one over the other.
+pub fn layers(svg: &str) -> Option<[(IconSpec, u32); 2]> {
+   let (fill, stroke) = (first_color(svg, "fill")?, first_color(svg, "stroke")?);
+   // The tint carries each color's opacity, so the shapes it masks keep none.
+   let opaque = ["fill", "stroke"]
+      .into_iter()
+      .fold(svg.to_owned(), |svg, name| {
+         let element = colored(&svg, name).and_then(|element| {
+            let (head, rest) = element.split_once(&format!(" {name}-opacity=\""))?;
+            Some((element, format!("{head}{}", rest.split_once('"')?.1)))
+         });
+         match element {
+            Some((element, opaque)) => svg.replacen(element, &opaque, 1),
+            None => svg,
+         }
+      });
+   let without = |name: &str, hex: &str| {
+      let set = format!("{name}=\"#{hex}\"");
+      IconSpec::Svg(opaque.replace(&set, &format!("{name}=\"none\"")))
+   };
+   Some([
+      (without("fill", fill.0), stroke.1),
+      (without("stroke", stroke.0), fill.1),
+   ])
+}
+
+/// The opening tag of the element `svg`'s first `name="#"` is in.
+fn colored<'s>(svg: &'s str, name: &str) -> Option<&'s str> {
+   let at = svg.find(&format!("{name}=\"#"))?;
+   let element = &svg[svg[..at].rfind('<')?..];
+   Some(element.split_once('>').map_or(element, |(tag, _)| tag))
+}
+
+/// `svg`'s first `name="#rrggbb"`, as its digits and as ARGB with that
+/// element's `name-opacity`.
+#[expect(
+   clippy::cast_possible_truncation,
+   clippy::cast_sign_loss,
+   reason = "the opacity is clamped to 0..=1 first, so the alpha is 0..=255"
+)]
+fn first_color<'s>(svg: &'s str, name: &str) -> Option<(&'s str, u32)> {
+   let (_, rest) = svg.split_once(&format!("{name}=\"#"))?;
+   let hex = rest
+      .get(..6)
+      .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+   if rest.as_bytes().get(6) != Some(&b'"') {
+      return None;
+   }
+   u32::from_str_radix(hex, 16).ok().map(|rgb| {
+      let alpha = colored(svg, name)
+         .unwrap_or_default()
+         .split_once(&format!("{name}-opacity=\""))
+         .and_then(|(_, rest)| rest.split_once('"'))
+         .and_then(|(opacity, _)| opacity.parse::<f32>().ok())
+         .map_or(0xFF, |opacity| {
+            (opacity.clamp(0.0, 1.0) * 255.0).round() as u32
+         });
+      (hex, alpha << 24 | rgb)
+   })
+}
+
 /// The asset path GPUI's `svg()` draws `icon` from: a plugin's SVG source
 /// filed by [`register`], or one of Discord's own `icons/<Name>.svg` Mana
 /// icons. URL icons have none.
@@ -155,4 +224,34 @@ fn copy_icon(path: &str) -> Option<Loaded> {
       ptr,
       len: svg.len(),
    })
+}
+
+#[cfg(test)]
+mod tests {
+   #[test]
+   fn fill_reads_the_first_hex_fill() {
+      assert_eq!(
+         super::fill(r##"<svg><path fill="#23a55a" d="M0"/></svg>"##),
+         Some(0xFF23_A55A)
+      );
+      assert_eq!(super::fill(r#"<svg><path fill="red" d="M0"/></svg>"#), None);
+      assert_eq!(super::fill(r##"<svg fill="#fff"/>"##), None);
+      assert_eq!(super::fill("<svg/>"), None);
+   }
+
+   #[test]
+   fn layers_leave_other_elements_their_opacity() {
+      let svg = r##"<svg><path fill="none" fill-opacity="0.2"/><path fill="#ff0000" fill-opacity="0.5"/><path stroke="#00ff00"/></svg>"##;
+      let [(lines, green), (shapes, red)] = super::layers(svg).unwrap();
+      assert_eq!((green, red), (0xFF00_FF00, 0x80FF_0000));
+      for layer in [lines, shapes] {
+         let phoenix_runtime::IconSpec::Svg(svg) = layer else {
+            panic!("a layer is an SVG");
+         };
+         assert!(
+            svg.contains(r#"fill-opacity="0.2""#) && !svg.contains("0.5"),
+            "{svg}"
+         );
+      }
+   }
 }

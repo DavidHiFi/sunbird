@@ -161,6 +161,10 @@ struct Shown {
 }
 
 static READY: AtomicBool = AtomicBool::new(false);
+/// Wakes [`wait_ready`] when [`READY`] is set, which takes this lock first so a
+/// waiter between its check and its wait can't miss it.
+static READY_LOCK: Mutex<()> = Mutex::new(());
+static READY_WAKE: Condvar = Condvar::new();
 static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
 /// Wakes [`expire`] when a banner starts counting down.
 static WAKE: Condvar = Condvar::new();
@@ -199,20 +203,29 @@ pub fn enable(native_animation: bool) {
    if READY.swap(true, Ordering::AcqRel) {
       return;
    }
+   drop(READY_LOCK.lock().unwrap_or_else(PoisonError::into_inner));
+   READY_WAKE.notify_all();
    std::thread::spawn(move || expire(native_animation));
    phoenix_ui_desktop::show_in_app(|title, body| {
-      show(Notice::plain("Sunbird", title, body)).is_some()
+      show(Notice::plain("HaloCord", title, body)).is_some()
    });
 }
 
 /// [`show`] once banners can draw, waiting up to `wait` for the overlay hook,
 /// which a check at startup can beat. `None` when they still can't.
 pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
-   let until = Instant::now() + wait;
-   while !READY.load(Ordering::Acquire) && Instant::now() < until {
-      std::thread::sleep(Duration::from_millis(250));
-   }
+   wait_ready(wait);
    show(notice)
+}
+
+/// Waits up to `wait` for banners to be able to draw.
+pub fn wait_ready(wait: Duration) {
+   let guard = READY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+   drop(
+      READY_WAKE
+         .wait_timeout_while(guard, wait, |()| !READY.load(Ordering::Acquire))
+         .unwrap_or_else(PoisonError::into_inner),
+   );
 }
 
 /// Shows `notice` and returns its ID, or `None` when banners cannot be drawn

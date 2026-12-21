@@ -38,3 +38,42 @@ scenario!(leaves_an_overridden_user_to_discord, |app| {
    app.setting("disableNotifications").switch(true);
    assert!(app.receive(Event::MessageCreate, &message).is_none());
 });
+
+scenario!(hides_an_edit_from_a_blocked_user, |app| {
+   let user = app.user().id();
+   app.change(Change::Blocked { user });
+
+   let edit = Message::new(900).by(user).saying("edited");
+
+   assert!(app.receive(Event::MessageUpdate, &edit).is_none());
+});
+
+scenario!(hides_a_blocked_user_with_ignored_shown, |app| {
+   let user = app.user().id();
+   app.setting("applyToIgnored").switch(false);
+
+   app.change(Change::Ignored { user });
+   app.change(Change::Blocked { user });
+
+   assert!(
+      app.receive(Event::MessageCreate, &Message::new(900).by(user))
+         .is_none()
+   );
+});
+
+scenario!(unblocks_only_the_user_forgiven, |app| {
+   let (forgiven, still) = (app.user().id(), app.user().id());
+   app.change(Change::Blocked { user: forgiven });
+   app.change(Change::Blocked { user: still });
+
+   app.change(Change::Forgiven { user: forgiven });
+
+   assert!(
+      app.receive(Event::MessageCreate, &Message::new(900).by(forgiven))
+         .is_some()
+   );
+   assert!(
+      app.receive(Event::MessageCreate, &Message::new(901).by(still))
+         .is_none()
+   );
+});

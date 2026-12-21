@@ -21,7 +21,14 @@ use crate::settings::{
    theme::template_props,
 };
 
+/// Search hides the whole section so dividers disappear with the result.
+pub enum Filter {
+   Card(Box<str>, Box<str>),
+   Empty,
+}
+
 pub struct Tree {
+   pub filter:  Option<Filter>,
    pub id:      i32,
    pub kind:    ViewKind,
    pub props:   Props,
@@ -47,6 +54,7 @@ impl Tree {
       let mut props = node.props.clone();
       template_props(&mut props);
       Self {
+         filter: None,
          id: 0,
          kind: node.kind.clone(),
          props,

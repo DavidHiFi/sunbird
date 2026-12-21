@@ -189,7 +189,7 @@ fn relaunch_command() -> Option<(Vec<u16>, Vec<u16>)> {
       .map(PathBuf::from)
       .filter(|path| path.is_file());
    let Some(launcher) = started.or_else(phoenix_ui_desktop::launcher) else {
-      log::warn!("Discord relaunch: no Sunbird launcher, Discord restarts without it");
+      log::warn!("Discord relaunch: no HaloCord launcher, Discord restarts without it");
       return None;
    };
    let mut line = OsString::from("\"");

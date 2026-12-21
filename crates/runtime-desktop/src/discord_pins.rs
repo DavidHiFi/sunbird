@@ -145,18 +145,18 @@ impl Pins {
       };
       match installed {
          Some(installed) if self.is_tested(installed) => {
-            format!("Discord {installed} is installed, a build Sunbird {SUNBIRD} is tested with.")
+            format!("Discord {installed} is installed, a build HaloCord {SUNBIRD} is tested with.")
          },
          Some(installed) => {
             let kept = phoenix_runtime::update::kept_loader().map_or_else(String::new, |kept| {
-               format!(" Sunbird runs its {} loader on it.", kept.release)
+               format!(" HaloCord runs its {} loader on it.", kept.release)
             });
             format!(
-               "Discord {installed} is installed. Sunbird {SUNBIRD} is tested with {list}, so \
+               "Discord {installed} is installed. HaloCord {SUNBIRD} is tested with {list}, so \
                 some features may be off.{kept}"
             )
          },
-         None => format!("Sunbird {SUNBIRD} is tested with Discord {list}."),
+         None => format!("HaloCord {SUNBIRD} is tested with Discord {list}."),
       }
    }
 }
@@ -316,7 +316,7 @@ mod tests {
       let pins = pins(Some("0.1.0.2498"));
       assert_eq!(
          pins.summary(Some("0.1.0.2498")),
-         format!("Discord 0.1.0.2498 is installed, a build Sunbird {SUNBIRD} is tested with.")
+         format!("Discord 0.1.0.2498 is installed, a build HaloCord {SUNBIRD} is tested with.")
       );
       assert!(
          pins
@@ -325,7 +325,7 @@ mod tests {
       );
       assert_eq!(
          pins.summary(None),
-         format!("Sunbird {SUNBIRD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
+         format!("HaloCord {SUNBIRD} is tested with Discord 2.0.100825 and 0.1.0.2498.")
       );
       assert_eq!(Pins::default().summary(None), "");
    }

@@ -50,9 +50,10 @@ const SHARED: usize = 1000;
 /// that never draws). On older builds the input reaches no `Div::child`
 /// before the bar, and the second one after the bar adds the row. macOS arm64
 /// 2.0.100825 adds the input to the bar's own output after the bar and hands
-/// that row to the header's first `Div::child` after it, so on arm64 a row
-/// joining the bar's output with the input counts after the bar too. x86 2498
-/// joins one as well, which Discord draws under the input.
+/// that row to the header's first `Div::child` after it, so a row joining the
+/// bar's output with the input counts after the bar too. x86 2.0.101321 joins
+/// one the same way, and the second `Div::child` after its bar is favorites
+/// mode's header.
 fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
    const RSI: Reg = 6;
    const RDI: Reg = 7;
@@ -118,7 +119,7 @@ fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
             && let Some(src) = stack(at, arg)
             && rows.made.contains(&src)
          {
-            return (at < bar_at || (ix.isa == Isa::Aarch64 && rows.joined.contains(&src)))
+            return (at < bar_at || rows.joined.contains(&src))
                .then_some(step.at)
                .filter(|&site| (render.start..render.end).contains(&site));
          }
@@ -240,13 +241,13 @@ fn copies(ix: &Index<'_>, target: usize, regs: &flow::Regs) -> bool {
 
 /// The picker's render loads the search input's id, `gif-search`, and builds
 /// the bar from functions favorites mode's header calls too: callees of the
-/// render with exactly one other caller, itself called from a callee of the
-/// render. Older builds return the finished bar from one builder. 2498 only
-/// styles the bar there and adds the input and icon after it through two
-/// `Div::child` copies (two calls each, where the builder makes more), so the
-/// last of those in the render returns the finished bar. Only calls before
-/// the first exit count, since arm64 copies tail-jump to `memcpy` and macOS
-/// puts unwind cleanup after that jump.
+/// render with exactly one other caller, itself called from the render or a
+/// callee of it. Older builds return the finished bar from one builder. 2498
+/// only styles the bar there and adds the input and icon after it through two
+/// `Div::child` copies (two or three calls each, where the builder makes
+/// more), so the last of those in the render returns the finished bar. Only
+/// calls before the first exit count, since arm64 copies tail-jump to `memcpy`
+/// and macOS puts unwind cleanup after that jump.
 fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
    let calls = render.calls();
    let found = calls
@@ -266,10 +267,11 @@ fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
             return false;
          };
          other.callers().iter().any(|caller| {
-            caller
-               .callers()
-               .iter()
-               .any(|grand| grand.start == render.start)
+            caller.start == render.start
+               || caller
+                  .callers()
+                  .iter()
+                  .any(|grand| grand.start == render.start)
                || calls.contains(&caller.start)
          })
       })
@@ -279,7 +281,7 @@ fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
       .into_iter()
       .filter_map(|callee| Some((callee, hot_calls(&ix.function(callee)?))))
       .filter(|&(_, hot)| hot > 0)
-      .partition(|&(_, hot)| hot <= 2);
+      .partition(|&(_, hot)| hot <= 3);
    let children = children
       .into_iter()
       .map(|(callee, _)| callee)
@@ -446,4 +448,119 @@ pub fn favorites_first(ix: &Index<'_>) -> Found<FavoritesFirst> {
    views.dedup();
    let view = crate::one("favorites view of the GIF picker", &views)?;
    Ok(FavoritesFirst { site, view })
+}
+
+/// `fn(out: &mut Option<FrontPage>, client, media_format: u8) -> out`, the
+/// picker's cached categories and trending tile.
+///
+/// Discord keeps them for the session under the locale and media format
+/// alone, and the read writes `u64::MAX` to `out` when nothing is cached. The
+/// picker's constructor and `gif_shared` call it, the only client GIF op with
+/// two callers that writes that miss.
+pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
+   ix.source("client/src/ops/gif_picker.rs")
+      .filter(|func| func.callers().iter().count() == 2 && writes_miss(ix, func))
+      .one("GIF front page cache read")
+      .map(|func| func.start)
+}
+
+fn writes_miss(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let mut miss = false;
+   flow::walk(ix.isa, &func.steps(), |_, step, regs| {
+      if let Op::Store {
+         value,
+         offset: 0,
+         size: 8,
+         ..
+      } = step.op
+      {
+         miss |= match value {
+            crate::index::Value::Imm(imm) => imm == u64::MAX,
+            crate::index::Value::Reg(reg) => regs[usize::from(reg)] == Val::Imm(u64::MAX),
+         };
+      }
+   });
+   miss
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GifSearch {
+   /// `GifPicker::search(&mut self, query: String, cx)`, which a category
+   /// click calls with its name.
+   pub search:        usize,
+   /// `fn(picker, window, cx)`, the search field's change handler, which
+   /// reads the field's text and searches for it after a delay, or shows the
+   /// front page again when the field is empty.
+   pub query_changed: usize,
+   /// The task builder both of them spawn a search with,
+   /// `fn(out: &mut Task, delay, query: &String, cx) -> out`.
+   pub spawn:         usize,
+}
+
+/// The picker's searches.
+///
+/// The constructor reading the front page also runs the change handler, and
+/// the handler and `search` are the only callers of a task builder that loads
+/// the vtable of an async block in the picker's file.
+pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
+   let front = gif_front_page(ix)?;
+   let blocks = ix
+      .source("chat/gif_picker.rs")
+      .iter()
+      .map(|func| func.start)
+      .collect::<BTreeSet<_>>();
+   let width = ix.image.pointer_width;
+   let spawns = |func: &Func<'_>| {
+      func.loads().into_iter().any(|vtable| {
+         (0..6).any(|slot| {
+            ix.image
+               .read_usize(vtable + slot * width)
+               .is_some_and(|entry| blocks.contains(&entry))
+         })
+      })
+   };
+   let callees = |func: &Func<'_>| {
+      func
+         .calls()
+         .into_iter()
+         .filter_map(|callee| ix.function(callee).filter(|func| func.start == callee))
+         .collect::<Vec<_>>()
+   };
+   let mut found = BTreeSet::new();
+   for ctor in ix
+      .function(front)
+      .into_iter()
+      .flat_map(|func| func.flat_callers())
+   {
+      let near = callees(&ctor)
+         .iter()
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      for spawn in near
+         .iter()
+         .filter_map(|&at| ix.function(at))
+         .flat_map(|func| callees(&func))
+      {
+         let from = spawn
+            .callers()
+            .iter()
+            .map(|func| func.start)
+            .collect::<Vec<_>>();
+         if let [a, b] = from[..]
+            && near.contains(&a) != near.contains(&b)
+            && spawns(&spawn)
+         {
+            let (query_changed, search) = if near.contains(&a) { (a, b) } else { (b, a) };
+            found.insert((search, query_changed, spawn.start));
+         }
+      }
+   }
+   let found = found.into_iter().collect::<Vec<_>>();
+   crate::one("GIF search", &found).map(|(search, query_changed, spawn)| {
+      GifSearch {
+         search,
+         query_changed,
+         spawn,
+      }
+   })
 }

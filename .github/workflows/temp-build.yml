@@ -5,11 +5,18 @@ on:
 permissions:
   contents: read
 jobs:
+  themes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p phoenix-themes
   loader:
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      SUNBIRD_VERSION: 2026.12.14.1351-3317fb429-pre.1797256318
+      SUNBIRD_PRERELEASE: ${{ github.run_number }}
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     defaults:
       run:
@@ -25,4 +32,4 @@ jobs:
           name: loader
           path: target/release/phoenix.dll
           if-no-files-found: error
-      - run: cargo test --locked --release -p phoenix-runtime-desktop -p phoenix-runtime
+      - run: cargo test --locked --release -p phoenix-themes -p phoenix-runtime-desktop -p phoenix-runtime

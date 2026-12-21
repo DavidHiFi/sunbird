@@ -33,9 +33,18 @@ use crate::{
    },
    layout,
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       clear_winner,
+      entry_hookable,
       gpui_layout::DivLayout,
       stack_arity,
+      vec_push::VecPush,
    },
    one,
 };
@@ -49,7 +58,8 @@ pub struct Modal {
    /// How many arguments the overlay render takes, the window and its
    /// context last: five, four from build 2383.
    pub overlay_args:        usize,
-   pub vec_push_any:        usize,
+   pub overlay_hook:        OverlayHook,
+   pub vec_push_any:        VecPush,
    pub modal_new:           usize,
    pub modal_into_any:      usize,
    pub modal_child_div:     usize,
@@ -74,18 +84,46 @@ pub struct ModalLayout {
    pub scale:    usize,
 }
 
+/// Where the workspace reaches the overlay renderer.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum OverlayHook {
+   Entry,
+   Call(usize),
+   Scoped(Scope),
+}
+
+/// The scope argument the main window's overlay thunk passes the overlay list.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct Scope {
+   /// Position among the render's arguments, counting `sret` first.
+   pub arg:   usize,
+   pub value: u8,
+}
+
 /// What the overlay `backdrop` uses to close on a press outside the dialog.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Dismiss {
    /// `Interactivity` offset of the mouse-down listener `Vec`.
    pub mouse_down_listeners: usize,
-   /// `Vec<Box<dyn ..>>::push(vec, data, vtable)`.
-   pub listener_push:        usize,
+   pub listener_push:        ListenerPush,
    /// `Hitbox::is_hovered(&Hitbox, &Window) -> bool`.
    pub hitbox_is_hovered:    usize,
    /// `App` offset of `propagate_event`.
    pub propagate_event:      usize,
 }
+
+/// How `on_mouse_down` appends its boxed listener to the `Vec<Box<dyn ..>>`.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum ListenerPush {
+   /// `push(vec, data, vtable)`.
+   Call(usize),
+   /// `RawVec::grow_one(vec)` when the `Vec` is full, after which the builder
+   /// writes the data and vtable words itself, as 2.0.101557 does.
+   Grow(usize),
+}
+
+/// The bytes of one `Box<dyn ..>`.
+const BOXED: usize = 0x10;
 
 /// Locates [`Modal`].
 pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Modal> {
@@ -102,14 +140,21 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       clear_winner(what, counts, 4).map(|at| found[at])
    };
    let footers = pushers(ix, button_into_any, size);
-   let (modal_footer_button, vec_push_any, footer) = most_called("Modal::footer_button", &footers)?;
+   let (modal_footer_button, push, footer) = most_called("Modal::footer_button", &footers)?;
    let children = pushers(ix, div_into_any, size)
       .into_iter()
-      .filter(|&(func, push, vec)| {
-         func != modal_footer_button && push == vec_push_any && vec != footer
+      .filter(|(func, child_push, vec)| {
+         *func != modal_footer_button && *child_push == push && *vec != footer
       })
       .collect::<Vec<_>>();
    let (modal_child_div, _, children) = most_called("Modal::child<Div>", &children)?;
+   let vec_push_any = VecPush::decode(ix, push)?;
+   if vec_push_any.size() != layout::ANY_ELEMENT {
+      return Err(format!(
+         "Modal pushes {:#x}-byte elements, not AnyElements",
+         vec_push_any.size()
+      ));
+   }
    let setters = ix
       .func(modal_new)?
       .callers()
@@ -121,21 +166,28 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       .filter_map(|setter| ix.func(setter).ok())
       .filter(|func| func.size() <= 0x180 && copies(ix.isa, &func.flat_steps(), size))
       .collect::<Vec<_>>();
-   let (overlay, overlay_args) = overlay_render(ix)?;
+   let (overlay, overlay_args, overlay_hook) = overlay_render(ix)?;
    if !OVERLAY_ARGS.contains(&overlay_args) {
       return Err(format!(
          "Workspace::render_overlays takes {overlay_args} arguments"
       ));
    }
+   let div_id = div_id(ix)?;
+   Abi::sret(&[Ptr]).check(ix, "Modal::new", modal_new)?;
+   Abi::sret(&[Ptr]).check(ix, "Modal::into_any", modal_into_any)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Modal::child<Div>", modal_child_div)?;
+   Abi::sret(&[Ptr, Ptr]).check(ix, "Modal::footer_button", modal_footer_button)?;
+   Abi::sret(&[Ptr, Ptr, Scalar]).check(ix, "Div::id", div_id)?;
    Ok(Modal {
       overlay_render: overlay.start,
       overlay_args,
+      overlay_hook,
       vec_push_any,
       modal_new,
       modal_into_any,
       modal_child_div,
       modal_footer_button,
-      div_id: div_id(ix)?,
+      div_id,
       dismiss: dismiss(ix, div)?,
       layout: ModalLayout {
          size,
@@ -143,7 +195,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
          footer,
          subtitle: subtitle(ix, &setters, size)?,
          on_close: on_close(ix, &setters, size)?,
-         scale: scale(ix, modal_new, size)?,
+         scale: scale(ix, modal_new, &setters, size)?,
       },
    })
 }
@@ -256,12 +308,12 @@ fn interactivity_dismiss(ix: &Index<'_>, div: &DivLayout) -> Found<Option<Dismis
 /// detour forwards.
 const OVERLAY_ARGS: std::ops::RangeInclusive<usize> = 4..=12;
 
-/// The overlay render that runs every frame, and how many arguments it takes.
-/// Before 2383 that is [`overlay_draw`], which drew every overlay. From 2383 a
-/// list render calls it per open overlay that is not a profile and returns the
-/// `Vec<AnyElement>`, and the main window reaches the list through a thunk that
-/// zeroes the scope argument, so the thunk takes one argument fewer.
-fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize)> {
+/// The overlay render that runs every frame, its argument count and hook.
+///
+/// A workspace can call the shared overlay list directly while a call popout
+/// still uses the short thunk with the same scope. Only hooking the thunk
+/// misses the workspace. On arm64 the hook backend only supports entries.
+fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, OverlayHook)> {
    const THUNK: usize = 0x40;
    let draw = overlay_draw(ix)?;
    let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
@@ -270,17 +322,82 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize)> {
       .callers()
       .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
    if lists.is_empty() {
-      return Ok((draw, arity(&draw)));
+      return Ok((draw, arity(&draw), OverlayHook::Entry));
    }
    let list = lists.one("overlay list render")?;
    let thunk = list
       .callers()
       .filter(|caller| caller.size() <= THUNK)
-      .one("main window overlay render")?;
+      .one("overlay scope thunk")?;
    let args = stack_arity(ix, &list)
       .map_or_else(|| shifted_args(ix, &thunk), |arity| arity.checked_sub(1))
       .ok_or("overlay list render's arguments did not decode")?;
-   Ok((thunk, args))
+   let scope = thunk_scope(ix, &thunk);
+   if matches!(ix.isa, Isa::X86_64 { .. })
+      && let Some(scope) = scope
+      && let Some(site) = workspace_call(ix, &list, scope)?
+   {
+      return Ok((list, args + 1, OverlayHook::Call(site)));
+   }
+   if entry_hookable(ix, thunk.start).is_ok() {
+      return Ok((thunk, args, OverlayHook::Entry));
+   }
+   let scope = scope.ok_or("the overlay thunk sets no scope")?;
+   entry_hookable(ix, list.start)?;
+   Ok((list, args + 1, OverlayHook::Scoped(scope)))
+}
+
+/// The workspace swaps in its overlay state, renders the list, then restores
+/// the previous state with the same helper. The root's fallback render and
+/// the call popout also pass this scope but do not bracket the call.
+fn workspace_call(ix: &Index<'_>, list: &Func<'_>, scope: Scope) -> Found<Option<usize>> {
+   let arg = ix
+      .isa
+      .arg(scope.arg)
+      .ok_or("overlay scope is not in a register")?;
+   let mut sites = Vec::new();
+   for caller in list.callers() {
+      for &[(_, save), (site, render), (_, restore)] in caller.calls_at().array_windows() {
+         if render != list.start || save != restore || save == render {
+            continue;
+         }
+         walk(ix.isa, &caller.steps(), |_, step, regs| {
+            if step.at == site
+               && regs[usize::from(arg)] == Val::Imm(u64::from(scope.value))
+               && super::rows::hookable(ix, step)
+            {
+               sites.push(site);
+            }
+         });
+      }
+   }
+   match sites.as_slice() {
+      [] => Ok(None),
+      [site] => Ok(Some(*site)),
+      _ => Err("ambiguous workspace overlay call".to_owned()),
+   }
+}
+
+/// The constant a thunk passes in an argument register before it tails into
+/// the list, as the list's argument counting `sret`.
+fn thunk_scope(ix: &Index<'_>, thunk: &Func<'_>) -> Option<Scope> {
+   let sret = usize::from(ix.isa == Isa::Aarch64);
+   let steps = thunk.steps();
+   let mut scopes = steps
+      .iter()
+      .take_while(|step| !matches!(step.op, Op::Call(_) | Op::Jump(_)))
+      .filter_map(|step| {
+         let Op::Imm { reg, value } = step.op else {
+            return None;
+         };
+         let arg = (0..8).find(|&n| ix.isa.arg(n) == Some(reg))?;
+         Some(Scope {
+            arg:   arg + sret,
+            value: u8::try_from(value).ok()?,
+         })
+      });
+   let scope = scopes.next()?;
+   scopes.next().is_none().then_some(scope)
 }
 
 /// How many arguments a register-only thunk takes, counting `sret`, when it
@@ -329,7 +446,7 @@ fn modal_new(ix: &Index<'_>) -> Found<usize> {
          continue;
       }
       let loaders = ix.loaders(hit..hit + 1);
-      if loaders.iter().any(|func| func.size() > 0x4000) {
+      if loaders.iter().any(|func| func.size() > 0x1000) {
          ranked.extend(
             loaders
                .iter()
@@ -386,7 +503,8 @@ fn into_any(ix: &Index<'_>, names: Vec<usize>, label: &str) -> Found<(usize, usi
 }
 
 /// `(func, push, vec)` for each small `Modal` builder that calls
-/// `push(&mut modal.vec, &element)` on an element `element_into_any` erases.
+/// `push(&mut modal.vec, &element)` on an element `element_into_any` erases,
+/// or from 2.0.101557 inlines that push around `grow_one(&mut modal.vec)`.
 fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, usize, usize)> {
    let (Some(vec_arg), Some(element_arg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return Vec::new();
@@ -414,27 +532,37 @@ fn pushers(ix: &Index<'_>, element_into_any: usize, size: usize) -> Vec<(usize, 
             let (Op::Call(target) | Op::Jump(target)) = step.op else {
                return;
             };
-            if push.is_some() || !matches!(regs[usize::from(element_arg)], Val::Stack(_)) {
+            if push.is_some()
+               || !matches!(regs[usize::from(element_arg)], Val::Stack(_))
+                  && !matches!(VecPush::decode(ix, target), Ok(VecPush::Inline { .. }))
+            {
                return;
             }
             let vec = steps[..index]
                .iter()
                .rev()
                .take(6)
-               .find(|before| before.writes & 1 << vec_arg != 0)
+               .find(|before| {
+                  before.writes & 1 << vec_arg != 0
+                     || matches!(before.writeback, Some((reg, _)) if reg == vec_arg)
+               })
                .and_then(|before| {
-                  match before.op {
-                     Op::Offset { reg, base, offset }
-                        if reg == vec_arg
-                           && base != ix.isa.sp()
-                           && !matches!(regs[usize::from(base)], Val::Stack(_)) =>
+                  // arm64 2.0.101557 loads `cap` with `ldr x8, [x0, #vec]!`.
+                  let (base, offset) = match (before.op, before.writeback) {
+                     (Op::Offset { reg, base, offset }, _) if reg == vec_arg => (base, offset),
+                     (Op::Load { base, offset, .. }, Some((moved, by)))
+                        if base == vec_arg && moved == vec_arg && by == offset =>
                      {
-                        usize::try_from(offset)
-                           .ok()
-                           .filter(|vec| (1..0x100).contains(vec))
+                        (base, offset)
                      },
-                     _ => None,
+                     _ => return None,
+                  };
+                  if base == ix.isa.sp() || matches!(regs[usize::from(base)], Val::Stack(_)) {
+                     return None;
                   }
+                  usize::try_from(offset)
+                     .ok()
+                     .filter(|vec| (1..0x100).contains(vec))
                });
             push = vec.map(|vec| (func.start, target, vec));
          });
@@ -491,17 +619,25 @@ pub(crate) fn div_id(ix: &Index<'_>) -> Found<usize> {
 fn subtitle(ix: &Index<'_>, setters: &[Func<'_>], size: usize) -> Found<usize> {
    let self_arg = ix.isa.arg(0).ok_or("no argument registers")?;
    let checks_tag = |steps: &[Step], at: usize| -> Option<(Reg, isize)> {
-      let Op::Load {
-         reg,
-         base,
-         offset,
-         size: 1,
-      } = steps.get(at)?.op
-      else {
-         return None;
-      };
-      matches!(steps.get(at + 1)?.op, Op::Cmp { reg: tested, value: 0xFF } if tested == reg)
-         .then_some((base, offset))
+      match steps.get(at)?.op {
+         // macOS x86-64 2.0.101557 compares the tag in memory.
+         Op::CmpMem {
+            base,
+            offset,
+            size: 1,
+            value: 0xFF,
+         } => Some((base, offset)),
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 1,
+         } => {
+            matches!(steps.get(at + 1)?.op, Op::Cmp { reg: tested, value: 0xFF } if tested == reg)
+               .then_some((base, offset))
+         },
+         _ => None,
+      }
    };
    let ranked = setters.iter().filter_map(|setter| {
       let steps = setter.flat_steps();
@@ -586,8 +722,9 @@ fn on_close(ix: &Index<'_>, setters: &[Func<'_>], size: usize) -> Found<usize> {
 }
 
 /// `Modal::size`, the byte most often stored into the `Modal` right after
-/// `Modal::new` returns it.
-fn scale(ix: &Index<'_>, modal_new: usize, size: usize) -> Found<usize> {
+/// `Modal::new` returns it, or where no caller inlines it (macOS x86-64
+/// 2.0.101557), the most called setter storing its value byte.
+fn scale(ix: &Index<'_>, modal_new: usize, setters: &[Func<'_>], size: usize) -> Found<usize> {
    const AFTER: usize = 12;
    let mut counts = HashMap::<usize, usize>::new();
    for caller in ix.func(modal_new)?.callers() {
@@ -624,11 +761,38 @@ fn scale(ix: &Index<'_>, modal_new: usize, size: usize) -> Found<usize> {
          }
       }
    }
-   clear_winner(
-      "Modal size store",
-      counts.into_iter().map(|(field, count)| (count, field)),
-      4,
-   )
+   if !counts.is_empty() {
+      return clear_winner(
+         "Modal size store",
+         counts.into_iter().map(|(field, count)| (count, field)),
+         4,
+      );
+   }
+   let (Some(modal), Some(value)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let stores = setters.iter().filter_map(|setter| {
+      let fields = setter
+         .steps()
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Store {
+                  value: Value::Reg(stored),
+                  base,
+                  offset,
+                  size: 1,
+               } if stored == value && base == modal => usize::try_from(offset).ok(),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>();
+      match fields[..] {
+         [field] if field < size => Some((ix.call_sites(setter.start).len(), field)),
+         _ => None,
+      }
+   });
+   clear_winner("Modal size setter", stores, 4)
 }
 
 /// Follows the `backdrop` element in `Workspace::render_overlays` a few small
@@ -695,12 +859,7 @@ fn on_mouse_down(
    let [first, event, phase, hitbox] = [0, 1, 2, 3].map(|index| isa.arg(index));
    let (first, event, phase, hitbox) = (first?, event?, phase?, hitbox?);
    let steps = func.flat_steps();
-   let lea = steps
-      .iter()
-      .rposition(|step| matches!(step.op, Op::Addr { reg, .. } if reg == phase))?;
-   let Op::Addr { target: vtable, .. } = steps[lea].op else {
-      return None;
-   };
+   let (vtable, listener_push) = boxed_listener(ix, func, &steps, phase)?;
    let mut listeners = None;
    flow::follow(isa, &steps, first, |step, holds| {
       if let Op::Offset { base, offset, .. } = step.op
@@ -712,16 +871,6 @@ fn on_mouse_down(
             .filter(|&vec| vec > 0 && vec + 0x18 <= interactivity_size);
       }
    });
-   let listener_push = steps[lea + 1..].iter().find_map(|step| {
-      match step.op {
-         Op::Call(target) => Some(target),
-         Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
-         _ => None,
-      }
-   })?;
-   if !ix.image.is_code(listener_push) {
-      return None;
-   }
 
    let wrapper = ix.func(ix.image.read_usize(vtable + 0x28)?).ok()?;
    let wrapper = if outlined { wrapper.flat_steps() } else { wrapper.steps() };
@@ -742,7 +891,8 @@ fn on_mouse_down(
          _ => false,
       }
    };
-   if !wrapper.iter().take(6).any(tests_phase) {
+   // Windows 2.0.101557 tests the phase after its six-register prologue.
+   if !wrapper.iter().take(10).any(tests_phase) {
       return None;
    }
    let hovered = wrapper
@@ -766,18 +916,25 @@ fn on_mouse_down(
    if !reads_button || !ix.image.is_code(hitbox_is_hovered) {
       return None;
    }
-   let after = &wrapper[at + 1..wrapper.len().min(at + 5)];
+   // Windows arm64 2.0.101557 sets up the next call's arguments first.
+   let after = &wrapper[at + 1..wrapper.len().min(at + 12)];
    let branch = after
       .iter()
       .position(|step| matches!(step.op, Op::Branch(_)))?;
+   // 2.0.101557 zeroes a register for the store.
+   let mut zeroed = isa.zero().map(Value::Reg);
    let propagate_event = after[branch + 1..].iter().find_map(|step| {
       match step.op {
+         Op::Imm { reg, value: 0 } => {
+            zeroed = Some(Value::Reg(reg));
+            None
+         },
          Op::Store {
             value,
             offset,
             size: 1,
             ..
-         } if value == Value::Imm(0) || Some(value) == isa.zero().map(Value::Reg) => {
+         } if value == Value::Imm(0) || Some(value) == zeroed => {
             usize::try_from(offset)
                .ok()
                .filter(|&offset| offset < 0x10000)
@@ -793,29 +950,79 @@ fn on_mouse_down(
    })
 }
 
+/// The vtable `on_mouse_down` boxes its listener with and how it appends the
+/// box: loaded into the push's `phase` register before `push(vec, data,
+/// vtable)`, or from 2.0.101557 the last address loaded before an inlined
+/// push's `grow_one`.
+fn boxed_listener(
+   ix: &Index<'_>,
+   func: &Func<'_>,
+   steps: &[Step],
+   phase: Reg,
+) -> Option<(usize, ListenerPush)> {
+   let grow = steps.iter().enumerate().find_map(|(at, step)| {
+      match step.op {
+         Op::Call(target)
+            if VecPush::decode(ix, target) == Ok(VecPush::Inline { grow: target, size: BOXED }) =>
+         {
+            Some((at, target))
+         },
+         _ => None,
+      }
+   });
+   if let Some((at, grow)) = grow {
+      let vtable = steps[..at].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Addr { target, .. } => Some(target),
+            _ => None,
+         }
+      })?;
+      return Some((vtable, ListenerPush::Grow(grow)));
+   }
+   let lea = steps
+      .iter()
+      .rposition(|step| matches!(step.op, Op::Addr { reg, .. } if reg == phase))?;
+   let Op::Addr { target: vtable, .. } = steps[lea].op else {
+      return None;
+   };
+   let push = steps[lea + 1..].iter().find_map(|step| {
+      match step.op {
+         Op::Call(target) => Some(target),
+         Op::Jump(target) if !(func.start..func.end).contains(&target) => Some(target),
+         _ => None,
+      }
+   })?;
+   ix.image
+      .is_code(push)
+      .then_some((vtable, ListenerPush::Call(push)))
+}
+
 /// GPUI's next-frame scheduler, `fn(window, app)`: the short caller of
 /// `on_next_frame_notify` (which boxes a 12-byte closure) reached from the
 /// `modal-layer-scrim` calls.
 pub fn animation_frame(ix: &Index<'_>) -> Found<usize> {
-   const ROOT_STEPS: usize = 28;
    const DEPTH: usize = 4;
-   const VISITS: usize = 96;
+   const VISITS: usize = 256;
    let scrim = one("modal-layer-scrim", &ix.text(b"modal-layer-scrim"))?;
    let roots = ix
       .loads_of(scrim..scrim + 1)
       .into_iter()
       .filter_map(|(site, _)| Some((ix.function(site)?.steps(), site)))
       .flat_map(|(steps, site)| {
-         let after = steps
+         // Older arm64 builds call helpers for the element ID hash, newer
+         // ones inline it. Count calls to cover both layouts.
+         steps
             .into_iter()
             .skip_while(move |step| step.at != site)
-            .skip(1);
-         after.take(ROOT_STEPS).filter_map(|step| {
-            match step.op {
-               Op::Call(callee) => Some(callee),
-               _ => None,
-            }
-         })
+            .skip(1)
+            .take_while(|step| step.op != Op::Ret)
+            .filter_map(|step| {
+               match step.op {
+                  Op::Call(callee) => Some(callee),
+                  _ => None,
+               }
+            })
+            .take(5)
       })
       .filter(|&callee| ix.func(callee).is_ok())
       .collect::<BTreeSet<usize>>();
@@ -926,4 +1133,30 @@ pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
       }
    };
    boxes && steps.iter().any(indirect)
+}
+
+#[test]
+fn only_the_workspace_brackets_the_scoped_overlay_call() {
+   use crate::index::test_image::{BASE, macho};
+
+   let find = |scope, restore| {
+      // render at +0, swap at +1 and a decoy at +2. A popout calls render
+      // with the same scope but does not swap the workspace state.
+      let code = vec![
+         0xC3, 0xC3, 0xC3, 0xB9, 0xFF, 0, 0, 0, // mov ecx, 255
+         0xE8, 0xF3, 0xFF, 0xFF, 0xFF, // call render
+         0xC3, 0xE8, 0xEE, 0xFF, 0xFF, 0xFF, // call swap
+         0xB9, scope, 0, 0, 0, 0xE8, 0xE3, 0xFF, 0xFF, 0xFF, // call render
+         0xE8, restore, 0xFF, 0xFF, 0xFF, 0xC3,
+      ];
+      let image = macho(code, &[1, 1, 1, 1, 11]);
+      let ix = Index::new(&image, Isa::X86_64 { win64: false });
+      workspace_call(&ix, &ix.func(BASE).unwrap(), Scope {
+         arg:   3,
+         value: 255,
+      })
+   };
+   assert_eq!(find(255, 0xDF), Ok(Some(BASE + 24)));
+   assert_eq!(find(2, 0xDF), Ok(None));
+   assert_eq!(find(255, 0xE0), Ok(None));
 }

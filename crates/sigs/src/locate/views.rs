@@ -302,8 +302,8 @@ fn any_views(ix: &Index<'_>, update: usize) -> Vec<ViewEntry> {
       let Ok(func) = ix.func(start) else {
          continue;
       };
-      let named = named_calls(ix, &func, ix.isa.arg(2), ix.isa.arg(3));
-      let names = passed(Some(&named), update)
+      let calls = named_calls(ix, &func, ix.isa.arg(2), ix.isa.arg(3));
+      let names = passed(Some(&calls), update)
          .into_iter()
          .filter(|name| type_path(name))
          .collect::<Vec<&str>>();
@@ -332,6 +332,7 @@ fn any_views(ix: &Index<'_>, update: usize) -> Vec<ViewEntry> {
    found
 }
 
+#[expect(clippy::too_many_lines, reason = "one walk over the view caches")]
 pub fn views(ix: &Index<'_>) -> Found<Views> {
    let cached = ix
       .literal(b"a cached view is entity-backed")
@@ -534,6 +535,7 @@ mod tests {
          path:            "test".to_owned(),
          format:          Format::Pe,
          build_id:        None,
+         guard_dispatch:  None,
          segments:        vec![
             Segment {
                addr:       TEXT,

@@ -30,6 +30,7 @@ use crate::motion::Worklet;
 pub mod inspect;
 pub mod mirror;
 pub mod motion;
+pub mod recolor;
 
 /// The prop and event name table (`lh/c2.a`, versionCode 356207). The index is
 /// the wire key.

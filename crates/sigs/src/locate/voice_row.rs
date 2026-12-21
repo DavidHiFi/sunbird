@@ -105,7 +105,7 @@ fn icons_child(ix: &Index<'_>, steps: &[Step], icons_at: usize) -> Found<Step> {
          [Some(_), Some(parent), Some(child)] if child == icons && parent != icons => {
             return Ok(steps[at]);
          },
-         [Some(out), Some(taken), _] if taken == icons => icons = out,
+         [Some(out), Some(source), _] if source == icons => icons = out,
          _ => break,
       }
    }
@@ -286,7 +286,7 @@ fn picture(ix: &Index<'_>, func: &Func<'_>) -> Found<TilePicture> {
          })?;
          let content = slots(ix, &steps, at)[0]?;
          let low = usize::try_from(content).ok()?;
-         let mut moves = steps
+         let mut copies = steps
             .windows(2)
             .enumerate()
             .filter(|(_, pair)| {
@@ -295,7 +295,7 @@ fn picture(ix: &Index<'_>, func: &Func<'_>) -> Found<TilePicture> {
                   && half(&pair[1], &[0x0F, 0x28, 0x8D]) == Some(low + 16)
             })
             .map(|(moved, _)| moved);
-         let (Some(moved), None) = (moves.next(), moves.next()) else {
+         let (Some(moved), None) = (copies.next(), copies.next()) else {
             return None;
          };
          Some((direct_calls(&steps, moved).next()?, flag, target))
@@ -344,13 +344,13 @@ fn picture(ix: &Index<'_>, func: &Func<'_>) -> Found<TilePicture> {
    if !tested {
       return Err("the tile does not look at what fills it".to_owned());
    }
-   let (height, context) = height_and_context(ix, &steps)?;
+   let (height, frame_context) = height_and_context(ix, &steps)?;
    Ok(TilePicture {
       content_site: content.at,
       speaking_site: speaking.at,
       camera,
       height,
-      context,
+      context: frame_context,
    })
 }
 
@@ -596,7 +596,7 @@ fn slots(ix: &Index<'_>, steps: &[Step], at: usize) -> [Option<isize>; 3] {
    [0, 1, 2].map(|arg| frame_arg(ix, steps, at, ix.isa.arg(arg)?))
 }
 
-fn frame_load(step: &Step) -> Option<(Reg, isize)> {
+const fn frame_load(step: &Step) -> Option<(Reg, isize)> {
    match step.op {
       Op::Load {
          reg,
@@ -609,7 +609,7 @@ fn frame_load(step: &Step) -> Option<(Reg, isize)> {
    }
 }
 
-fn frame_store(step: &Step) -> Option<(Reg, isize)> {
+const fn frame_store(step: &Step) -> Option<(Reg, isize)> {
    match step.op {
       Op::Store {
          value: Value::Reg(reg),

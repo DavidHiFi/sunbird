@@ -76,14 +76,13 @@ impl Engine {
                   .and_then(|json| ctx.json_parse(json))
                   .map(Ok)
             },
-            Settlement::Json(Ok(Some(json))) | Settlement::Command(Ok(json)) => {
-               ctx.json_parse(json).map(Ok)
-            },
+            Settlement::Json(Ok(Some(json))) => ctx.json_parse(json).map(Ok),
             Settlement::Json(Ok(None)) => Ok(Ok(Value::new_null(ctx.clone()))),
             Settlement::Fetch(Err(err)) => Ok(Err(err.to_string())),
+            Settlement::Unit(Ok(())) => Ok(Ok(Value::new_undefined(ctx.clone()))),
             Settlement::Discord(Err(err))
             | Settlement::Text(Err(err))
-            | Settlement::Command(Err(err)) => Ok(Err(err.to_string())),
+            | Settlement::Unit(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Rows(Err(err)) | Settlement::Json(Err(err)) => Ok(Err(err.to_string())),
          };
          let outcome = value.and_then(|value| {
@@ -107,28 +106,39 @@ pub enum Settlement {
    Fetch(Result<fetch::Response, fetch::FetchError>),
    Discord(Result<fetch::Response, discord::DiscordError>),
    Text(Result<String, discord::DiscordError>),
+   /// Resolves `undefined`.
+   Unit(Result<(), discord::DiscordError>),
    Int(Result<i32, String>),
    Rows(Result<store::Rows, store::StoreError>),
    Json(Result<Option<String>, store::StoreError>),
-   /// A command's `ok` value as JSON.
-   Command(Result<String, discord::DiscordError>),
 }
 
-/// Runs `work` on its own thread and returns a promise it settles. The
-/// resolvers stay in the registry, since JS values cannot leave the thread
-/// that holds the engine, under `owner` so unloading it drops them.
+/// Runs `work` on its own thread and returns a promise it settles.
+///
+/// The resolvers stay in the registry, since JS values cannot leave the
+/// thread that holds the engine, under `owner` so unloading it drops them.
+/// When no thread starts, `work` is dropped unrun and this throws.
 pub fn in_background<'js>(
    ctx: &Ctx<'js>,
    owner: &str,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let (promise, id) = pending(ctx, owner)?;
-   std::thread::spawn(move || {
+   let spawned = std::thread::Builder::new().spawn(move || {
       let settlement = work();
       if let Some(engine) = crate::engine() {
          engine.settle(id, settlement);
       }
    });
+   if let Err(err) = spawned {
+      if let Some(registry) = ctx.userdata::<Registry<'js>>() {
+         registry.pending.borrow_mut().remove(&id);
+      }
+      return Err(Exception::throw_message(
+         ctx,
+         &format!("no thread for the work: {err}"),
+      ));
+   }
    Ok(promise)
 }
 

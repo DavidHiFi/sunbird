@@ -19,7 +19,7 @@ pub struct FavoriteGif {
 
 #[derive(Debug, flub::Error)]
 pub enum FavoritesError {
-   #[error("Phoenix has not made an API request yet, so there is no session")]
+   #[error("Discord has not made an API request yet, so there is no session")]
    NoSession,
    #[error("Discord's settings could not be fetched")]
    Network,

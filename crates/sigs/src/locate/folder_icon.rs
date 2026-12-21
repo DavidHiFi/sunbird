@@ -1,6 +1,8 @@
 //! The `BlobMask` a collapsed server folder draws its servers' icons into,
 //! one layer each, and what a hook needs to draw one picture there instead.
 
+use std::collections::HashMap;
+
 use crate::{
    Found,
    index::{
@@ -16,8 +18,14 @@ use crate::{
          Val,
       },
    },
-   layout::ANY_ELEMENT,
    locate::{
+      abi::{
+         Abi,
+         Arg::{
+            Ptr,
+            Scalar,
+         },
+      },
       rail,
       scale_fade::ScaleFadeLayout,
    },
@@ -30,16 +38,13 @@ pub const FOLDER: &[u8] = b"folder";
 const MAX_SOURCE: isize = 0x40;
 /// One for a collapsed folder and one while it opens.
 const GRID_SITES: usize = 2;
-/// The grid hands its slot to `into_any_element`, and that to the element
-/// arena.
-const RETURN_DEPTH: usize = 3;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FolderGrid {
    /// `fn(out: &mut AnyElement, id: &ElementId, color: &(u32, Hsla), guilds:
    /// *const Arc<Guild>, count: usize, badge: &Badge, slide: f32, usize,
    /// usize, [name: &str,] cx) -> out`, with `name` where
-   /// [`Self::takes_name`].
+   /// [`Self::takes_name`]. It builds its mask in its own frame.
    pub grid:      usize,
    /// `BlobMask::layer(out: &mut BlobMask, self: &mut BlobMask, layer:
    /// &Layer) -> out`, moving `self` into `out`.
@@ -52,19 +57,36 @@ pub struct FolderGrid {
    /// `<ImageSource as From<&str>>::from(out, ptr, len) -> out`, which reads
    /// a string that parses as no URL as an asset path.
    pub source:    usize,
-   /// `fn(out: &mut ElementId, name: *const u8, len: usize, id: u64) -> out`.
-   pub folder_id: usize,
-   /// x86-64 only. arm64 sets the tag in an outlined stub the walk cannot see
-   /// into, and `scale_fade` reads the same layout there.
+   pub folder_id: FolderId,
+   /// x86-64, and arm64 where the folder builds the id in place. Elsewhere
+   /// arm64 sets the tag in an outlined stub the walk cannot see into, and
+   /// `scale_fade` reads the same layout there.
    pub id:        Option<IdLayout>,
    /// Whether [`Self::grid`] takes [`MEDIA_BADGE`] as a `&str` just before
    /// `cx`, which the folder hands it since 2.0.100825.
    pub takes_name: bool,
-   /// `BlobMask::new(out: &mut BlobMask, id: &ElementId, shape) -> out`,
-   /// which the grid starts its mask from. The grid returns the finished tile
-   /// as an element, so a layer fits only in the mask this returns. `None`
-   /// where the grid builds its mask inline, as 0.1.0.2498 does.
-   pub mask_new:   Option<usize>,
+   /// `fn(out: &mut AnyElement, badge: &Badge, mask: &mut BlobMask, cx) ->
+   /// out`, which the grid of a closed folder hands its finished mask, moving
+   /// it, to add the badges and wrap it into the element the grid returns.
+   pub badged:    usize,
+   /// `fn(out: &mut AnyElement, mask: &mut BlobMask, caller: &Location) ->
+   /// out`, which wraps the mask alone, moving it. The grid of a sliding
+   /// folder ends in it, and [`Self::badged`] wraps through it. `None` where
+   /// it was not found or cannot be hooked, which leaves the rest usable.
+   pub wrap:      Option<usize>,
+}
+
+/// The tile an open folder shows in place of its grid: the folder glyph in
+/// the folder's colour, with no badges.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct OpenTile {
+   /// `fn(out: &mut AnyElement, ctx: &TileCx, cx: &&mut App) -> out`, where
+   /// `TileCx` starts with the folder's `&ElementId`. [`FolderGrid::grid`]
+   /// fills the same kind of slot.
+   pub tile: usize,
+   /// Where the folder keeps the `TileCx` from the `ElementId` it hands
+   /// [`FolderGrid::grid`]. The folder fills it before either is drawn.
+   pub ctx:  isize,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -72,6 +94,16 @@ pub struct IdLayout {
    pub tag_at: usize,
    pub tag:    u8,
    pub key_at: usize,
+}
+
+/// How the folder builds the `ElementId` it names its grid with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FolderId {
+   /// `fn(out: &mut ElementId, name: *const u8, len: usize, id: u64) -> out`.
+   Ctor(usize),
+   /// Inline from 2.0.101557, keyed by a hasher that is given only the folder
+   /// id and returns a lone written word as is, so the key is the folder id.
+   Inline,
 }
 
 /// A layer is its `ImageSource`, then [`FIELDS`] `u16`s: its kind, four
@@ -240,107 +272,151 @@ pub fn folder_grid(ix: &Index<'_>, img_new: usize) -> Found<FolderGrid> {
       ));
    }
    layout.size = size;
-   let folder_id = folder_id(ix, folders, grid)?;
-   let returns = returned(ix, grid, RETURN_DEPTH);
-   if returns != Some(ANY_ELEMENT) {
-      return Err(format!(
-         "{grid:#x} returns {returns:#x?} bytes, not an element of {ANY_ELEMENT:#x}"
-      ));
+   let (folder_id, inline_id) = folder_id(ix, folders, grid)?;
+   let source = source_from_str(ix, img_new, layout.source)?;
+   Abi::sret(&[Ptr, Scalar]).check(ix, "folder icon source", source)?;
+   if let FolderId::Ctor(ctor) = folder_id {
+      Abi::sret(&[Ptr, Scalar, Scalar]).check(ix, "folder id", ctor)?;
    }
+   let (badged, wrap) = badged(ix, grid, mask_size)?;
+   crate::locate::entry_hookable(ix, badged)?;
+   let wrap = wrap
+      .and_then(|wrap| crate::locate::entry_hookable(ix, wrap).map(|()| wrap))
+      .ok();
    Ok(FolderGrid {
       grid,
       args: crate::locate::stack_arity(ix, &ix.func(grid)?),
       layer,
       mask_size,
       layout,
-      source: source_from_str(ix, img_new, layout.source)?,
+      source,
       folder_id,
-      id: (ix.isa != Isa::Aarch64)
-         .then(|| id_layout(ix, folder_id))
-         .transpose()?,
+      id: match folder_id {
+         FolderId::Inline => inline_id,
+         _ if ix.isa == Isa::Aarch64 => None,
+         FolderId::Ctor(ctor) => Some(id_layout(ix, ctor)?),
+      },
       takes_name,
-      mask_new: mask_new(ix, grid, mask_size)?,
+      badged,
+      wrap,
    })
 }
 
-/// The most bytes `func` writes through its return slot, by itself, with a
-/// copy of constant length, or in a callee it hands the slot to.
-fn returned(ix: &Index<'_>, func: usize, depth: usize) -> Option<usize> {
-   const RDI: Reg = 7;
+/// The grid ends in one of two calls handed its own return slot: a plain wrap
+/// of the mask while the folder opens, or one adding the badges, which then
+/// wraps through the first. The second takes the mask from a frame slot and
+/// copies `mask_size` bytes out of it. Both, the badge wrap first, the plain
+/// one only as far as it was found.
+fn badged(ix: &Index<'_>, grid: usize, mask_size: usize) -> Found<(usize, Found<usize>)> {
+   const RSI: Reg = 6;
    let isa = ix.isa;
-   let (slot, dest) = (isa.slot()?, isa.arg(0)?);
-   let steps = ix.func(func).ok()?.flat_steps();
-   let mut into_slot = vec![false; steps.len()];
-   let mut callees = Vec::new();
-   let mut index = 0;
-   flow::follow(isa, &steps, slot, |step, holds| {
-      into_slot[index] = holds(if crate::locate::rep_movsb(ix, step) {
-         RDI
-      } else {
-         dest
+   let (Some(out), Some(mask), Some(src)) = (isa.slot(), isa.slot_arg(1), isa.arg(1)) else {
+      return Err("no registers for a badge wrap".to_owned());
+   };
+   let returns = |func: usize| -> Found<Vec<(usize, usize)>> {
+      let func = ix.func(func)?;
+      let steps = func.flat_steps();
+      let mut at = Vec::new();
+      flow::follow(isa, &steps, out, |step, holds| {
+         let callee = match step.op {
+            Op::Call(callee) => callee,
+            Op::Jump(target) if !(func.start..func.end).contains(&target) => target,
+            _ => return,
+         };
+         if holds(out) {
+            at.push((step.at, callee));
+         }
       });
-      if let Op::Call(callee) | Op::Jump(callee) = step.op
-         && holds(slot)
-         && ix.function(callee).is_some_and(|at| at.start == callee && callee != func)
-      {
-         callees.push(callee);
-      }
-      index += 1;
-   });
-   let mut regs = Vec::with_capacity(steps.len());
-   flow::walk(isa, &steps, |_, _, at| regs.push(*at));
-   let copied = crate::locate::copies(ix, &steps, &regs)
-      .into_iter()
-      .filter(|copy| into_slot[copy.step])
-      .map(|copy| copy.len)
-      .max();
-   let passed = depth.checked_sub(1).and_then(|depth| {
-      callees
-         .into_iter()
-         .filter_map(|callee| returned(ix, callee, depth))
-         .max()
-   });
-   reach(isa, &steps, slot, true).max(copied).max(passed)
-}
-
-/// The function `grid` calls to fill a `BlobMask` in its frame, if it calls
-/// one: the callee that stores field by field up to the mask's last word.
-fn mask_new(ix: &Index<'_>, grid: usize, mask_size: usize) -> Found<Option<usize>> {
-   /// The mask ends in flags, which macOS x86 clears with an `and` that is no
-   /// store to the walk.
-   const FLAGS: usize = 8;
-   let isa = ix.isa;
-   let out = isa.slot().ok_or("no return slot register")?;
-   let mut calls = Vec::new();
+      Ok(at)
+   };
+   let ends = returns(grid)?;
+   let mut callees = ends.iter().map(|&(_, callee)| callee).collect::<Vec<_>>();
+   callees.sort_unstable();
+   callees.dedup();
+   // The walk runs on past the return into the unwind path, where the slot's
+   // register comes back as the exception and reaches the unwinder.
+   let badged = callees
+      .iter()
+      .filter(|&&outer| {
+         returns(outer).is_ok_and(|ends| {
+            ends
+               .iter()
+               .any(|&(_, inner)| inner != outer && callees.contains(&inner))
+         })
+      })
+      .copied()
+      .collect::<Vec<_>>();
+   let badged = one(
+      &format!("the call {grid:#x} hands its return slot that wraps through another"),
+      &badged,
+   )?;
+   let sites = ends
+      .iter()
+      .filter(|&&(_, callee)| callee == badged)
+      .map(|&(site, _)| site)
+      .collect::<Vec<_>>();
+   let mut masks = Vec::new();
    flow::walk(isa, &ix.func(grid)?.flat_steps(), |_, step, regs| {
-      if let Op::Call(callee) = step.op
-         && matches!(regs[usize::from(out)], Val::Stack(_))
-      {
-         calls.push(callee);
+      if sites.contains(&step.at) {
+         masks.push(regs[usize::from(mask)]);
       }
    });
-   calls.sort_unstable();
-   calls.dedup();
-   calls.retain(|&callee| {
-      ix.func(callee)
-         .ok()
-         .and_then(|func| reach(isa, &func.flat_steps(), out, true))
-         .is_some_and(|end| (mask_size.saturating_sub(FLAGS)..=mask_size).contains(&end))
+   let handed = one(&format!("the call of {badged:#x} in {grid:#x}"), &masks)?;
+   if !matches!(handed, Val::Stack(_)) {
+      return Err(format!(
+         "{grid:#x} hands {badged:#x} {handed:?}, not a frame slot"
+      ));
+   }
+   let inner = returns(badged)?
+      .into_iter()
+      .map(|(_, inner)| inner)
+      .filter(|&inner| inner != badged && callees.contains(&inner))
+      .collect::<Vec<_>>();
+   // Each detour forwards the return slot and three more. Only Win64 puts a
+   // fifth on the stack where this sees it; elsewhere it would ride in a
+   // register.
+   let forwards = |func: usize| -> Found<usize> {
+      match crate::locate::stack_arity(ix, &ix.func(func)?) {
+         Some(args) if args > 4 => {
+            Err(format!(
+               "{func:#x} reads {args} arguments, past the 4 its detour forwards"
+            ))
+         },
+         _ => Ok(func),
+      }
+   };
+   forwards(badged)?;
+   let wrap = crate::only(inner, &format!("the wrap {badged:#x} wraps through")).and_then(forwards);
+   let func = ix.func(badged)?;
+   let steps = func.flat_steps();
+   let mut from_mask = Vec::with_capacity(steps.len());
+   flow::follow(isa, &steps, mask, |step, holds| {
+      let from = if crate::locate::rep_movsb(ix, step) {
+         RSI
+      } else {
+         src
+      };
+      from_mask.push(holds(from));
    });
-   if calls.is_empty() {
-      return Ok(None);
+   let copies = crate::locate::copies(ix, &steps, &crate::locate::regs_of(ix, &steps));
+   if !copies
+      .iter()
+      .any(|copy| copy.len == mask_size && from_mask.get(copy.step) == Some(&true))
+   {
+      return Err(format!("{badged:#x} copies no {mask_size:#x} byte mask"));
    }
-   let new = one(&format!("the mask {grid:#x} starts from"), &calls)?;
-   // A detour forwards only what fits in registers.
-   if let Some(args) = crate::locate::stack_arity(ix, &ix.func(new)?) {
-      return Err(format!("the mask constructor {new:#x} reads {args} arguments"));
-   }
-   crate::locate::entry_hookable(ix, new)?;
-   Ok(Some(new))
+   Ok((badged, wrap))
 }
 
 /// The one call in `grid` taking a frame slot that holds a layer.
 fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
+   layer_push_in(ix, grid, false).or_else(|err| layer_push_in(ix, grid, true).map_err(|_| err))
+}
+
+/// With `through`, the walk keeps its stores across calls and replays the
+/// stores of small leaf calls, where Intel macOS 2.0.101557 builds the layer
+/// through a constructor and a setter.
+fn layer_push_in(ix: &Index<'_>, grid: usize, through: bool) -> Found<(usize, LayerLayout)> {
    const RDI: Reg = 7;
    const RSI: Reg = 6;
    const RCX: Reg = 1;
@@ -355,42 +431,21 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
    let mut found = Vec::new();
    flow::walk(isa, &steps, |_, step, regs| {
       let val = |reg: Reg| regs[usize::from(reg)];
+      for (at, size, value) in frame_stores(step, regs) {
+         let imm = match value {
+            Val::Imm(imm) => Some(imm),
+            _ => None,
+         };
+         puts.push(Put {
+            at,
+            size,
+            value: imm,
+         });
+         if let (Op::Store { .. }, Val::Spilled { slot, bias: 0 }) = (step.op, value) {
+            moved.push((at, slot));
+         }
+      }
       match step.op {
-         Op::Store {
-            value,
-            base,
-            offset,
-            size,
-         } => {
-            if let Val::Stack(at) = val(base) {
-               puts.push(Put {
-                  at: at + offset,
-                  size,
-                  value: known(value, regs),
-               });
-               if let Value::Reg(reg) = value
-                  && let Val::Spilled { slot, bias: 0 } = val(reg)
-               {
-                  moved.push((at + offset, slot));
-               }
-            }
-         },
-         Op::StorePair {
-            values,
-            base,
-            offset,
-            size,
-         } => {
-            if let Val::Stack(at) = val(base) {
-               for (reg, past) in values.into_iter().zip([0, isize::from(size)]) {
-                  puts.push(Put {
-                     at: at + offset + past,
-                     size,
-                     value: known(Value::Reg(reg), regs),
-                  });
-               }
-            }
-         },
          Op::Call(callee) => {
             if let (Val::Stack(_), Val::Stack(_), Val::Stack(slot)) =
                (val(out), val(this), val(arg))
@@ -405,9 +460,14 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
                   found.push((callee, layouts));
                }
             }
-            puts.clear();
-            moved.clear();
+            if through {
+               setter_puts(ix, callee, regs, &mut puts);
+            } else {
+               puts.clear();
+               moved.clear();
+            }
          },
+         _ if through && flow::calls(step) => {},
          _ if flow::calls(step) => {
             puts.clear();
             moved.clear();
@@ -443,6 +503,122 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
             found.len()
          ))
       },
+   }
+}
+
+/// Replays onto `puts` the stores a small leaf `callee` makes through its
+/// argument registers, given the frame slots `regs` hold, copying the puts a
+/// stored word was loaded from.
+fn setter_puts(ix: &Index<'_>, callee: usize, regs: &Regs, puts: &mut Vec<Put>) {
+   const LEAF: usize = 0x80;
+   let Some(func) = ix.func(callee).ok().filter(|func| func.size() <= LEAF) else {
+      return;
+   };
+   let steps = func.steps();
+   if steps.iter().any(flow::calls) {
+      return;
+   }
+   let mut slots = HashMap::<Reg, isize>::new();
+   for index in 0..3 {
+      if let Some(reg) = ix.isa.arg(index)
+         && let Val::Stack(at) = regs[usize::from(reg)]
+      {
+         slots.insert(reg, at);
+      }
+   }
+   let mut loaded = HashMap::<Reg, (isize, u8)>::new();
+   let mut imms = HashMap::<Reg, u64>::new();
+   for step in &steps {
+      match step.op {
+         Op::Move { dst, src } => {
+            match slots.get(&src) {
+               Some(&at) => slots.insert(dst, at),
+               None => slots.remove(&dst),
+            };
+            loaded.remove(&dst);
+            imms.remove(&dst);
+            continue;
+         },
+         Op::Imm { reg, value } => {
+            imms.insert(reg, value);
+            continue;
+         },
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size,
+         } => {
+            if let Some(&at) = slots.get(&base) {
+               loaded.insert(reg, (at + offset, size));
+            }
+            continue;
+         },
+         Op::Store {
+            base,
+            offset,
+            size,
+            value,
+         } => {
+            let Some(&at) = slots.get(&base) else {
+               continue;
+            };
+            let to = at + offset;
+            let value = match value {
+               Value::Imm(value) => Some(value),
+               Value::Reg(reg) => {
+                  if let Some(&(from, _)) = loaded.get(&reg).filter(|&&(_, len)| len == size) {
+                     copy_puts(puts, from, to, size);
+                     continue;
+                  }
+                  imms.get(&reg).copied()
+               },
+            };
+            puts.push(Put {
+               at: to,
+               size,
+               value,
+            });
+            continue;
+         },
+         _ => {},
+      }
+      for reg in 0..16 {
+         if step.writes & 1 << reg != 0 {
+            slots.remove(&reg);
+            loaded.remove(&reg);
+            imms.remove(&reg);
+         }
+      }
+   }
+}
+
+/// Copies the puts over `from..from + len` to `to`, clipped to the range and
+/// keeping a value only where a put lies wholly inside it.
+fn copy_puts(puts: &mut Vec<Put>, from: isize, to: isize, len: u8) {
+   let end = from + isize::from(len);
+   let copied = puts
+      .iter()
+      .filter(|put| put.at < end && from < put.at + isize::from(put.size))
+      .filter_map(|put| {
+         let start = put.at.max(from);
+         let stop = (put.at + isize::from(put.size)).min(end);
+         let whole = start == put.at && stop == put.at + isize::from(put.size);
+         Some(Put {
+            at:    start - from + to,
+            size:  u8::try_from(stop - start).ok()?,
+            value: put.value.filter(|_| whole),
+         })
+      })
+      .collect::<Vec<_>>();
+   if copied.is_empty() {
+      puts.push(Put {
+         at:    to,
+         size:  len,
+         value: None,
+      });
+   } else {
+      puts.extend(copied);
    }
 }
 
@@ -625,8 +801,9 @@ fn reach(isa: Isa, steps: &[Step], reg: Reg, stores: bool) -> Option<usize> {
    usize::try_from(end).ok().filter(|&end| !before && end > 0)
 }
 
-/// The call in `folders` building the grid's id from [`FOLDER`].
-fn folder_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<usize> {
+/// The call in `folders` building the grid's id from [`FOLDER`], and the id's
+/// layout where the folder builds it in place.
+fn folder_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<(FolderId, Option<IdLayout>)> {
    let isa = ix.isa;
    let (Some(out), Some(ptr), Some(len)) = (isa.slot(), isa.slot_arg(0), isa.slot_arg(1)) else {
       return Err("no registers for an element id".to_owned());
@@ -655,7 +832,325 @@ fn folder_id(ix: &Index<'_>, folders: usize, grid: usize) -> Found<usize> {
       .collect::<Vec<_>>();
    ctors.sort_unstable();
    ctors.dedup();
-   one("the folder id the grid is named with", &ctors)
+   if ctors.is_empty() {
+      return inline_id(ix, &steps, &named).map(|id| (FolderId::Inline, id));
+   }
+   one("the folder id the grid is named with", &ctors).map(|ctor| (FolderId::Ctor(ctor), None))
+}
+
+/// The `ElementId` the folder writes in place into a slot it names the grid
+/// with: a tag byte at the slot, [`FOLDER`] past it and a hash word read back
+/// from the slot a pass-through hasher write filled. Its layout is `None`
+/// where the tag is not a plain byte store.
+fn inline_id(ix: &Index<'_>, steps: &[Step], named: &[isize]) -> Found<Option<IdLayout>> {
+   const ID_REACH: isize = 0x40;
+   let isa = ix.isa;
+   let first = isa.arg(0).ok_or("no argument registers")?;
+   let name = |at: usize| ix.image.read(at, FOLDER.len()) == Some(FOLDER);
+   let mut tags = Vec::new();
+   let mut keys = Vec::new();
+   let mut id_slots = Vec::new();
+   let mut filled = Vec::new();
+   let mut read_back = Vec::new();
+   let mut finishes = Vec::new();
+   let mut texts = Vec::new();
+   flow::walk(isa, steps, |_, step, regs| {
+      match step.op {
+         Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } => {
+            if let Val::Stack(at) = regs[usize::from(base)] {
+               read_back.push(at + offset);
+            }
+         },
+         Op::Call(target) => {
+            if let Val::Stack(at) = regs[usize::from(first)] {
+               let words = passes_first_word(ix, target);
+               if words.is_empty() {
+                  finishes.push((at, target));
+               }
+               filled.extend(words.into_iter().map(|word| at + word));
+            }
+         },
+         _ => {},
+      }
+      for (at, size, value) in frame_stores(step, regs) {
+         if matches!(value, Val::Addr(text) if name(text)) {
+            texts.push(at);
+         }
+         // Intel macOS builds the name in another slot and moves it in.
+         let text = match value {
+            Val::Addr(text) => name(text),
+            Val::Spilled { slot, bias: 0 } => texts.contains(&slot),
+            _ => false,
+         };
+         for &slot in named {
+            match (at - slot, size, value) {
+               (0, 1, Val::Imm(tag)) => tags.push((slot, tag)),
+               (1..ID_REACH, 8, _) if text => id_slots.push(slot),
+               (key @ 1..ID_REACH, 8, Val::Unknown) => keys.push((slot, key)),
+               _ => {},
+            }
+         }
+      }
+   });
+   let hashed = |slot: &isize| {
+      read_back.contains(slot)
+         || finishes
+            .iter()
+            .any(|&(at, finish)| reads_word(ix, finish, slot - at))
+   };
+   if !filled.iter().any(hashed) {
+      return Err("the folder id is built by no call and hashed by no pass-through write".into());
+   }
+   id_slots.sort_unstable();
+   id_slots.dedup();
+   let slot = one("the folder id built in place", &id_slots)?;
+   let Some(&(_, tag)) = tags.iter().find(|&&(at, _)| at == slot) else {
+      return Ok(None);
+   };
+   let key = keys
+      .iter()
+      .filter(|&&(at, _)| at == slot)
+      .map(|&(_, key)| key)
+      .min()
+      .ok_or("the folder id's hash store")?;
+   Ok(Some(IdLayout {
+      tag_at: 0,
+      tag:    u8::try_from(tag).map_err(|_| format!("the folder id has tag {tag:#x}"))?,
+      key_at: usize::try_from(key).map_err(|err| err.to_string())?,
+   }))
+}
+
+/// `(address, size, value)` of each word `step` stores into the frame.
+fn frame_stores(step: &Step, regs: &Regs) -> Vec<(isize, u8, Val)> {
+   let val = |value: Value| {
+      known(value, regs).map_or_else(
+         || {
+            match value {
+               Value::Reg(reg) => regs[usize::from(reg)],
+               Value::Imm(imm) => Val::Imm(imm),
+            }
+         },
+         Val::Imm,
+      )
+   };
+   match step.op {
+      Op::Store {
+         base,
+         offset,
+         size,
+         value,
+      } => {
+         match regs[usize::from(base)] {
+            Val::Stack(at) => vec![(at + offset, size, val(value))],
+            _ => Vec::new(),
+         }
+      },
+      Op::StorePair {
+         base,
+         offset,
+         size,
+         values,
+      } => {
+         let Val::Stack(at) = regs[usize::from(base)] else {
+            return Vec::new();
+         };
+         values
+            .into_iter()
+            .zip([0, isize::from(size)])
+            .map(|(reg, past)| (at + offset + past, size, val(Value::Reg(reg))))
+            .collect()
+      },
+      _ => Vec::new(),
+   }
+}
+
+/// Whether `finish(hasher)` loads the word at `offset` in the hasher.
+fn reads_word(ix: &Index<'_>, finish: usize, offset: isize) -> bool {
+   const SMALL: usize = 0x100;
+   let Some(first) = ix.isa.arg(0) else {
+      return false;
+   };
+   let Some(func) = ix.func(finish).ok().filter(|func| func.size() <= SMALL) else {
+      return false;
+   };
+   let mut found = false;
+   flow::follow(ix.isa, &func.flat_steps(), first, |step, holds| {
+      found |= matches!(step.op, Op::Load { base, offset: at, size: 8, .. }
+         if holds(base) && at == offset);
+   });
+   found
+}
+
+/// Where past its start `write(hasher, word)` stores `word` in the hasher, as
+/// the lone word that its finish returns unchanged.
+fn passes_first_word(ix: &Index<'_>, write: usize) -> Vec<isize> {
+   const SMALL: usize = 0x100;
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Vec::new();
+   };
+   let Some(func) = ix.func(write).ok().filter(|func| func.size() <= SMALL) else {
+      return Vec::new();
+   };
+   let steps = func.flat_steps();
+   let mut into = Vec::new();
+   let mut index = 0;
+   flow::follow(ix.isa, &steps, first, |step, holds| {
+      if let Op::Store {
+         base,
+         offset,
+         size: 8,
+         value: Value::Reg(reg),
+      } = step.op
+         && holds(base)
+         && offset > 0
+      {
+         into.push((index, reg, offset));
+      }
+      index += 1;
+   });
+   let mut found = Vec::new();
+   index = 0;
+   flow::follow(ix.isa, &steps, second, |_, holds| {
+      found.extend(
+         into
+            .iter()
+            .filter(|&&(at, reg, _)| at == index && holds(reg))
+            .map(|&(.., offset)| offset),
+      );
+      index += 1;
+   });
+   found
+}
+
+/// The open folder's tile and where the folder keeps its context.
+///
+/// The tile is what the folder calls from [`GRID_SITES`] places with a frame
+/// slot whose first word it set to the address of the `ElementId` it hands
+/// `grid`. 2.0.100825 names the tile `open-folder-icon`, which 2498 does not.
+pub fn open_tile(ix: &Index<'_>, grid: usize) -> Found<OpenTile> {
+   let isa = ix.isa;
+   let arg = isa.slot_arg(0).ok_or("no register for a first argument")?;
+   let folders = rail::loader(ix, rail::FOLDER)?;
+   let steps = ix.func(folders)?.flat_steps();
+   let mut calls = Vec::new();
+   let mut ids = Vec::new();
+   // `(at, held)` of each frame word set to the address of frame slot `held`.
+   let mut points = Vec::new();
+   flow::walk(isa, &steps, |_, step, regs| {
+      let val = |reg: Reg| regs[usize::from(reg)];
+      match step.op {
+         Op::Call(callee) => {
+            if let Val::Stack(slot) = val(arg) {
+               if callee == grid {
+                  ids.push(slot);
+               } else {
+                  calls.push((callee, slot));
+               }
+            }
+         },
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } => {
+            if let (Val::Stack(at), Val::Stack(held)) = (val(base), val(reg)) {
+               points.push((at + offset, held));
+            }
+         },
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size: 8,
+         } => {
+            if let Val::Stack(at) = val(base) {
+               for (reg, past) in values.into_iter().zip([0, 8]) {
+                  if let Val::Stack(held) = val(reg) {
+                     points.push((at + offset + past, held));
+                  }
+               }
+            }
+         },
+         _ => {},
+      }
+   });
+   let id = crate::only(ids, &format!("the id {folders:#x} hands {grid:#x}"))?;
+   let mut tiles = calls
+      .into_iter()
+      .filter(|&(_, slot)| points.contains(&(slot, id)))
+      .collect::<Vec<_>>();
+   tiles.sort_unstable();
+   tiles.dedup();
+   let (tile, ctx) = one(
+      &format!("the call {folders:#x} hands a context holding the grid's id"),
+      &tiles,
+   )?;
+   let sites = ix.func(tile)?.flat_call_sites();
+   if sites.len() != GRID_SITES
+      || !sites
+         .iter()
+         .all(|&site| ix.function(site).is_some_and(|func| func.start == folders))
+   {
+      return Err(format!(
+         "{tile:#x} is called from {} places, not {GRID_SITES} in {folders:#x}",
+         sites.len()
+      ));
+   }
+   Ok(OpenTile {
+      tile,
+      ctx: ctx - id,
+   })
+}
+
+/// Where in its mask the open folder's tile keeps whether the folder is
+/// hovered, which lights the tile's own background.
+///
+/// It is the one byte the tile stores from a register into the mask the call
+/// before returned, its builders moving the mask between frame slots on its
+/// way to `wrap`.
+pub fn tile_hover(ix: &Index<'_>, tile: usize, wrap: usize, mask_size: usize) -> Found<usize> {
+   let isa = ix.isa;
+   let out = isa.slot().ok_or("no return slot register")?;
+   let steps = ix.func(tile)?.flat_steps();
+   let mut wrapped = false;
+   let mut built = None;
+   let mut hover = Vec::new();
+   flow::walk(isa, &steps, |_, step, regs| {
+      let val = |reg: Reg| regs[usize::from(reg)];
+      if let Op::Store {
+         value: value @ Value::Reg(reg),
+         base,
+         offset,
+         size: 1,
+      } = step.op
+         && let (Some(mask), Val::Stack(at)) = (built, val(base))
+         && !isa.is_zero(value)
+         && !matches!(val(reg), Val::Imm(_))
+         && let Ok(at) = usize::try_from(at + offset - mask)
+         && at < mask_size
+      {
+         hover.push(at);
+      }
+      if flow::calls(step) {
+         wrapped |= step.op == Op::Call(wrap);
+         built = match val(out) {
+            Val::Stack(slot) => Some(slot),
+            _ => None,
+         };
+      }
+   });
+   if !wrapped {
+      return Err(format!("{tile:#x} never calls {wrap:#x}"));
+   }
+   hover.sort_unstable();
+   hover.dedup();
+   one(&format!("the byte {tile:#x} stores into its mask"), &hover)
 }
 
 /// The tag is the one constant byte `ctor` writes through its slot, and the

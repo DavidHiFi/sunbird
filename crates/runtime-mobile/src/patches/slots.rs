@@ -28,36 +28,21 @@ use crate::patches::{
    },
 };
 
+/// How often a decoration is asked again while its plugin is busy. Each ask
+/// waits up to 20 ms for the plugin, so this outlasts the 250 ms plugins were
+/// seen busy with READY on a phone, while the worker's other jobs go between.
+const BUSY_TRIES: u8 = 16;
+
 impl Patches {
-   /// Forgets the slots and anchors under `deleted` nodes and returns the
-   /// plugin nodes that go with them.
-   pub fn drop_deleted(&mut self, deleted: &[i32]) -> Vec<i32> {
-      let mut orphans = Vec::new();
+   /// Forgets the slots and anchors under or at `deleted` nodes. Returns the
+   /// plugin nodes that go with them and the parents still on screen that
+   /// held them.
+   pub fn drop_deleted(&mut self, deleted: &[i32]) -> (Vec<i32>, HashSet<i32>) {
+      let gone = deleted.iter().copied().collect::<HashSet<_>>();
+      let (mut orphans, parents) =
+         self.retire(|slot| gone.contains(&slot.parent) || gone.contains(&slot.anchor));
       for id in deleted {
-         let (gone, kept) = std::mem::take(&mut self.slots)
-            .into_iter()
-            .partition::<Vec<_>, _>(|slot| slot.parent == *id);
-         self.slots = kept;
          self.grown.remove(id);
-         for slot in gone {
-            match slot.kind {
-               SlotKind::Menu(menu) => {
-                  if let Some(answer) = self.menus.remove(&menu) {
-                     answer.send(-1);
-                  }
-               },
-               SlotKind::Page(page) => {
-                  self.trees.remove(&page);
-                  queue(Job::ClosePage(page));
-               },
-               SlotKind::Target(_)
-               | SlotKind::Suggestions
-               | SlotKind::Banner(_)
-               | SlotKind::Mounted(_) => {},
-            }
-            self.forget_slot(&slot);
-            orphans.extend(slot.all);
-         }
          for anchors in self.anchors.values_mut() {
             anchors.remove(id);
          }
@@ -72,7 +57,55 @@ impl Patches {
             orphans.extend(self.drop_suggestions());
          }
       }
-      orphans
+      (orphans, parents)
+   }
+
+   /// Forgets the target slots at `anchors`, rows Phoenix gave another
+   /// accessibility id, and their anchors, like [`Self::drop_deleted`].
+   pub fn drop_anchors(&mut self, anchors: &[i32]) -> (Vec<i32>, HashSet<i32>) {
+      let dropped = self
+         .retire(|slot| matches!(slot.kind, SlotKind::Target(_)) && anchors.contains(&slot.anchor));
+      for id in anchors {
+         for set in self.anchors.values_mut() {
+            set.remove(id);
+         }
+      }
+      dropped
+   }
+
+   /// Forgets the slots `gone` picks, returning their plugin nodes and the
+   /// parents still on screen that held them.
+   pub fn retire(&mut self, gone: impl Fn(&Slot) -> bool) -> (Vec<i32>, HashSet<i32>) {
+      let (gone, kept) = std::mem::take(&mut self.slots)
+         .into_iter()
+         .partition::<Vec<_>, _>(|slot| gone(slot));
+      self.slots = kept;
+      let mut orphans = Vec::new();
+      let mut parents = HashSet::new();
+      for slot in gone {
+         match slot.kind {
+            SlotKind::Menu(menu) => {
+               if let Some(answer) = self.menus.remove(&menu) {
+                  answer.send(-1);
+               }
+            },
+            SlotKind::Page(page) => {
+               self.trees.remove(&page);
+               queue(Job::ClosePage(page));
+            },
+            SlotKind::Mounted(mount) => {
+               self.mounted.remove(&mount);
+            },
+            SlotKind::Target(_) | SlotKind::Suggestions | SlotKind::Banner(_) => {},
+         }
+         self.grown.remove(&slot.parent);
+         if self.mirror.exists(slot.parent) {
+            parents.insert(slot.parent);
+         }
+         self.forget_slot(&slot);
+         orphans.extend(slot.all);
+      }
+      (orphans, parents)
    }
 
    /// Opens `target`'s slot for the anchor `id` and draws into it. Returns
@@ -85,9 +118,19 @@ impl Patches {
       {
          return None;
       }
-      let aid = self.mirror.accessibility_id(id)?.to_owned();
+      let aid = self
+         .mirror
+         .accessibility_id(id)
+         .unwrap_or_default()
+         .to_owned();
+      if !target.matches(&aid) {
+         return None;
+      }
       let placement = target.place(&self.mirror, id, &aid, &self.seen)?;
-      let before = placement.before.map_or(Before::End, Before::Node);
+      let before = match target {
+         Target::ActionTop => Before::Start,
+         _ => placement.before.map_or(Before::End, Before::Node),
+      };
       if let Some(slot) = self
          .slots
          .iter_mut()
@@ -109,6 +152,28 @@ impl Patches {
                (prop!("shrink"), Value::Bool(true)),
             ],
          });
+      }
+      if target == Target::ActionTop
+         && let Some(first) = placement.before
+      {
+         // Discord's first row is rounded like the group, which clips it.
+         self.late.push(Op::Update {
+            id:    first,
+            props: vec![
+               (Prop::RADIUS, Value::F64(0.0)),
+               (Prop::RADIUS_TOP_LEFT, Value::F64(0.0)),
+               (Prop::RADIUS_TOP_RIGHT, Value::F64(0.0)),
+            ],
+         });
+      }
+      if target.menu() {
+         let rows = self
+            .contributions
+            .iter()
+            .filter(|contribution| contribution.target == target)
+            .map(|contribution| contribution.id)
+            .collect::<Vec<_>>();
+         self.results.retain(|(row, _), _| !rows.contains(row));
       }
       self.slots.push(Slot {
          kind: SlotKind::Target(target),
@@ -153,23 +218,39 @@ impl Patches {
          .draw(target, &contributions, &place, &|contribution| {
             self.results.get(&(contribution.id, place.clone())).cloned()
          });
-      let drafts = if self.grown.contains(&self.slots[index].parent) {
-         vec![Draft {
-            kind:  ViewKind::View,
-            props: vec![
-               (prop!("direction"), Value::Str("row".to_owned())),
+      let row = |grows: bool| {
+         let mut props = vec![
+            (prop!("direction"), Value::Str("row".to_owned())),
+            (prop!("gap"), Value::F64(4.0)),
+            (prop!("align"), Value::Str("center".to_owned())),
+         ];
+         if grows {
+            props.extend([
                (prop!("flex"), Value::F64(1.0)),
                (prop!("minWidth"), Value::F64(0.0)),
-               (prop!("gap"), Value::F64(4.0)),
-               (prop!("align"), Value::Str("center".to_owned())),
                (Prop::PADDING, Value::Rect([4.0, 0.0, 0.0, 0.0])),
-            ],
-            kids:  drafts,
-            press: None,
-            src:   None,
-         }]
+            ]);
+         }
+         props
+      };
+      // A profile's name may sit in a column, which stays as Phoenix laid it
+      // out, so its decorations line up in a row of their own.
+      let wrap = if self.grown.contains(&self.slots[index].parent) {
+         Some(row(true))
       } else {
-         drafts
+         (target == Target::ProfileName && !drafts.is_empty()).then(|| row(false))
+      };
+      let drafts = match wrap {
+         Some(props) => {
+            vec![Draft {
+               kind: ViewKind::View,
+               props,
+               kids: drafts,
+               press: None,
+               src: None,
+            }]
+         },
+         None => drafts,
       };
       let mut roots = Vec::new();
       let mut all = Vec::new();
@@ -325,6 +406,19 @@ impl Patches {
       outcome: Outcome,
    ) -> Vec<Op> {
       let key = (contribution, place);
+      let outcome = match outcome {
+         Outcome::Busy => {
+            let tries = self.busy.entry(key.clone()).or_default();
+            *tries += 1;
+            if *tries < BUSY_TRIES {
+               queue(Job::Evaluate(key.0, key.1));
+               return Vec::new();
+            }
+            Outcome::Text(None)
+         },
+         outcome => outcome,
+      };
+      self.busy.remove(&key);
       self.pending.remove(&key);
       let Some(target) = self
          .contributions

@@ -1,5 +1,5 @@
 //! The Themes tab: the themes folder's files with a switch each, and the
-//! buttons that import, delete and reveal them. One theme shows at a time, as
+//! buttons that import, edit, delete and reveal them. One theme shows at a time, as
 //! `themes.json` keeps one, so turning one on turns the others off. A theme
 //! with `@param` tags gets a gear, whose dialog saves what is picked in
 //! `themes.json`.
@@ -137,7 +137,7 @@ pub(super) fn set_filter(filter: ThemeFilter) {
 
 /// Shows `result` on the tab, and a failure as a toast too in case the page
 /// is gone, then redraws the page.
-fn report(result: Result<String, String>) {
+pub(super) fn report(result: Result<String, String>) {
    let notice = match result {
       Ok(done) => {
          log::info!("sunbird themes: {done}");
@@ -212,6 +212,8 @@ pub(super) fn confirm_delete(file: String) {
          ModalSection::Footer(vec![
             ModalButton {
                label:    "Cancel".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  false,
                on_press: Arc::new(move || {
@@ -222,6 +224,8 @@ pub(super) fn confirm_delete(file: String) {
             },
             ModalButton {
                label:    "Delete".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   true,
                primary:  false,
                on_press: Arc::new(move || {
@@ -233,6 +237,7 @@ pub(super) fn confirm_delete(file: String) {
             },
          ]),
       ],
+      frames:   Vec::new(),
    });
    let _ = page_id.set(id);
 }
@@ -369,6 +374,23 @@ fn download(url: &str) -> Result<String, String> {
    save(url, &response.body)
 }
 
+const PENCIL_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                          d=\"M4 16.5 L15.5 5 L19 8.5 L7.5 20 H4Z M16.9 3.6 L18.3 2.2 A1.4 1.4 0 \
+                          0 1 20.3 2.2 L21.8 3.7 A1.4 1.4 0 0 1 21.8 5.7 L20.4 7.1Z\"/></svg>";
+
+const TRASH_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path \
+                         d=\"M9 2 H15 V4 H20 V6 H4 V4 H9Z M5.5 7.5 H18.5 L17.4 20.2 A2 2 0 0 1 \
+                         15.4 22 H8.6 A2 2 0 0 1 6.6 20.2Z\"/></svg>";
+
+/// The theme watcher applies what the editor saves to the theme in effect.
+pub(super) fn edit(file: String) {
+   if !phoenix_themes::valid_theme_file(&file) {
+      return;
+   }
+   let path = looks::themes_dir().join(file);
+   std::thread::spawn(move || gpui_theme::edit_file(&path));
+}
+
 pub(super) fn open_folder() {
    let dir = looks::themes_dir();
    std::thread::spawn(move || gpui_theme::open_dir(&dir));
@@ -454,7 +476,7 @@ fn open_editor(kind: EditorKind) {
          title,
          text: initial,
       };
-      crate::modal::refill_page_fields();
+      crate::modal::refill_page_fields("");
       let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close_editor(tree));
       editor.shown = crate::modal::open_page_closing(editor_dialog(&editor), Some(closed));
       let older = EDITOR
@@ -580,7 +602,7 @@ fn editor_clear(tree: u64) {
       editor.text.clear();
       (editor.shown, editor_dialog(editor))
    };
-   crate::modal::refill_page_fields();
+   crate::modal::refill_page_fields("");
    crate::modal::replace_page(shown, page);
    std::thread::spawn(|| {
       if let Err(err) = mana_theme::set_quick_css("") {
@@ -607,7 +629,7 @@ fn editor_reset(tree: u64) {
          Err(err) => return report(Err(format!("Reading {file}: {err}"))),
       }
    };
-   crate::modal::refill_page_fields();
+   crate::modal::refill_page_fields("");
    crate::modal::replace_page(shown, page);
 }
 
@@ -682,6 +704,8 @@ fn editor_dialog(editor: &Editor) -> crate::modal::PageModalSpec {
    match &editor.kind {
       EditorKind::QuickCss => buttons.push(crate::modal::ModalButton {
          label:    "Clear".to_owned(),
+         icon:     None,
+         size:     None,
          danger:   false,
          primary:  false,
          on_press: Arc::new(move || editor_clear(tree)),
@@ -689,12 +713,16 @@ fn editor_dialog(editor: &Editor) -> crate::modal::PageModalSpec {
       EditorKind::ThemeCode(_) => {
          buttons.push(crate::modal::ModalButton {
             label:    "Reset".to_owned(),
+            icon:     None,
+            size:     None,
             danger:   false,
             primary:  false,
             on_press: Arc::new(move || editor_reset(tree)),
          });
          buttons.push(crate::modal::ModalButton {
             label:    "Save".to_owned(),
+            icon:     None,
+            size:     None,
             danger:   false,
             primary:  true,
             on_press: Arc::new(move || editor_save(tree)),
@@ -703,6 +731,8 @@ fn editor_dialog(editor: &Editor) -> crate::modal::PageModalSpec {
    }
    buttons.push(crate::modal::ModalButton {
       label:    "Done".to_owned(),
+      icon:     None,
+      size:     None,
       danger:   false,
       primary:  matches!(editor.kind, EditorKind::QuickCss),
       on_press: Arc::new(move || editor_done(done_tree)),
@@ -721,6 +751,7 @@ fn editor_dialog(editor: &Editor) -> crate::modal::PageModalSpec {
          },
          crate::modal::ModalSection::Footer(buttons),
       ],
+      frames:   Vec::new(),
    }
 }
 
@@ -759,7 +790,11 @@ static WRITING: Mutex<()> = Mutex::new(());
 /// `themes.json` a few times a second rather than on every frame.
 const SAVE_AFTER: Duration = Duration::from_millis(150);
 /// Node keys per parameter, so a key tells which one it belongs to.
-const KEYS: u32 = 8;
+pub(super) const KEYS: u32 = 8;
+
+pub(super) fn next_tree() -> u64 {
+   NEXT_TREE.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Opens the dialog of `file`'s `@param` settings, read from the file now.
 pub(super) fn open_settings(file: String) {
@@ -776,7 +811,7 @@ pub(super) fn open_settings(file: String) {
          Ok(_) => return report(Err(format!("{file} has no settings"))),
          Err(err) => return report(Err(format!("Reading {file}: {err}"))),
       };
-      let tree = NEXT_TREE.fetch_add(1, Ordering::Relaxed);
+      let tree = next_tree();
       let opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
       // Delete holds the lock until the file is gone: a file still here
       // means delete comes later and closes this dialog.
@@ -801,7 +836,7 @@ pub(super) fn open_settings(file: String) {
          file,
          params: spec.meta.params,
       };
-      crate::modal::refill_page_fields();
+      crate::modal::refill_page_fields(&format!("sunbird-tree-{tree}-"));
       let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close(tree));
       settings.shown = crate::modal::open_page_closing(dialog(&settings), Some(closed));
       let older = SETTINGS
@@ -873,7 +908,7 @@ fn change(tree: u64, event: Option<PageEvent>) {
    drop(slot);
    if reset {
       // The text boxes show what they were created with until refilled.
-      crate::modal::refill_page_fields();
+      crate::modal::refill_page_fields(&format!("sunbird-tree-{tree}-"));
    }
    crate::modal::replace_page(shown, page);
    save_soon();
@@ -885,7 +920,8 @@ fn pick(settings: &mut Settings, event: PageEvent) -> bool {
    let (key, value) = match event {
       PageEvent::Typed(key, text) => (key, Value::String(text)),
       PageEvent::Toggled(key, on) => (key, Value::Bool(on)),
-      PageEvent::Pressed(_) | PageEvent::Dismissed => return false,
+      // A theme's numbers are sliders, so no pair reports here.
+      PageEvent::Pressed(_) | PageEvent::Dragged { .. } | PageEvent::Dismissed => return false,
    };
    let Some(param) = (key / KEYS)
       .checked_sub(1)
@@ -981,10 +1017,17 @@ fn slider_step(min: f64, max: f64) -> f64 {
 /// `min` and `max` are written with, so 0.125..100.125 keeps 1.125.
 fn snap(number: f64, min: f64, max: f64) -> f64 {
    let step = slider_step(min, max);
+   snap_to(number, min, max, step, decimals(step) + 2)
+}
+
+/// A plugin specifies its own step, including how many decimals it needs.
+pub(super) fn snap_step(number: f64, min: f64, max: f64, step: f64) -> f64 {
+   snap_to(number, min, max, step, written_decimals(step))
+}
+
+fn snap_to(number: f64, min: f64, max: f64, step: f64, places: usize) -> f64 {
    let snapped = ((number - min) / step).round().mul_add(step, min);
-   let places = (decimals(step) + 2)
-      .max(written_decimals(min))
-      .max(written_decimals(max));
+   let places = places.max(written_decimals(min)).max(written_decimals(max));
    format!("{snapped:.places$}").parse().unwrap_or(snapped)
 }
 
@@ -1014,15 +1057,23 @@ fn decimals(step: f64) -> usize {
 /// Whether a slider, which takes f32, can still tell the steps of
 /// `min..max` apart: 1..1.00000001 collapses to one value, so it gets a
 /// field instead.
-fn slider_fits(min: f64, max: f64) -> bool {
+fn slider_fits(min: f64, max: f64, step: f64) -> bool {
    let (low, high) = (single(min), single(max));
-   let step = single(slider_step(min, max));
-   low.is_finite() && high.is_finite() && low < high && step > 0.0 && low + step > low
+   let step = single(step);
+   (high - low).is_finite()
+      && low < high
+      && step.is_finite()
+      && low + step > low
+      && high - step < high
 }
 
 /// Whether a number over `min..max` gets a slider here rather than a field.
 fn slides(min: f64, max: f64) -> bool {
-   slider_fits(min, max) && drawn(PageControl::Slider)
+   can_slide(min, max, slider_step(min, max))
+}
+
+pub(super) fn can_slide(min: f64, max: f64, step: f64) -> bool {
+   slider_fits(min, max, step) && drawn(PageControl::Slider)
 }
 
 /// `number` for a field: 1e40 rather than its 41 digits.
@@ -1070,18 +1121,23 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
          crate::modal::ModalSection::Footer(vec![
             crate::modal::ModalButton {
                label:    "Reset".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  false,
                on_press: Arc::new(move || change(tree, None)),
             },
             crate::modal::ModalButton {
                label:    "Done".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  true,
                on_press: Arc::new(move || done(tree)),
             },
          ]),
       ],
+      frames:   Vec::new(),
    }
 }
 
@@ -1100,13 +1156,13 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          max: Some(max),
          ..
       } if slides(*min, *max) => {
-         node(key + 1, PageKind::Slider {
-            min:   single(*min),
-            max:   single(*max),
-            step:  single(slider_step(*min, *max)),
-            value: single(value.as_f64().unwrap_or(*min)),
-            marks: Vec::new(),
-         })
+         slider(
+            key,
+            value.as_f64().unwrap_or(*min),
+            *min,
+            *max,
+            slider_step(*min, *max),
+         )
       },
       ParamKind::Number { default, .. } => {
          field(
@@ -1116,22 +1172,7 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          )
       },
       ParamKind::Color { default } => {
-         let hex = value.as_str().unwrap_or_default().to_owned();
-         let [r, g, b] = parse_hex(&hex).unwrap_or(*default);
-         let mut row = node(key + 2, PageKind::Row {
-            gap:   Space::Sm,
-            align: Align::Center,
-            wrap:  false,
-         });
-         // The swatch shows the color where this build has Discord's badge.
-         if drawn(PageControl::Badge) {
-            row.children.push(node(key + 3, PageKind::Badge {
-               text:  hex.clone(),
-               color: Some(u32::from_be_bytes([0, r, g, b])),
-            }));
-         }
-         row.children.push(field(key + 1, hex, to_hex(*default)));
-         row
+         color(key, value.as_str().unwrap_or_default().to_owned(), *default)
       },
       ParamKind::Select { options } => {
          let entries = options
@@ -1154,18 +1195,64 @@ fn setting(key: u32, param: &Param, value: &Value) -> PageNode {
          node(key + 1, kind)
       },
    };
+   labelled(key, param.label.clone(), None, control)
+}
+
+pub(super) const fn slider(key: u32, value: f64, min: f64, max: f64, step: f64) -> PageNode {
+   node(key + 1, PageKind::Slider {
+      min:   single(min),
+      max:   single(max),
+      step:  single(step),
+      value: single(value),
+      marks: Vec::new(),
+   })
+}
+
+pub(super) fn color(key: u32, hex: String, default: [u8; 3]) -> PageNode {
+   let [r, g, b] = parse_hex(&hex).unwrap_or(default);
+   let mut row = node(key + 2, PageKind::Row {
+      gap:   Space::Sm,
+      align: Align::Center,
+      wrap:  false,
+   });
+   // The swatch shows the color where this build has Discord's badge.
+   if drawn(PageControl::Badge) {
+      row.children.push(node(key + 3, PageKind::Badge {
+         text:  hex.clone(),
+         color: Some(u32::from_be_bytes([0, r, g, b])),
+      }));
+   }
+   row.children.push(field(key + 1, hex, to_hex(default)));
+   row
+}
+
+pub(super) fn labelled(
+   key: u32,
+   label: String,
+   description: Option<&str>,
+   control: PageNode,
+) -> PageNode {
    let mut column = node(key, PageKind::Column {
       gap:   Space::Xs,
       align: Align::Stretch,
    });
-   column.children = vec![
-      node(key + 4, PageKind::Text {
-         text:  param.label.clone(),
-         style: TextStyle::Label,
+   column.children.push(node(key + 4, PageKind::Text {
+      text:  label,
+      style: if description.is_some() {
+         TextStyle::Body
+      } else {
+         TextStyle::Label
+      },
+      color: None,
+   }));
+   if let Some(description) = description {
+      column.children.push(node(key + 5, PageKind::Text {
+         text:  description.to_owned(),
+         style: TextStyle::Muted,
          color: None,
-      }),
-      control,
-   ];
+      }));
+   }
+   column.children.push(control);
    column
 }
 
@@ -1204,8 +1291,13 @@ const fn node(key: u32, kind: PageKind) -> PageNode {
 }
 
 /// The import buttons and the last action's result, then a card per theme
-/// the filter keeps. QuickCSS lives on the HaloCord tab.
-pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
+/// the filter keeps, then the Theme Marketplace. QuickCSS lives on the
+/// HaloCord tab.
+pub(super) fn render_tab(
+   b: &Builder,
+   root: RawDiv,
+   store_search: Option<crate::modal::PageField>,
+) -> RawDiv {
    let supported = mana_theme::is_supported();
    let installed = gpui_theme::list(&looks::themes_dir());
    let active = looks::shown_file();
@@ -1214,6 +1306,8 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
       .filter(|theme| active.as_deref() == Some(theme.file.as_str()))
       .count();
    let root = b.push_div(root, toolbar(b, supported, installed.len(), on));
+   let files: std::collections::HashSet<String> =
+      installed.iter().map(|theme| theme.file.clone()).collect();
    let filter = theme_filter();
    let cards: Vec<super::RawDiv> = installed
       .into_iter()
@@ -1221,7 +1315,8 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
       .map(|theme| card(b, theme, active.as_deref(), supported))
       .collect();
    let total = cards.len();
-   b.push_div(root, grid(b, "Themes", cards, filter.empty_text(), total))
+   let root = b.push_div(root, grid(b, "Themes", cards, filter.empty_text(), total, None));
+   super::theme_store::render(b, root, &files, store_search)
 }
 
 /// Quick CSS's status over the theme showing, its editor button, and its
@@ -1282,34 +1377,37 @@ fn toolbar(b: &Builder, supported: bool, count: usize, on: usize) -> RawDiv {
    ) {
       row = b.push_div(row, about);
    }
-   let mut actions = b.h_row(6.0, false);
-   for (id, label, variant, action) in [
-      (
-         "sunbird-theme-import-file",
-         "+ File",
-         BtnVariant::Primary,
-         Action::ImportThemeFile,
-      ),
+   // Icons with tooltips, like the plugins page's.
+   let mut actions = b.h_row(2.0, false);
+   for (id, icon, label, action) in [
       (
          "sunbird-theme-import-url",
-         "+ URL",
-         BtnVariant::Secondary,
+         "LinkPlus",
+         "Install from URL",
          Action::ImportThemeUrl,
       ),
       (
+         "sunbird-theme-import-file",
+         "FileUp",
+         "Install from File",
+         Action::ImportThemeFile,
+      ),
+      (
          "sunbird-theme-folder",
-         "Open Folder",
-         BtnVariant::Secondary,
+         "Folder",
+         "Open Themes Folder",
          Action::OpenThemesFolder,
       ),
       (
          "sunbird-theme-reload",
-         "Reload",
-         BtnVariant::Secondary,
+         "Refresh",
+         "Reload Themes",
          Action::ReloadThemes,
       ),
    ] {
-      actions = b.push_button(actions, id, label, variant, BtnSize::Small, action);
+      if let Some(mut tool) = b.tool_button(id, icon, label, b.theme.muted, action) {
+         b.push_any(&mut actions, &mut tool);
+      }
    }
    row = b.push_div(row, actions);
    bar = b.push_div(bar, row);
@@ -1383,13 +1481,36 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
    let text = card_text(b, &theme.name, &desc, None);
    let mut controls = b.h_row(8.0, false);
    if theme.settings
-      && let Some(gear) = b.icon_button(
+      && let Some(mut gear) = b.icon_button(
+         &format!("sunbird-theme-settings-{}", theme.file),
          GEAR_SVG,
          "\u{2699}",
+         "Settings",
          Action::ThemeSettings(theme.file.clone()),
       )
    {
-      controls = b.push_div(controls, gear);
+      b.push_any(&mut controls, &mut gear);
+   }
+   for (what, svg, label, color, action) in [
+      (
+         "edit",
+         PENCIL_SVG,
+         "Edit",
+         b.theme.muted,
+         Action::EditTheme(theme.file.clone()),
+      ),
+      (
+         "delete",
+         TRASH_SVG,
+         "Delete",
+         b.theme.danger,
+         Action::DeleteTheme(theme.file.clone()),
+      ),
+   ] {
+      let id = format!("sunbird-theme-{what}-{}", theme.file);
+      if let Some(mut icon) = b.tinted_icon_button(&id, svg, label, label, color, action) {
+         b.push_any(&mut controls, &mut icon);
+      }
    }
    controls = b.push_button(
       controls,
@@ -1459,11 +1580,25 @@ mod tests {
    }
 
    #[test]
+   fn plugin_sliders_snap_relative_to_the_minimum() {
+      for (number, min, max, step, expected) in [
+         (3.109, 1.0, 50.0, 0.25, 3.0),
+         (3.13, 1.0, 50.0, 0.25, 3.25),
+         (0.300_000_01, 0.1, 5.0, 0.1, 0.3),
+         (1.123_45, 1.0, 2.0, 0.123_45, 1.123_45),
+      ] {
+         assert!((super::snap_step(number, min, max, step) - expected).abs() < f64::EPSILON);
+      }
+      assert!(!slider_fits(1.0, 2.0, 1.0e-10));
+   }
+
+   #[test]
    fn sliders_need_ranges_f32_can_tell_apart() {
-      assert!(slider_fits(0.0, 1.0));
-      assert!(slider_fits(0.0, 0.000_000_01));
+      let fits = |min, max| slider_fits(min, max, super::slider_step(min, max));
+      assert!(fits(0.0, 1.0));
+      assert!(fits(0.0, 0.000_000_01));
       // Both ends round to the same f32.
-      assert!(!slider_fits(1.0, 1.000_000_01));
-      assert!(!slider_fits(0.0, f64::MAX));
+      assert!(!fits(1.0, 1.000_000_01));
+      assert!(!fits(0.0, f64::MAX));
    }
 }

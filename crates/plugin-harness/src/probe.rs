@@ -1,14 +1,16 @@
 //! Checks a running client through its debug shell: that Sunbird's hooks
-//! landed, that its plugins started, and that the client's answers still fit
-//! what the harness's Discord plays.
+//! landed, that its plugins started, and that the rows of its cache the
+//! plugins read still parse as the rows the harness's Discord writes.
 //!
-//! [`probe`] only reads. [`read_state`] posts one message in a test server
-//! and marks that server read, to see Discord's own rules at work. Nothing a
-//! client sends is printed or kept, beyond the names of hooks, plugins and
-//! JSON fields. [`canary`] installs the canary plugin, reads what it logged,
-//! and takes it out again.
+//! [`probe`] only reads. Nothing a client sends is printed or kept, beyond
+//! the names of hooks, plugins and JSON fields: the console blanks every
+//! string and number of a cache row before it leaves. [`canary`] installs the
+//! canary plugin, reads what it logged, and takes it out again. [`buttons`]
+//! presses every button every plugin holds, which acts as the account, so it
+//! runs only on the harness's own.
 
 use std::{
+   collections::BTreeSet,
    io::{
       self,
       Read as _,
@@ -16,27 +18,38 @@ use std::{
    },
    net::TcpStream,
    thread,
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
-use serde::Deserialize;
-
-use crate::discord::{
-   self,
-   Reply,
-   Seen,
+use phoenix_runtime::{
+   Chosen,
+   MountSlot,
 };
+use serde::{
+   Deserialize,
+   Serialize,
+};
+
+use crate::cache::Table;
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
    #[error("{path}: {source}")]
    Io { path: String, source: io::Error },
-   #[error("{path}: the debug shell answered {status}")]
+   #[error("{path}: the server answered {status}")]
    Status { path: String, status: String },
-   #[error("{path}: the debug shell's answer is not the JSON expected")]
+   #[error("{path}: unexpected response")]
    Shape { path: String },
-   #[error("the test server is not set up: {missing}")]
-   Fixture { missing: String },
+   #[error(
+      "buttons are pressed only on the harness's account, and this one is in {servers} real \
+       servers"
+   )]
+   Real { servers: usize },
+   #[error("{what} did not happen in {seconds} seconds")]
+   Never { what: &'static str, seconds: u64 },
    #[error("{step} did not finish in {} seconds", SCRIPT.as_secs())]
    Slow { step: &'static str },
 }
@@ -49,6 +62,13 @@ pub struct Report {
    pub notes:    Vec<String>,
 }
 
+impl Report {
+   pub fn take(&mut self, other: Self) {
+      self.failures.extend(other.failures);
+      self.notes.extend(other.notes);
+   }
+}
+
 #[derive(Deserialize)]
 struct Patch {
    name:  String,
@@ -57,35 +77,92 @@ struct Patch {
 
 #[derive(Deserialize)]
 struct Health {
-   patches: Vec<Patch>,
+   patches:     Vec<Patch>,
+   /// The workspace overlay hook actually ran, as reported by desktop loaders.
+   window_seen: Option<bool>,
+   /// Slots where Discord actually rendered a plugin button (absent on older
+   /// loaders and mobile clients).
+   #[serde(default)]
+   drawn_slots: Option<Vec<MountSlot>>,
+}
+
+/// Slots always visible on screen (even on the Friends / Home view).
+pub const ALWAYS_SLOTS: [(MountSlot, &str); 2] = [
+   (MountSlot::AccountActions, "account-actions"),
+   (MountSlot::ServerList, "server-list"),
+];
+
+/// Slots visible while a guild text channel is open (`GifPicker` only draws
+/// while its popout is open).
+pub const CHANNEL_SLOTS: [(MountSlot, &str); 2] = [
+   (MountSlot::ComposerActions, "composer-actions"),
+   (MountSlot::HeaderActions, "header-actions"),
+];
+
+/// Slots the client at `shell` reports as drawn, or `None` when the loader
+/// does not report `drawn_slots`.
+///
+/// # Errors
+///
+/// When `/health` cannot be read or parsed.
+pub fn drawn_slots(shell: &str, token: &str) -> Result<Option<Vec<MountSlot>>, Error> {
+   Ok(health(shell, token)?.drawn_slots)
+}
+
+fn health(shell: &str, token: &str) -> Result<Health, Error> {
+   let reply = ask(shell, token, "GET", "/health", &[])?;
+   serde_json::from_str(&reply).map_err(|_| Error::Shape {
+      path: "/health".to_owned(),
+   })
 }
 
 #[derive(Deserialize)]
-struct Plugin {
-   name:    String,
-   enabled: bool,
-   error:   Option<String>,
+pub struct Plugin {
+   pub name:      String,
+   pub enabled:   bool,
+   pub supported: bool,
+   pub error:     Option<String>,
 }
 
-/// The most fields of a reply the harness does not play that a report names.
+/// The most fields of a table the harness does not write that a report names.
 const CROWD: usize = 12;
 
-/// A command waits up to 30 seconds for the account to sign in.
+/// How long an answer of the debug shell may take.
 const WAIT: Duration = Duration::from_secs(40);
 
 /// One request to the debug shell at `shell`, and the body of its answer.
-fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Result<String, Error> {
+pub fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Result<String, Error> {
+   request(shell, Auth::Shell(token), method, path, body)
+}
+
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+   Shell(&'a str),
+   Microcord(&'a str),
+}
+
+pub fn request(
+   address: &str,
+   auth: Auth<'_>,
+   method: &str,
+   path: &str,
+   body: &[u8],
+) -> Result<String, Error> {
    let failed = |source| {
       Error::Io {
          path: path.to_owned(),
          source,
       }
    };
-   let mut stream = TcpStream::connect(shell).map_err(failed)?;
+   let (header, token) = match auth {
+      Auth::Shell(token) => ("X-Sunbird-Token", token),
+      Auth::Microcord(token) => ("Content-Type: application/json\r\nAuthorization", token),
+   };
+   let mut stream = TcpStream::connect(address).map_err(failed)?;
    stream.set_read_timeout(Some(WAIT)).map_err(failed)?;
    write!(
       stream,
-      "{method} {path} HTTP/1.1\r\nHost: {shell}\r\nX-Sunbird-Token: {token}\r\nContent-Length: \
+      "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{header}: {token}\r\nContent-Length: \
        {}\r\nConnection: close\r\n\r\n",
       body.len()
    )
@@ -97,7 +174,7 @@ fn ask(shell: &str, token: &str, method: &str, path: &str, body: &[u8]) -> Resul
    let answer = String::from_utf8_lossy(&answer);
    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
    let status = head.lines().next().unwrap_or_default();
-   if status.split(' ').nth(1) != Some("200") {
+   if !matches!(status.split(' ').nth(1), Some("200" | "201" | "204")) {
       return Err(Error::Status {
          path:   path.to_owned(),
          status: status.to_owned(),
@@ -120,8 +197,7 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
       }
    };
 
-   let health = ask(shell, token, "GET", "/health", &[])?;
-   let health = serde_json::from_str::<Health>(&health).map_err(|_| shape("/health"))?;
+   let health = health(shell, token)?;
    report
       .notes
       .push(format!("{} hooks recorded", health.patches.len()));
@@ -143,82 +219,90 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
       }
    }
 
-   let command = |request: &str| ask(shell, token, "POST", "/commands", request.as_bytes());
-   let guilds = command(r#"{"type":"list_guilds"}"#)?;
-   let muted = if let Some(guild) = discord::first_guild(&guilds) {
-      Some(command(&format!(
-         r#"{{"type":"guild_mute_settings","guild_id":"{guild}"}}"#
-      ))?)
-   } else {
+   if count(shell, token, "SELECT k FROM guilds")? == 0 {
       report
-         .notes
-         .push("guild_mute_settings not checked, the account is in no server".to_owned());
-      None
-   };
-   let unread = command(r#"{"type":"list_unread_channels"}"#)?;
-   let answers = [
-      (Reply::ListGuilds, "list_guilds", Some(guilds)),
-      (
-         Reply::ListUnreadChannels,
-         "list_unread_channels",
-         Some(unread),
-      ),
-      (Reply::GuildMuteSettings, "guild_mute_settings", muted),
-      (
-         Reply::GetSettings,
-         "get_settings",
-         Some(command(r#"{"type":"get_settings"}"#)?),
-      ),
-      (
-         Reply::GetLocale,
-         "get_locale",
-         Some(command(r#"{"type":"get_locale"}"#)?),
-      ),
-      (
-         Reply::ListRelationships,
-         "list_relationships",
-         Some(command(
-            r#"{"type":"list_relationships","filter":"online"}"#,
-         )?),
-      ),
-   ];
-
-   for (reply, name, answer) in answers {
-      let Some(answer) = answer else { continue };
-      match reply.check(&answer) {
-         Ok(extra) if extra.len() > CROWD => {
-            report
-               .notes
-               .push(format!("{name} also sends {} other fields", extra.len()));
-         },
-         Ok(extra) => {
-            for field in extra {
-               report.notes.push(format!("{name} also sends {field}"));
-            }
-         },
-         Err(drift) => {
-            report
-               .failures
-               .push(format!("{name} no longer fits: {drift}"));
-         },
+         .failures
+         .push("the cache holds no server, so the client is signed out".to_owned());
+   }
+   if count(shell, token, PRELOADED)? == 0 {
+      report
+         .failures
+         .push("the cache holds no PreloadedUserSettings".to_owned());
+   }
+   for table in Table::CHECKED {
+      let name = table.name();
+      let mut extra = BTreeSet::new();
+      for row in blank_rows(shell, token, table)? {
+         match table.check(&row) {
+            Ok(fields) => extra.extend(fields),
+            Err(drift) => {
+               report
+                  .failures
+                  .push(format!("{name} no longer fits: {drift}"));
+               break;
+            },
+         }
+      }
+      if extra.len() > CROWD {
+         report
+            .notes
+            .push(format!("{name} also keeps {} other fields", extra.len()));
+      } else {
+         for field in extra {
+            report.notes.push(format!("{name} also keeps {field}"));
+         }
       }
    }
    Ok(report)
 }
 
-/// The server, channel and webhook [`read_state`] needs on the account.
-const SERVER: &str = "sunbird gif test";
-const CHANNEL: &str = "probe-muted";
-const WEBHOOK: &str = "sunbird-probe";
+const PRELOADED: &str = "SELECT k FROM user_settings_proto WHERE k = 'settings.preloaded'";
 
 const SCRIPT: Duration = Duration::from_secs(20);
 /// How long the client gets to take in a message or an ack.
-const SETTLE: Duration = Duration::from_secs(4);
+pub const SETTLE: Duration = Duration::from_secs(4);
 
-#[derive(Deserialize)]
-struct Fixture {
-   server:  String,
-   channel: String,
+/// How many rows `query` finds in the client's cache.
+pub fn count(shell: &str, token: &str, query: &str) -> Result<usize, Error> {
+   let found = script(
+      shell,
+      token,
+      "counting cache rows",
+      &format!("return (await phoenix.stores.sql({query:?})).length;"),
+   )?;
+   found.parse().map_err(|_| {
+      Error::Shape {
+         path: "/eval".to_owned(),
+      }
+   })
+}
+
+/// Up to 50 of `table`'s values in the client's cache, as JSON. The console
+/// blanks every string and zeroes every number before they leave it, which
+/// keeps a field's type and drops the account's data.
+fn blank_rows(shell: &str, token: &str, table: Table) -> Result<Vec<String>, Error> {
+   let query = format!("SELECT CAST(v AS TEXT) AS v FROM {} LIMIT 50", table.name());
+   let found = script(
+      shell,
+      token,
+      "reading the cache",
+      &format!(
+         r#"const blank = value => value === null ? null
+               : Array.isArray(value) ? value.slice(0, 3).map(blank)
+               : typeof value === "object"
+                  ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, blank(inner)]))
+               : typeof value === "string" ? ""
+               : typeof value === "number" ? 0
+               : value;
+            const rows = await phoenix.stores.sql({query:?});
+            return JSON.stringify(rows.map(row => JSON.stringify(blank(JSON.parse(row.v)))));"#
+      ),
+   )?;
+   serde_json::from_str::<Vec<String>>(&found).map_err(|_| {
+      Error::Shape {
+         path: format!("the cache's {}", table.name()),
+      }
+   })
 }
 
 /// Runs `body`, the body of an async function, in the client's console and
@@ -231,164 +315,354 @@ fn script(shell: &str, token: &str, step: &'static str, body: &str) -> Result<St
        failed; }}); 'started'"
    );
    ask(shell, token, "POST", "/eval", run.as_bytes())?;
-   let poll = Duration::from_millis(500);
-   let mut waited = Duration::ZERO;
-   while waited < SCRIPT {
-      thread::sleep(poll);
-      waited += poll;
+   let start = Instant::now();
+   let mut poll = Duration::from_millis(25);
+
+   while start.elapsed() < SCRIPT {
+      thread::sleep(poll.min(SCRIPT.saturating_sub(start.elapsed())));
+      poll = (poll * 2).min(Duration::from_millis(500));
       let done = ask(shell, token, "POST", "/eval", b"globalThis.__probed")?;
       if done != "undefined" {
          return Ok(done);
       }
    }
+
    Err(Error::Slow { step })
 }
 
-/// Checks Discord's read state rules on the client at `shell` against the
-/// harness's.
-///
-/// A ping in a muted channel stays out of `list_unread_channels`, counts on
-/// the server's badge, and goes when the server is acked. The account needs
-/// a server named `sunbird gif test` with a channel `probe-muted` that it has
-/// muted and that holds a webhook `sunbird-probe`, which posts the ping. The
-/// webhook's token stays inside the client.
-///
-/// # Errors
-///
-/// When the debug shell cannot be asked or the test server is not set up.
-pub fn read_state(shell: &str, token: &str) -> Result<Report, Error> {
-   let found = script(
-      shell,
-      token,
-      "finding the test server",
-      &format!(
-         r#"const guilds = await phoenix.discord.command("list_guilds");
-            const guild = guilds.find(guild => guild.name === "{SERVER}");
-            if (!guild) return "no server {SERVER}";
-            const channels = await phoenix.discord.command("list_channels", {{guild_id: guild.id}});
-            const channel = channels.find(channel => channel.name === "{CHANNEL}");
-            if (!channel) return "no channel {CHANNEL}";
-            const hooks = await phoenix.discord.get(`/channels/${{channel.id}}/webhooks`);
-            const hook = hooks.ok && hooks.json().find(hook => hook.name === "{WEBHOOK}");
-            if (!hook) return "no webhook {WEBHOOK}";
-            const me = (await phoenix.discord.get("/users/@me")).json().id;
-            globalThis.__probe = {{me, hook: hook.id, token: hook.token}};
-            return JSON.stringify({{server: guild.id, channel: channel.id}});"#
-      ),
-   )?;
-   let fixture =
-      serde_json::from_str::<Fixture>(&found).map_err(|_| Error::Fixture { missing: found })?;
+#[derive(Serialize)]
+pub struct Press {
+   pub slot: MountSlot,
+}
 
-   let command = |request: &str| ask(shell, token, "POST", "/commands", request.as_bytes());
-   let seen = || {
-      thread::sleep(SETTLE);
-      let guilds = command(r#"{"type":"list_guilds"}"#)?;
-      let unread = command(r#"{"type":"list_unread_channels"}"#)?;
-      Seen::of(&guilds, &unread, &fixture.server, &fixture.channel).ok_or_else(|| {
-         Error::Shape {
-            path: "/commands".to_owned(),
-         }
-      })
-   };
-   let ack = || {
-      command(&format!(
-         r#"{{"type":"ack_guilds","guild_ids":["{}"]}}"#,
-         fixture.server
-      ))
-   };
-
-   // A run that died half way leaves its ping behind.
-   ack()?;
-   let before = seen()?;
-   let posted = script(
-      shell,
-      token,
-      "posting the ping",
-      r#"const probe = globalThis.__probe;
-         const posted = await phoenix.fetch(
-            `https://discord.com/api/v10/webhooks/${probe.hook}/${probe.token}`,
-            {method: "POST", headers: {"content-type": "application/json"},
-             body: JSON.stringify({content: `<@${probe.me}> probe`,
-                                   allowed_mentions: {users: [probe.me]}})});
-         return posted.status;"#,
-   )?;
-   let pinged = seen()?;
-   ack()?;
-   let acked = seen()?;
-
-   let mut report = Report::default();
-   if posted != "204" {
-      report
-         .failures
-         .push(format!("the webhook did not post the ping: {posted}"));
-      return Ok(report);
-   }
-   let Some(played) = discord::muted_ping() else {
-      report
-         .failures
-         .push("the harness's Discord could not play a muted ping".to_owned());
-      return Ok(report);
-   };
-   let steps = ["before the ping", "after the ping", "after the ack"];
-   for ((step, real), fake) in steps.into_iter().zip([before, pinged, acked]).zip(played) {
-      if real == fake {
-         report.notes.push(format!("{step}: {real}"));
-      } else {
-         report.failures.push(format!(
-            "{step}: Discord shows {real}, the harness plays {fake}"
-         ));
-      }
-   }
-   Ok(report)
+#[derive(Serialize)]
+pub struct Set<'a> {
+   pub key:   &'a str,
+   pub value: Chosen,
 }
 
 /// How long the canary gets to start and Discord to draw a frame with it.
-const DRAW: Duration = Duration::from_secs(6);
+pub const DRAW: Duration = Duration::from_secs(6);
 
 /// Installs `wasm`, the built `plugins/canary`, on the client at `shell` and
 /// reads from the log which places it got and which Discord drew.
 ///
-/// A place the client refuses fails, unless the client's platform has no
-/// such place. So does a client that drew none of them, since then no render
-/// hook landed or no channel was open to draw in.
+/// Keep a text message and its header visible. Each message decoration must
+/// draw, even if Discord also drew decorations elsewhere. A refusal fails
+/// unless the client's platform has no such place.
 ///
 /// # Errors
 ///
 /// When the debug shell cannot be asked or does not take the plugin.
 pub fn canary(shell: &str, token: &str, wasm: &[u8]) -> Result<Report, Error> {
+   check_canary(shell, token, wasm, || {
+      thread::sleep(DRAW);
+      ask(shell, token, "GET", "/logs", &[])
+   })
+}
+
+pub fn check_canary(
+   shell: &str,
+   token: &str,
+   wasm: &[u8],
+   read: impl FnOnce() -> Result<String, Error>,
+) -> Result<Report, Error> {
+   let before = ask(shell, token, "GET", "/logs", &[])?;
    ask(shell, token, "PUT", "/plugins/canary", wasm)?;
-   ask(shell, token, "POST", "/plugins/canary/enable", &[])?;
-   thread::sleep(DRAW);
-   let log = ask(shell, token, "GET", "/logs", &[]);
+
+   let result = ask(shell, token, "POST", "/plugins/canary/enable", &[]).and_then(|_| read());
+   let frame = health(shell, token);
+
    ask(shell, token, "DELETE", "/plugins/canary", &[])?;
-   let log = log?;
-
+   let log = result?;
+   let frame = frame?;
    let mut report = Report::default();
-   let mut said = log
-      .lines()
-      .filter_map(|line| line.split_once("canary: ").map(|(_, said)| said))
-      .collect::<Vec<&str>>();
-   said.sort_unstable();
-   said.dedup();
 
-   for line in &said {
-      match line.split_once(' ') {
-         Some(("refused", place)) if place.ends_with("not-on-this-platform") => {
-            report.notes.push(format!("this platform has no {place}"));
-         },
-         Some(("refused", place)) => report.failures.push(format!("refused {place}")),
-         _ => report.notes.push((*line).to_owned()),
-      }
-   }
-   if !said.iter().any(|line| line.starts_with("got ")) {
+   let Some((start, run)) = log
+      .rsplit_once("[canary] canary: start ")
+      .and_then(|(_, rest)| rest.split_once('\n'))
+      .filter(|(start, _)| !before.contains(*start))
+   else {
       report
          .failures
-         .push("the canary logged nothing, so it did not start".to_owned());
-   } else if !said.iter().any(|line| line.starts_with("drew ")) {
-      report.failures.push(
-         "Discord drew none of the canary's decorations: open a channel with messages first"
-            .to_owned(),
-      );
+         .push("no fresh canary start in the log".to_owned());
+      return Ok(report);
+   };
+
+   let mut missing = vec![
+      "message-content",
+      "message-content-markup",
+      "message-header",
+   ];
+
+   match start.split_once(' ') {
+      Some(("desktop", _)) => missing.push("message-text"),
+      Some(("mobile", _)) => {},
+      _ => {
+         report.failures.push("unknown canary client".to_owned());
+         return Ok(report);
+      },
    }
+
+   let said = run
+      .lines()
+      .filter_map(|line| line.split_once("[canary] canary: ").map(|(_, text)| text))
+      .collect::<Vec<_>>();
+
+   for &line in &said {
+      if let Some(place) = line.strip_prefix("drew ") {
+         missing.retain(|name| *name != place);
+      } else if line.starts_with("refused ") && !line.ends_with(": not-on-this-platform") {
+         report.failures.push(line.to_owned());
+         continue;
+      }
+
+      report.notes.push(line.to_owned());
+   }
+
+   if !missing.is_empty() {
+      report.failures.push(format!(
+         "missing draws for {}, keep a text message and its header visible",
+         missing.join(", ")
+      ));
+   }
+
+   // A hook on the call popout alone also reports a successful install.
+   // Check after the canary has given the workspace time to render.
+   if frame.window_seen == Some(false) {
+      report
+         .failures
+         .push("the workspace overlay hook never ran".to_owned());
+   }
+   if let Some(drawn) = frame.drawn_slots {
+      let in_channel = said.iter().any(|line| line.starts_with("drew message-"));
+      for (slot, name) in ALWAYS_SLOTS.into_iter().chain(CHANNEL_SLOTS) {
+         if drawn.contains(&slot) {
+            report.notes.push(format!("drew {name}"));
+         } else if said.iter().any(|line| *line == format!("got {name}"))
+            && (ALWAYS_SLOTS.contains(&(slot, name)) || in_channel)
+         {
+            report.failures.push(format!(
+               "slot {name} was accepted by mount() but Discord never drew it"
+            ));
+         }
+      }
+   }
+
+   Ok(report)
+}
+
+#[derive(Serialize)]
+struct Record {
+   record: bool,
+   reset:  bool,
+}
+
+#[derive(Deserialize)]
+struct Recorded {
+   supported: bool,
+   elements:  Vec<Seen>,
+}
+
+#[derive(Deserialize)]
+struct Seen {
+   path: Vec<String>,
+}
+
+/// Has the client record the ID path of each container it lays out, or stop.
+pub fn record_elements(shell: &str, token: &str, record: bool) -> Result<(), Error> {
+   const PATH: &str = "/themes/elements";
+   let body = serde_json::to_vec(&Record {
+      record,
+      reset: record,
+   })
+   .map_err(|_| {
+      Error::Shape {
+         path: PATH.to_owned(),
+      }
+   })?;
+   ask(shell, token, "POST", PATH, &body).map(drop)
+}
+
+/// A slot whose buttons Sunbird names.
+struct Place {
+   slot:   &'static str,
+   /// The hook that draws them.
+   hook:   &'static str,
+   /// Of their element IDs.
+   prefix: &'static str,
+   /// The ID of Discord's element they are drawn inside.
+   anchor: &'static str,
+}
+
+const PLACES: [Place; 3] = [
+   Place {
+      slot:   "composer-actions",
+      hook:   "composer_buttons",
+      prefix: "sunbird-composer-",
+      anchor: "emoji-tooltip",
+   },
+   Place {
+      slot:   "account-actions",
+      hook:   "user_panel",
+      prefix: "sunbird-account-",
+      anchor: "account-row",
+   },
+   Place {
+      slot:   "header-actions",
+      hook:   "toolbar",
+      prefix: "sunbird-header-",
+      anchor: "channel-header",
+   },
+];
+
+/// Fails where a slot the canary got, by its `log`, laid out none of its
+/// buttons, or one outside the element that slot's buttons go in. Reads what
+/// [`record_elements`] recorded.
+pub fn placed(shell: &str, token: &str, log: &str, row: bool) -> Result<Report, Error> {
+   const PATH: &str = "/themes/elements";
+   let got = PLACES
+      .into_iter()
+      .filter(|place| log.contains(&format!("canary: got {}", place.slot)))
+      .collect::<Vec<_>>();
+   let mut report = Report::default();
+   let start = Instant::now();
+
+   let row_drawn = |recorded: &Recorded| {
+      !row
+         || recorded.elements.iter().any(|seen| {
+            seen
+               .path
+               .last()
+               .is_some_and(|id| id == "sunbird-server-row")
+         })
+   };
+   let recorded = loop {
+      let answer = ask(shell, token, "GET", PATH, &[])?;
+      let recorded = serde_json::from_str::<Recorded>(&answer).map_err(|_| {
+         Error::Shape {
+            path: PATH.to_owned(),
+         }
+      })?;
+      let all = got.iter().all(|place| {
+         recorded.elements.iter().any(|seen| {
+            seen
+               .path
+               .last()
+               .is_some_and(|id| id.starts_with(place.prefix))
+         })
+      });
+      if !recorded.supported || (all && row_drawn(&recorded)) || start.elapsed() >= DRAW {
+         break recorded;
+      }
+      thread::sleep(Duration::from_millis(250));
+   };
+   if !recorded.supported {
+      report
+         .notes
+         .push("this client records no element paths, so button places are unchecked".to_owned());
+      return Ok(report);
+   }
+
+   if !row_drawn(&recorded) {
+      report
+         .failures
+         .push("horizontal-server-list never laid out its row".to_owned());
+   }
+   for Place {
+      slot,
+      hook,
+      prefix,
+      anchor,
+   } in got
+   {
+      let paths = recorded
+         .elements
+         .iter()
+         .filter(|seen| seen.path.last().is_some_and(|id| id.starts_with(prefix)))
+         .map(|seen| &seen.path)
+         .collect::<Vec<_>>();
+      match paths
+         .iter()
+         .find(|path| !path.iter().any(|id| id == anchor))
+      {
+         _ if paths.is_empty() => {
+            report.failures.push(format!(
+               "{hook}: Discord laid out none of the {slot} buttons, which go in {anchor}"
+            ));
+         },
+         Some(path) => {
+            report.failures.push(format!(
+               "{hook}: a {slot} button was laid out outside {anchor}, at {}",
+               path.join(" > ")
+            ));
+         },
+         None => {
+            report.notes.push(format!(
+               "{slot}: {} buttons laid out inside {anchor}",
+               paths.len()
+            ));
+         },
+      }
+   }
+   Ok(report)
+}
+
+/// A real id holds the millisecond it was made in above its low 22 bits, and
+/// Discord made its first server months after its 2015 epoch, so every real
+/// one sits past 1 << 52 (12 days in). The harness counts its ids up from
+/// 1 << 50.
+const MADE: u32 = 52;
+
+/// Check before enabling plugins or changing any settings on a live client.
+pub fn check_test_guilds(shell: &str, token: &str) -> Result<(), Error> {
+   let real = count(
+      shell,
+      token,
+      &format!("SELECT k FROM guilds WHERE CAST(k AS INTEGER) >> {MADE} != 0"),
+   )?;
+   if real > 0 {
+      return Err(Error::Real { servers: real });
+   }
+   Ok(())
+}
+
+/// Presses every button of every plugin that is on, and fails where a plugin
+/// then holds an error or a hook no longer stands.
+///
+/// # Errors
+///
+/// When the debug shell cannot be asked, or the account is not the harness's.
+pub fn buttons(shell: &str, token: &str) -> Result<Report, Error> {
+   let shape = |path: &str| {
+      Error::Shape {
+         path: path.to_owned(),
+      }
+   };
+   check_test_guilds(shell, token)?;
+
+   let plugins = ask(shell, token, "GET", "/plugins", &[])?;
+   let plugins = serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| shape("/plugins"))?;
+   let mut report = Report::default();
+   let mut pressed = 0_usize;
+   for plugin in plugins.iter().filter(|plugin| plugin.enabled) {
+      let path = format!("/plugins/{}/buttons", plugin.name);
+      let slots = ask(shell, token, "GET", &path, &[])?;
+      let slots = serde_json::from_str::<Vec<MountSlot>>(&slots).map_err(|_| shape(&path))?;
+      for slot in slots {
+         let press = serde_json::to_vec(&Press { slot }).map_err(|_| shape(&path))?;
+         if let Err(error) = ask(shell, token, "POST", &path, &press) {
+            report
+               .failures
+               .push(format!("{} did not take a press: {error}", plugin.name));
+         }
+         pressed += 1;
+      }
+   }
+   report.notes.push(format!("{pressed} buttons pressed"));
+   thread::sleep(SETTLE);
+
+   let after = probe(shell, token)?;
+   report.failures.extend(after.failures);
    Ok(report)
 }

@@ -57,8 +57,6 @@ pub enum Error {
    },
    #[error("{path}: {message}")]
    StandIn { path: PathBuf, message: String },
-   #[error("{0}")]
-   Calls(String),
    #[error("the runtime did not start: {0}")]
    Start(String),
    #[error("the plugin was still running after {SETTLE:?}")]
@@ -73,8 +71,6 @@ pub struct Paths {
    /// success word out of their code.
    pub stand_in: PathBuf,
    /// What `sigscan <binary> events` printed for the Discord build to play.
-   /// A `.commands` file beside it, what `sigscan <binary> commands` printed,
-   /// limits the libdiscord commands that build answers.
    pub events:   PathBuf,
    /// The folder of built `<name>.wasm` plugins.
    pub plugins:  PathBuf,
@@ -128,7 +124,17 @@ pub struct Session {
 impl Session {
    /// Starts plugin `name` as `host`'s client and turns it on.
    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
-      Self::open(paths, host, vec![(name.to_owned(), plugin(paths, name)?)])
+      Self::start_with_storage(paths, host, name, None)
+   }
+
+   pub(crate) fn start_with_storage(
+      paths: &Paths,
+      host: Host,
+      name: &str,
+      storage: Option<&str>,
+   ) -> Result<Self, Error> {
+      let bundled = vec![(name.to_owned(), plugin(paths, name)?)];
+      Self::open(paths, host, bundled, storage.map(|storage| (name, storage)))
    }
 
    /// Starts `count` copies of plugin `name` at once, named `{name}-0`,
@@ -139,12 +145,18 @@ impl Session {
       let bundled = (0..count)
          .map(|at| (format!("{name}-{at}"), bytes.clone()))
          .collect();
-      Self::open(paths, host, bundled)
+      Self::open(paths, host, bundled, None)
    }
 
    /// Starts every plugin in `bundled`, each under its key's name, as `host`'s
-   /// client, and turns them all on.
-   fn open(paths: &Paths, host: Host, bundled: Vec<(String, Vec<u8>)>) -> Result<Self, Error> {
+   /// client, and turns them all on, with `storage` as one plugin's saved
+   /// settings.
+   fn open(
+      paths: &Paths,
+      host: Host,
+      bundled: Vec<(String, Vec<u8>)>,
+      storage: Option<(&str, &str)>,
+   ) -> Result<Self, Error> {
       let read = |path: &Path| {
          fs::read(path).map_err(|source| {
             Error::Io {
@@ -168,11 +180,15 @@ impl Session {
       fs::create_dir_all(&store).map_err(made)?;
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
-      RECORDER.run_as(host).map_err(Error::Calls)?;
-      let commands = paths.events.with_extension("commands");
-      if commands.is_file() {
-         RECORDER.pin_commands(&String::from_utf8_lossy(&read(&commands)?));
+      if let Some((name, storage)) = storage {
+         let dir = home.join("storage");
+         let path = dir.join(format!("{name}.json"));
+         fs::create_dir_all(dir)
+            .and_then(|()| fs::write(&path, storage))
+            .map_err(|source| Error::Io { path, source })?;
       }
+
+      RECORDER.run_as(host);
 
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
@@ -245,10 +261,18 @@ impl Session {
    /// `false` when the build has no such event or its handler refused the
    /// payload.
    pub fn receive(&self, frame: &str) -> Result<bool, Error> {
-      // SAFETY: the stand-in reads `len` bytes of the frame and keeps none.
-      let taken = unsafe { (self.receive)(frame.as_ptr(), frame.len()) };
+      let taken = dispatch(self.receive, frame);
       self.wait()?;
       Ok(taken)
+   }
+
+   /// Also usable on a query worker, where waiting for the plugin would
+   /// wait for that very query.
+   pub(crate) fn delivery(&self, frame: String) -> Box<dyn FnOnce() + Send> {
+      let receive = self.receive;
+      Box::new(move || {
+         dispatch(receive, &frame);
+      })
    }
 
    /// The oldest payload Discord took and this has not returned yet, as the
@@ -275,10 +299,86 @@ impl Session {
    }
 }
 
+fn dispatch(receive: Receive, frame: &str) -> bool {
+   // SAFETY: the stand-in stays loaded and reads the frame only during the call.
+   unsafe { receive(frame.as_ptr(), frame.len()) }
+}
+
 impl Drop for Session {
    fn drop(&mut self) {
       let _ = fs::remove_dir_all(&self.files);
    }
+}
+
+/// Loads the library at `path` for good.
+#[cfg(unix)]
+fn library(path: &Path) -> Result<*mut c_void, String> {
+   let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+      .map_err(|err| err.to_string())?;
+   // SAFETY: `name` is NUL-terminated, and the library stays loaded.
+   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+   if handle.is_null() {
+      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
+      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
+      return Err(message.into_owned());
+   }
+   Ok(handle)
+}
+
+/// Loads the library at `path` for good.
+#[cfg(windows)]
+fn library(path: &Path) -> Result<*mut c_void, String> {
+   use std::os::windows::ffi::OsStrExt;
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn LoadLibraryW(name: *const u16) -> *mut c_void;
+   }
+
+   const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+   const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+
+   let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+   let trimmed = match wide.strip_prefix(&VERBATIM) {
+      Some(rest) if !rest.starts_with(&UNC) => rest,
+      _ => &wide,
+   };
+   let mut name = Vec::with_capacity(trimmed.len() + 1);
+   name.extend_from_slice(trimmed);
+   name.push(0);
+   // SAFETY: `name` is NUL-terminated UTF-16, and the library stays loaded.
+   let handle = unsafe { LoadLibraryW(name.as_ptr()) };
+   if handle.is_null() {
+      return Err(std::io::Error::last_os_error().to_string());
+   }
+   Ok(handle)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn library(_path: &Path) -> Result<*mut c_void, String> {
+   Err("the stand-in does not load on this system".to_owned())
+}
+
+#[cfg(unix)]
+fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
+   // SAFETY: `library` is a loaded library and `name` is NUL-terminated.
+   unsafe { libc::dlsym(library, name.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn exported(library: *mut c_void, name: &CStr) -> *mut c_void {
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+   }
+
+   // SAFETY: `library` is a loaded library and `name` is NUL-terminated.
+   unsafe { GetProcAddress(library, name.as_ptr().cast()) }
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn exported(_library: *mut c_void, _name: &CStr) -> *mut c_void {
+   std::ptr::null_mut()
 }
 
 /// Loads the stand-in with one registry record per line of `names`.
@@ -292,9 +392,9 @@ fn gateway(stand_in: &Path, names: &str) -> Result<(Receive, Taken, GatewayRegis
    let path = stand_in
       .canonicalize()
       .map_err(|err| failed(err.to_string()))?;
-   let library = Library::open(&path).map_err(failed)?;
+   let handle = library(&path).map_err(failed)?;
    let symbol = |name: &CStr| {
-      let symbol = library.symbol(name);
+      let symbol = exported(handle, name);
       (!symbol.is_null())
          .then_some(symbol)
          .ok_or_else(|| failed(format!("no {}", name.to_string_lossy())))

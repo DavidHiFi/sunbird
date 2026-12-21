@@ -37,9 +37,11 @@ use crate::{
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
+      imports::refusal,
       lock,
       session::{
          self,
+         Busy,
          Session,
       },
    },
@@ -88,7 +90,7 @@ static PRESSES: LazyLock<Mutex<Presses>> = LazyLock::new(Mutex::default);
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
+static COUNTS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -106,6 +108,10 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::VoiceUser => 11,
       Decoration::CallTile => 12,
       Decoration::StreamTile => 13,
+      Decoration::MessageEdits => 14,
+      Decoration::MessageRow => 15,
+      Decoration::MessageToolbar => 16,
+      Decoration::MessageMedia => 17,
    }
 }
 
@@ -127,6 +133,10 @@ pub fn named(name: &str) -> Option<Decoration> {
       "voice-user" => Decoration::VoiceUser,
       "call-tile" => Decoration::CallTile,
       "stream-tile" => Decoration::StreamTile,
+      "message-edits" => Decoration::MessageEdits,
+      "message-row" => Decoration::MessageRow,
+      "message-toolbar" => Decoration::MessageToolbar,
+      "message-media" => Decoration::MessageMedia,
       _ => return None,
    })
 }
@@ -153,6 +163,9 @@ impl Guest {
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
       static NEXT: AtomicU64 = AtomicU64::new(1);
+      if let Some(platform) = crate::platform() {
+         platform.supports_decoration(decoration).map_err(refusal)?;
+      }
       let id = NEXT.fetch_add(1, Ordering::Relaxed);
       let decorator = WasmDecorator {
          id,
@@ -234,18 +247,46 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
       .collect::<Vec<_>>();
    let mut drawn = decorators
       .into_iter()
-      .filter_map(|decorator| render_one(decorator, id))
+      .filter_map(|decorator| render_one(decorator, id).ok().flatten())
       .collect::<Vec<_>>();
    drawn.sort_by_key(|rendered| rendered.priority);
    drawn
 }
 
-/// What `decorator` draws for `id`, or `None` when it draws nothing or its
-/// plugin is busy, stopped or trapped. Plugins may register or drop
-/// decorators, so the lock goes before calling them.
+/// Non-blocking variant of [`render`]: returns `None` if any active decorator's
+/// plugin store is currently busy so the caller can fall back to a worker.
 #[must_use]
-pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
-   let (session, tag, priority, presses) = lock(&REGISTRATIONS)
+pub fn try_render(decoration: Decoration, id: u64) -> Option<Vec<Rendered>> {
+   if !active(decoration) {
+      return Some(Vec::new());
+   }
+   let decorators = lock(&REGISTRATIONS)
+      .iter()
+      .filter(|registration| registration.decorator.decoration == decoration)
+      .map(|registration| registration.decorator.id)
+      .collect::<Vec<_>>();
+   let mut drawn = Vec::new();
+   for decorator in decorators {
+      if let Some(rendered) = render_one_with(decorator, id, false).ok()? {
+         drawn.push(rendered);
+      }
+   }
+   drawn.sort_by_key(|rendered| rendered.priority);
+   Some(drawn)
+}
+
+/// What `decorator` draws for `id`, or [`Busy`] when another step held its
+/// store too long.
+///
+/// `None` when it draws nothing or its plugin is gone, stopped or trapped.
+/// Plugins may register or drop decorators, so the lock goes before calling
+/// them.
+pub fn render_one(decorator: u64, id: u64) -> Result<Option<Rendered>, Busy> {
+   render_one_with(decorator, id, true)
+}
+
+fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendered>, Busy> {
+   let Some((session, tag, priority, presses, decoration)) = lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
       .map(|registration| {
@@ -254,20 +295,28 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
             registration.tag,
             registration.decorator.priority,
             registration.presses,
+            registration.decorator.decoration,
          )
-      })?;
-   let session = session.upgrade()?;
+      })
+   else {
+      return Ok(None);
+   };
+   let Some(session) = session.upgrade() else {
+      return Ok(None);
+   };
+   let call = async |accessor: &wasmtime::component::Accessor<crate::wasm::Guest>,
+                     exports: &crate::wasm::Exports| match exports.ui.as_ref() {
+      Some(handler) => handler.call_render(accessor, tag, id).await,
+      None => Ok(None),
+   };
    let started = Instant::now();
-   let rendered = session.blocking(async |accessor, exports| {
-      match exports.ui.as_ref() {
-         Some(handler) => handler.call_render(accessor, tag, id).await,
-         None => Ok(None),
-      }
-   });
+   let rendered = session.blocking_or_busy(wait, call);
    if let Some(pause) = session.shared.pace.drew(started.elapsed(), Instant::now()) {
       hold_back(&session, pause);
    }
-   let rendered = rendered??;
+   let Some(Some(rendered)) = rendered? else {
+      return Ok(None);
+   };
    let mut icons = 0;
    let mut glyph = |glyph: ui::Glyph| {
       let mut glyph = Glyph::from(glyph);
@@ -300,11 +349,18 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       })
       .filter(|piece| !piece.text.is_empty() || !piece.icons.is_empty())
       .collect::<Vec<_>>();
-   (!pieces.is_empty() || rendered.tint.is_some()).then_some(Rendered {
+   // Answering at all is what hides a toolbar's buttons and grays pictures.
+   let draws = !pieces.is_empty()
+      || rendered.tint.is_some()
+      || matches!(
+         decoration,
+         Decoration::MessageToolbar | Decoration::MessageMedia
+      );
+   Ok(draws.then_some(Rendered {
       priority,
       pieces,
       tint: rendered.tint,
-   })
+   }))
 }
 
 /// Leaves a plugin that draws too slowly as it is on screen for `pause`, then

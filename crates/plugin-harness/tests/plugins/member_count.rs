@@ -25,3 +25,19 @@ scenario!(groups_digits_the_way_the_language_does, |app| {
 
    assert_eq!(tooltip(app, server.id()), ["678  12.345"]);
 });
+
+scenario!(groups_digits_by_language_without_its_region, |app| {
+   app.language("pt-BR");
+   let server = app.server().population(12_345, 678);
+
+   assert_eq!(tooltip(app, server.id()), ["678  12.345"]);
+});
+
+scenario!(keeps_the_counts_it_read_for_five_minutes, |app| {
+   let server = app.server().population(12_345, 678);
+   assert_eq!(tooltip(app, server.id()), ["678  12,345"]);
+
+   let recounted = server.population(99_999, 999);
+
+   assert_eq!(tooltip(app, recounted.id()), ["678  12,345"]);
+});

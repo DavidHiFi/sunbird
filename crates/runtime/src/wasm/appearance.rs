@@ -53,7 +53,7 @@ fn platform() -> Result<&'static dyn crate::Platform, appearance::LookError> {
 impl Guest {
    fn look(&mut self, look: &crate::Look) -> Result<Resource<Look>, appearance::LookError> {
       let id = next_id();
-      platform()?.set_look(id, look)?;
+      platform()?.set_look(&self.plugin.name, id, look)?;
       self
          .table
          .push(Look(id))

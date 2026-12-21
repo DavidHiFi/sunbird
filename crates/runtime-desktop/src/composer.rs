@@ -116,17 +116,6 @@ fn row_hidden(id: &[u8]) -> bool {
          .any(|row| bits & row.bit() != 0 && row.ids().contains(&id))
 }
 
-#[cfg(any(x86_desktop, target_os = "macos"))]
-pub fn active_view() -> Option<crate::redraw::EntityId> {
-   ACTIVE_VIEW.get()
-}
-
-#[cfg(any(x86_desktop, target_os = "macos"))]
-thread_local! {
-   static ACTIVE_VIEW: std::cell::Cell<Option<crate::redraw::EntityId>> =
-      const { std::cell::Cell::new(None) };
-}
-
 pub mod buttons {
    use std::{
       cell::Cell,
@@ -142,6 +131,7 @@ pub mod buttons {
          PoisonError,
          atomic::{
             AtomicBool,
+            AtomicU64,
             Ordering,
          },
          mpsc,
@@ -151,7 +141,12 @@ pub mod buttons {
    use phoenix_hook::image::Image;
    use phoenix_sigs::locate::{
       clickable,
+      clickable::IdArg,
       composer,
+      user_panel::{
+         self,
+         AccountActions,
+      },
    };
 
    use crate::{
@@ -250,6 +245,20 @@ pub mod buttons {
 
    static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
    static ACCOUNT: Mutex<Vec<Button>> = Mutex::new(Vec::new());
+   /// The mounted Profiles action, or zero while the plugin has no mount.
+   static ACCOUNT_PROFILE: AtomicU64 = AtomicU64::new(0);
+
+   fn update_account_profile(buttons: &[Button]) {
+      let id = buttons
+         .iter()
+         .find(|button| {
+            button.id & OWNED != 0
+               && button.owner == "hc-halo-account-panel-server-profile"
+               && button.label == "Profiles"
+         })
+         .map_or(0, |button| button.id);
+      ACCOUNT_PROFILE.store(id, Ordering::Release);
+   }
 
    fn list(place: Place) -> &'static Mutex<Vec<Button>> {
       match place {
@@ -279,6 +288,9 @@ pub mod buttons {
             }
          },
       }
+      if place == Place::Account {
+         update_account_profile(&buttons);
+      }
       drop(buttons);
       match place {
          Place::Composer => invalidate_composers(),
@@ -291,11 +303,14 @@ pub mod buttons {
       ORIG.get().is_some()
    }
 
-   /// Whether account row buttons are drawn in this build: the account row
-   /// renders with the user panel, and its microphone pair is found through
-   /// `Div::id`.
+   /// Whether account row buttons are drawn in this build: either through the
+   /// `Node` hook (2.0.101321+) or through `Div::id` inside the `user-panels`
+   /// render on older builds.
    pub fn account_hooked() -> bool {
-      ORIG_ID.get().is_some() && crate::user_panel::hooked()
+      ACCOUNT_NODE_HOOKED.load(Ordering::Acquire)
+         || (ACCOUNT_DIV_ID.load(Ordering::Acquire)
+            && ORIG_ID.get().is_some()
+            && crate::user_panel::hooked())
    }
 
    /// Whether the account buttons go in a row of their own above the account
@@ -337,7 +352,7 @@ pub mod buttons {
    static INLINE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
    /// Kept beside Mute and Deafen when the file has no `inline=` line.
-   const DEFAULT_INLINE: &[&str] = &["hc-fake-voice"];
+   const DEFAULT_INLINE: &[&str] = &[];
 
    /// The plugin names on the `inline=` line of the layout file `text`, else
    /// [`DEFAULT_INLINE`]. An empty `inline=` line keeps none inline.
@@ -418,6 +433,9 @@ pub mod buttons {
          let mut buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
          let before = buttons.len();
          buttons.retain(|button| !ids.contains(&button.id));
+         if place == Place::Account && buttons.len() != before {
+            update_account_profile(&buttons);
+         }
          buttons.len() != before
       });
       if account_changed {
@@ -429,9 +447,6 @@ pub mod buttons {
    }
 
    pub(super) fn invalidate_composers() {
-      #[cfg(any(x86_desktop, target_os = "macos"))]
-      crate::redraw::invalidate_composers_or_fallback();
-      #[cfg(not(any(x86_desktop, target_os = "macos")))]
       crate::accessories::invalidate_discord_windows();
    }
 
@@ -469,11 +484,280 @@ pub mod buttons {
          Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
       }
       install_ids(image);
+      install_account(image, ix);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if ids_hooked() {
          super::input::install(image, ix);
       }
       install_tooltips(ix);
+   }
+
+   type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+   type NodeNewFn = unsafe extern "C" fn() -> *mut c_void;
+   type NodeComponentFn = unsafe extern "C" fn(
+      *mut u8,
+      *const u8,
+      usize,
+      *mut gpui::RcInner,
+      *const RcFnVtbl,
+      *mut c_void,
+   ) -> *mut u8;
+   type NodePushFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> *mut c_void;
+
+   struct AccountNodeFns {
+      node_new:  NodeNewFn,
+      component: NodeComponentFn,
+      push:      NodePushFn,
+   }
+
+   const ACCOUNT_NODE_CAP: usize = 0x400;
+   const ACCOUNT_NODE_KEY: &str = "sunbird-account-actions";
+
+   static ACCOUNT_DIV_ID: AtomicBool = AtomicBool::new(false);
+   static ACCOUNT_NODE_HOOKED: AtomicBool = AtomicBool::new(false);
+   static ACCOUNT_NODE_FNS: OnceLock<AccountNodeFns> = OnceLock::new();
+   static ORIG_ACCOUNT_CHILD: OnceLock<ChildNodeFn> = OnceLock::new();
+
+   #[cfg(arm64_desktop)]
+   type PairFn =
+      unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> *mut c_void;
+
+   #[cfg(arm64_desktop)]
+   static ORIG_ACCOUNT_PAIR: OnceLock<PairFn> = OnceLock::new();
+
+   #[cfg(arm64_desktop)]
+   thread_local! {
+      /// The `account-input-pair` node just returned by the pair builder.
+      static LAST_INPUT_PAIR: Cell<usize> = const { Cell::new(0) };
+   }
+
+   fn install_account(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = match crate::located::get("user_panel::account_actions", || {
+         user_panel::account_actions(ix)
+      }) {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("account buttons: {err}, account row buttons stay off");
+            return;
+         },
+      };
+      let AccountActions::Node {
+         pair,
+         append,
+         child_node,
+         component,
+      } = found
+      else {
+         ACCOUNT_DIV_ID.store(true, Ordering::Release);
+         return;
+      };
+      let ctor = match crate::sret_wrap(component.component) {
+         Ok(ctor) => ctor,
+         Err(err) => {
+            log::warn!("account buttons: {err}, account row buttons stay off");
+            return;
+         },
+      };
+      // SAFETY: the locator checked each function's signature and ABI against
+      // Discord's `row-ring` component builder.
+      let fns = unsafe {
+         AccountNodeFns {
+            node_new:  std::mem::transmute::<usize, NodeNewFn>(component.node_new),
+            component: std::mem::transmute::<usize, NodeComponentFn>(ctor),
+            push:      std::mem::transmute::<usize, NodePushFn>(component.push),
+         }
+      };
+      let _ = ACCOUNT_NODE_FNS.set(fns);
+
+      #[cfg(not(arm64_desktop))]
+      {
+         let _ = (pair, child_node);
+         // SAFETY: runs from `prepare` before Discord's threads; `append` is
+         // the single `child_node(actions_row, input_pair)` call site.
+         if let Some(orig) = unsafe {
+            crate::hook_call::<ChildNodeFn>(
+               image,
+               append,
+               account_append_detour as *const () as usize,
+               "account buttons: append hook failed",
+            )
+         } {
+            let _ = ORIG_ACCOUNT_CHILD.set(orig);
+            ACCOUNT_NODE_HOOKED.store(true, Ordering::Release);
+            log::info!("account buttons: hooked actions row append @ {append:#x}");
+         }
+      }
+
+      #[cfg(arm64_desktop)]
+      {
+         let _ = append;
+         // SAFETY: runs from `prepare` before Discord's threads; `pair` takes
+         // `kind: u8` first (`0` for input pair) and returns the pair `Node`.
+         let Some(orig_pair) = (unsafe {
+            crate::hook::<PairFn>(
+               image,
+               pair,
+               account_pair_detour as *const () as usize,
+               "account buttons: pair hook failed",
+            )
+         }) else {
+            return;
+         };
+         let _ = ORIG_ACCOUNT_PAIR.set(orig_pair);
+         if child_node == crate::headers::arm64::child_node_addr() {
+            ACCOUNT_NODE_HOOKED.store(true, Ordering::Release);
+            log::info!("account buttons: hooked pair @ {pair:#x} (sharing header child_node)");
+         } else if let Some(orig_child) = unsafe {
+            crate::hook::<ChildNodeFn>(
+               image,
+               child_node,
+               arm64_account_child_detour as *const () as usize,
+               "account buttons: child_node hook failed",
+            )
+         } {
+            let _ = ORIG_ACCOUNT_CHILD.set(orig_child);
+            ACCOUNT_NODE_HOOKED.store(true, Ordering::Release);
+            log::info!(
+               "account buttons: hooked pair @ {pair:#x} and child_node @ {child_node:#x}"
+            );
+         }
+      }
+   }
+
+   #[cfg(not(arm64_desktop))]
+   unsafe extern "C" fn account_append_detour(
+      row: *mut c_void,
+      input_pair: *mut c_void,
+   ) -> *mut c_void {
+      let orig = *ORIG_ACCOUNT_CHILD.wait();
+      let row = push_account_node(row);
+      // SAFETY: forwards Discord's own `child_node(actions_row, input_pair)`.
+      unsafe { orig(row, input_pair) }
+   }
+
+   #[cfg(arm64_desktop)]
+   #[allow(clippy::too_many_arguments)]
+   unsafe extern "C" fn account_pair_detour(
+      a0: usize,
+      a1: usize,
+      a2: usize,
+      a3: usize,
+      a4: usize,
+      a5: usize,
+      a6: usize,
+      a7: usize,
+   ) -> *mut c_void {
+      let orig = *ORIG_ACCOUNT_PAIR.wait();
+      // SAFETY: forwards the pair builder's own arguments.
+      let ret = unsafe { orig(a0, a1, a2, a3, a4, a5, a6, a7) };
+      if a0 & 1 == 0 && !ret.is_null() {
+         LAST_INPUT_PAIR.set(ret as usize);
+      }
+      ret
+   }
+
+   #[cfg(arm64_desktop)]
+   unsafe extern "C" fn arm64_account_child_detour(
+      node: *mut c_void,
+      child: *mut c_void,
+   ) -> *mut c_void {
+      let orig = *ORIG_ACCOUNT_CHILD.wait();
+      let node = arm64_before_child_node(node, child);
+      // SAFETY: forwards `child_node`'s own arguments.
+      unsafe { orig(node, child) }
+   }
+
+   /// Runs ahead of `child_node`: when `child` is the input pair recorded by
+   /// `account_pair_detour`, swaps in the account actions row.
+   #[cfg(arm64_desktop)]
+   pub fn arm64_before_child_node(node: *mut c_void, child: *mut c_void) -> *mut c_void {
+      let last = LAST_INPUT_PAIR.get();
+      if last != 0 && child as usize == last {
+         LAST_INPUT_PAIR.set(0);
+         return push_account_node(node);
+      }
+      node
+   }
+
+   /// Pushes a GPUI component leaf holding the account buttons onto the
+   /// actions row `node`, right ahead of the input pair.
+   fn push_account_node(node: *mut c_void) -> *mut c_void {
+      if node.is_null() || !gpui::located() {
+         return node;
+      }
+      let empty = ACCOUNT
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .is_empty();
+      if empty {
+         return node;
+      }
+      let Some(fns) = ACCOUNT_NODE_FNS.get() else {
+         return node;
+      };
+      let Some(rc) = gpui::alloc_rc_u64(1) else {
+         return node;
+      };
+      let mut element = gpui::Scratch::<ACCOUNT_NODE_CAP>::zeroed();
+      // SAFETY: `fns` was located and ABI-checked from Discord's `row-ring`
+      // builder; `element` holds the component struct, `rc` is owned by the
+      // component and freed by Discord using `ACCOUNT_NODE_VTBL`, and `push`
+      // moves `element` into `node`.
+      unsafe {
+         let fallback = (fns.node_new)();
+         (fns.component)(
+            element.as_mut_ptr(),
+            ACCOUNT_NODE_KEY.as_ptr(),
+            ACCOUNT_NODE_KEY.len(),
+            rc,
+            &raw const ACCOUNT_NODE_VTBL,
+            fallback,
+         );
+         (fns.push)(node, element.as_mut_ptr())
+      }
+   }
+
+   static ACCOUNT_NODE_VTBL: RcFnVtbl = RcFnVtbl {
+      drop_in_place: noop_drop as *const c_void,
+      ..RcFnVtbl::for_u64(call_account_node as *const c_void)
+   };
+
+   fn render_account_element(app: usize) -> Option<RawAnyElement> {
+      let element = panic::catch_unwind(AssertUnwindSafe(|| {
+         gpui::with_app(ptr::with_exposed_provenance_mut(app), || {
+            let row = build_account_row(false)?;
+            gpui::div_any(row)
+         })
+      }))
+      .ok()
+      .flatten();
+      element.or_else(|| gpui::div_any(raw_div()?))
+   }
+
+   /// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement` on x86-64.
+   #[cfg(not(arm64_desktop))]
+   unsafe extern "C" fn call_account_node(
+      out: *mut RawAnyElement,
+      _data: *const u64,
+      _window: usize,
+      app: usize,
+   ) -> *mut RawAnyElement {
+      if let Some(element) = render_account_element(app) {
+         // SAFETY: `out` is Discord's `AnyElement` return slot.
+         unsafe { out.write(element) };
+      }
+      out
+   }
+
+   /// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement` on arm64
+   /// (`RawAnyElement` exceeds 16 bytes so `extern "C"` returns it via `x8`).
+   #[cfg(arm64_desktop)]
+   unsafe extern "C" fn call_account_node(
+      _data: *const u64,
+      _window: usize,
+      app: usize,
+   ) -> RawAnyElement {
+      render_account_element(app).unwrap_or_else(RawAnyElement::zeroed)
    }
 
    static ORIG_EMOJI: OnceLock<RenderFn> = OnceLock::new();
@@ -588,6 +872,7 @@ pub mod buttons {
       crate::voice_panel::note(id, out);
       #[cfg(x86_desktop)]
       crate::panel_fit::named(id, out, crate::panel_fit::account_row());
+      crate::modal::note_body(id, out);
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]
@@ -602,10 +887,15 @@ pub mod buttons {
       }
       if in_bar && id == ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
-      } else if in_panel && id == crate::user_panel::ANCHOR {
+      } else if in_panel && crate::user_panel::is_anchor(id) {
          crate::user_panel::join(out);
       } else if in_panel && id == ACCOUNT_ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
+      } else {
+         if in_panel {
+            crate::user_panel::note_panel_div(id, out);
+         }
+         crate::user_panel::clear_under(id, out);
       }
       out
    }
@@ -659,22 +949,34 @@ pub mod buttons {
       div = push_div(div, ours);
       // SAFETY: as above.
       unsafe { ptr::write(wrapper, div) };
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::ComposerActions);
+   }
+
+   /// Builds the row of account buttons, with right padding when nested inside
+   /// `account-input-pair` on pre-2.0.101321 builds. With the rest above the
+   /// row in the user panel stack, only the inline plugins' buttons (fake
+   /// mute and deafen) stay here beside Mute.
+   fn build_account_row(pad_right: bool) -> Option<RawDiv> {
+      const ALIGN_CENTER: u8 = 4;
+      let split = above_on(layout().as_ref()) && crate::user_panel::hooked();
+      let mut ours = row_where(|owner| !split || inline(owner))?;
+      // Apart from Mute, so a boxed button reads as its own.
+      style_div(&mut ours, |s| {
+         s.set(s.at.align_items, ALIGN_CENTER);
+         if pad_right {
+            s.length(s.at.padding[1], gpui_rems(ACCOUNT_GAP_REMS));
+         }
+      });
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::AccountActions);
+      Some(ours)
    }
 
    /// Puts the account buttons first in the microphone pair, so they sit
    /// ahead of Mute, in boxes the size of the row's own buttons.
    fn join_account(pair: *mut RawDiv) {
-      // With the rest above the row in the user panel stack, only the inline
-      // plugins' buttons (fake mute and deafen) stay here beside Mute.
-      let split = above_on(layout().as_ref()) && crate::user_panel::hooked();
-      let Some(ours) = row_where(|owner| !split || inline(owner)) else {
+      let Some(ours) = build_account_row(true) else {
          return;
       };
-      // Apart from Mute, so a boxed button reads as its own.
-      let mut ours = ours;
-      style_div(&mut ours, |s| {
-         s.length(s.at.padding[1], gpui_rems(ACCOUNT_GAP_REMS));
-      });
       // SAFETY: `pair` holds the div `Div::id` just returned, and gets back the
       // div it becomes.
       let div = unsafe { ptr::read(pair) };
@@ -795,7 +1097,8 @@ pub mod buttons {
    fn push_cell(mut row: RawDiv, cell: RawDiv, button: &Button, prefix: &str) -> RawDiv {
       match CLICKABLE.get() {
          Some(found) => {
-            push_any(&mut row, &mut tooltipped(cell, button, found, prefix, TOOLTIP_ABOVE));
+            let id = format!("{prefix}-{}", button.id);
+            push_any(&mut row, &mut tooltipped(cell, &id, &button.label, found, TOOLTIP_ABOVE));
             row
          },
          None => push_div(row, cell),
@@ -851,33 +1154,51 @@ pub mod buttons {
       })
    }
 
-   /// `cell` inside a Mana `Clickable` labeled `button.label`, which shows the
-   /// label as its tooltip on the `placement` side of the button.
+   /// `cell` inside a Mana `Clickable` with element id `id`, which shows
+   /// `label` as its tooltip on the `placement` side of it.
    fn tooltipped(
       cell: RawDiv,
-      button: &Button,
+      id: &str,
+      label: &str,
       found: &clickable::Clickable,
-      prefix: &str,
       placement: u8,
    ) -> RawAnyElement {
       type NewFn =
          unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
+      #[repr(C)]
+      struct NamedInteger {
+         name: *const u8,
+         len:  usize,
+         key:  u64,
+      }
+      type NewByIdFn =
+         unsafe extern "C" fn(*mut u8, *const NamedInteger, *mut gpui::SharedString) -> *mut u8;
       type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
       let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       write_any(cell, inner.as_mut_ptr());
-      let id = gpui::intern_str(&format!("{prefix}-{}", button.id));
-      let mut label = gpui::SharedString::from_str(&button.label);
+      let id = gpui::intern_str(id);
+      let mut label = gpui::SharedString::from_str(label);
       let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
       let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       // SAFETY: `found` was located and checked at install: `new` builds a
-      // `found.size`-byte `Clickable`, which `built` holds, taking the label;
+      // `found.size`-byte `Clickable`, which `built` holds, taking the label
+      // and the string or string/key pair `found.id` describes; the name is interned;
       // its `Div`, as large as ours, sits in it at `found.inner`, the
       // placement byte at `found.tooltip`; and `into_any` consumes it.
       unsafe {
          let mut inner = inner.assume_init();
-         let new = std::mem::transmute::<usize, NewFn>(found.new);
          let into_any = std::mem::transmute::<usize, IntoAnyFn>(found.into_any);
-         new(built.as_mut_ptr(), id.as_ptr(), id.len(), &raw mut label);
+         match found.id {
+            IdArg::Str => {
+               let new = std::mem::transmute::<usize, NewFn>(found.new);
+               new(built.as_mut_ptr(), id.as_ptr(), id.len(), &raw mut label);
+            },
+            IdArg::NamedInteger => {
+               let new = std::mem::transmute::<usize, NewByIdFn>(found.new);
+               let element = NamedInteger { name: id.as_ptr(), len: id.len(), key: 0 };
+               new(built.as_mut_ptr(), &raw const element, &raw mut label);
+            },
+         }
          // The inner `Div` need not sit aligned, so it moves out and back.
          let at = built.as_mut_ptr().add(found.inner);
          let mut div = RawDiv::zeroed();
@@ -894,7 +1215,10 @@ pub mod buttons {
    pub fn element(button: &Button) -> Option<RawAnyElement> {
       let cell = icon_button(button, gpui_rems(ICON_REMS), gpui_rems(0.0))?;
       match CLICKABLE.get() {
-         Some(found) => Some(tooltipped(cell, button, found, "sunbird-gif", TOOLTIP_ABOVE)),
+         Some(found) => {
+            let id = format!("sunbird-gif-{}", button.id);
+            Some(tooltipped(cell, &id, &button.label, found, TOOLTIP_ABOVE))
+         },
          None => gpui::div_any(cell),
       }
    }
@@ -904,7 +1228,19 @@ pub mod buttons {
    pub fn title_cell(button: &Button, icon_px: f32, pad_px: f32) -> Option<RawAnyElement> {
       let cell = icon_button(button, gpui_px(icon_px), gpui_px(pad_px))?;
       match CLICKABLE.get() {
-         Some(found) => Some(tooltipped(cell, button, found, "sunbird-title-bar", TOOLTIP_BELOW)),
+         Some(found) => {
+            let id = format!("sunbird-title-bar-{}", button.id);
+            Some(tooltipped(cell, &id, &button.label, found, TOOLTIP_BELOW))
+         },
+         None => gpui::div_any(cell),
+      }
+   }
+
+   /// `cell` with `label` as its tooltip above it where Mana's `Clickable`
+   /// was found, `id` naming the tooltip's element.
+   pub fn with_tooltip(cell: RawDiv, id: &str, label: &str) -> Option<RawAnyElement> {
+      match CLICKABLE.get() {
+         Some(found) => Some(tooltipped(cell, id, label, found, TOOLTIP_ABOVE)),
          None => gpui::div_any(cell),
       }
    }
@@ -923,16 +1259,8 @@ pub mod buttons {
       prefix: &str,
    ) -> Option<RawAnyElement> {
       let found = CLICKABLE.get()?;
-      let button = Button {
-         id,
-         owner: String::new(),
-         label: label.to_owned(),
-         tint: None,
-         background: None,
-         icon: None,
-         active: false,
-      };
-      Some(tooltipped(cell, &button, found, prefix, TOOLTIP_ABOVE))
+      let id = format!("{prefix}-{id}");
+      Some(tooltipped(cell, &id, label, found, TOOLTIP_ABOVE))
    }
 
    /// A button drawn like the chat bar's own: its icon in Discord's
@@ -1026,6 +1354,46 @@ pub mod buttons {
    const EVENT_BUTTON: usize = 0x10;
    const RIGHT_BUTTON: u8 = 3;
 
+   static PROFILE_MOUSE_VTBL: RcFnVtbl = RcFnVtbl::zst(account_profile_press as *const c_void);
+
+   /// The account stack owns the hit target. The avatar itself is an image
+   /// on some builds and never reaches the named Div listener.
+   pub fn profile_mounted() -> bool {
+      ACCOUNT_PROFILE.load(Ordering::Acquire) != 0
+   }
+
+   pub fn listen_profile(target: &mut RawDiv) -> bool {
+      modal::listen_mouse_down(target, ptr::dangling_mut::<u8>(), &PROFILE_MOUSE_VTBL)
+   }
+
+   /// Routes a right-click on Discord's own account avatar to the mounted
+   /// Profiles action. If the mount disappeared after render, pass through.
+   unsafe fn account_profile_press(
+      _data: *const u8,
+      event: *mut u8,
+      phase: u8,
+      hitbox: *const c_void,
+      window: *const c_void,
+      app: *mut u8,
+   ) {
+      let _ = panic::catch_unwind(|| {
+         if phase != modal::PHASE_CAPTURE || event.is_null() || app.is_null() {
+            return;
+         }
+         // SAFETY: GPUI passes the live MouseDownEvent.
+         if unsafe { event.add(EVENT_BUTTON).read() } != RIGHT_BUTTON
+            || !modal::hovered(hitbox, window)
+         {
+            return;
+         }
+         let id = ACCOUNT_PROFILE.load(Ordering::Acquire);
+         if id != 0 && worker().send(id).is_ok() {
+            // SAFETY: GPUI passes its live app during dispatch.
+            unsafe { modal::stop_propagation(app) };
+         }
+      });
+   }
+
    /// A right click opens the button's plugin menu, as TestCord's panel
    /// buttons do; any other press works as on any plugin button.
    ///
@@ -1077,7 +1445,7 @@ pub mod buttons {
             // closes through Discord's own Ctrl+G, as `gif_menu` does.
             #[cfg(any(x86_desktop, target_os = "macos"))]
             if crate::gif_picker::holds(id) {
-               crate::gpui_shortcuts::press_after_input(b"g");
+               crate::gpui_shortcuts::press_after_input(&[b"g"]);
             }
             let _ = worker().send(id);
          }
@@ -1100,11 +1468,11 @@ pub mod buttons {
       let previous_list = super::input::LIST_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
       // SAFETY: these are the original arguments in the slots checked by view_notify.
-      let previous_view = unsafe { scope_view([a0, a1, a2, a3, a4]) };
+      unsafe {
+         observe_app([a0, a1, a2, a3, a4]);
+      }
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
-      #[cfg(any(x86_desktop, target_os = "macos"))]
-      super::ACTIVE_VIEW.set(previous_view);
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
@@ -1119,22 +1487,18 @@ pub mod buttons {
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe fn scope_view(args: [usize; 5]) -> Option<crate::redraw::EntityId> {
-      use crate::redraw;
-      let Some((&window, &cx)) = redraw::composer_window()
-         .and_then(|slot| Some((args.get(slot)?, args.get(slot + 1)?)))
-         .filter(|&(_, &cx)| cx != 0)
+   unsafe fn observe_app(args: [usize; 5]) {
+      let Some(&cx) = crate::redraw::composer_window()
+         .and_then(|slot| args.get(slot + 1))
+         .filter(|&&cx| cx != 0)
       else {
-         return super::ACTIVE_VIEW.replace(None);
+         return;
       };
       // SAFETY: the locator verifies the hidden result slot, the Window,
       // and that this UI-thread render reads the App at the start of Context.
-      let view = unsafe {
-         let app = ptr::with_exposed_provenance::<*mut c_void>(cx).read();
-         redraw::observe_app(app);
-         redraw::read_current_view(ptr::with_exposed_provenance_mut::<c_void>(window))
-      };
-      super::ACTIVE_VIEW.replace(view)
+      unsafe {
+         crate::redraw::observe_app(ptr::with_exposed_provenance::<*mut c_void>(cx).read());
+      }
    }
 
    /// Puts the plugin buttons in a row ahead of the element `sret` holds, on
@@ -1189,6 +1553,7 @@ pub mod buttons {
          return;
       }
       write_any(push_div(row, bar), sret);
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::ComposerActions);
    }
 
    static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
@@ -1282,8 +1647,8 @@ pub mod buttons {
       }
 
       #[test]
-      fn fake_voice_stays_beside_the_mic_by_default() {
-         assert_eq!(parse_inline("above=1\nchevrons=hide\n"), ["hc-fake-voice"]);
+      fn no_plugins_stay_inline_by_default() {
+         assert!(parse_inline("above=1\nchevrons=hide\n").is_empty());
          assert_eq!(
             parse_inline("above=1\ninline= hc-fake-voice, hc-solo-audio ,\n"),
             ["hc-fake-voice", "hc-solo-audio"]

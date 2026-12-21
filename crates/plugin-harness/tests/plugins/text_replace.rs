@@ -12,6 +12,16 @@ scenario!(replaces_by_regex, |app| {
    assert_eq!(app.send("Color and colour").as_deref(), Some("hue and hue"));
 });
 
+scenario!(rewrites_a_link_to_another_host, |app| {
+   app.setting("rules")
+      .text(r"/https:\/\/example\.com\/([^\s]+)/g=>https://example.org/$1");
+
+   assert_eq!(
+      app.send("See https://example.com/post/1").as_deref(),
+      Some("See https://example.org/post/1")
+   );
+});
+
 scenario!(keeps_a_message_no_rule_matches, |app| {
    app.setting("rules").text("brb=>be right back");
 

@@ -35,14 +35,18 @@ use crate::{
    bridge::Action,
    settings::{
       Entry,
+      ICON_CONSOLE,
+      ICON_FILE,
       ICON_PLUGIN,
+      ICON_RELOAD,
+      ICON_SETTINGS,
+      ICON_THEMES,
       Job,
       Navigator,
       Press,
       Rows,
       Screen,
       Settings,
-      TITLE,
       WORKER,
       rows::{
          button_row,
@@ -173,7 +177,7 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
             if *event == Prop::CHANGE_TEXT.key() {
                text_of(payload).map(|text| Job::Draft(field, text))
             } else {
-               (*event == Prop::SUBMIT.key()).then_some(Job::Submit(field))
+               (*event == Prop::SUBMIT.key()).then_some(Job::Press(Press::Submit(field)))
             }
          } else if let Some(&press) = state.handlers.get(node) {
             if press == Press::Measure {
@@ -223,7 +227,7 @@ fn text_of(payload: &Value) -> Option<String> {
             .find_map(|prop| payload.field(prop.key())?.as_str().map(str::to_owned))
       },
       _ => {
-         log::warn!("settings: unexpected changeText payload {payload:?}");
+         log::warn!("settings: unexpected changeText payload");
          None
       },
    }
@@ -231,8 +235,25 @@ fn text_of(payload: &Value) -> Option<String> {
 
 impl Settings {
    pub(super) fn entry_ops(&mut self) -> (Entry, Vec<Op>) {
-      let row = button_row(TITLE, ICON_PLUGIN, Some(Press::OpenMain), true);
-      let mut section = section("", vec![row]);
+      // One row per page, grouped under a header like desktop's sidebar
+      // category, so each opens its page directly.
+      let mut rows = vec![
+         button_row("General", ICON_SETTINGS, Some(Press::OpenMain), true),
+         button_row("Plugins", ICON_PLUGIN, Some(Press::OpenPlugins), true),
+         button_row("Themes", ICON_THEMES, Some(Press::OpenThemes), true),
+         button_row("Plugin Catalog", ICON_FILE, Some(Press::OpenInstall), true),
+         button_row("Updater", ICON_RELOAD, Some(Press::OpenUpdater), true),
+         button_row("Console", ICON_CONSOLE, Some(Press::OpenConsole), true),
+      ];
+      for (id, label, icon) in super::plugin_entries() {
+         rows.push(button_row(
+            &label,
+            &icon,
+            Some(Press::PluginEntry(id)),
+            true,
+         ));
+      }
+      let mut section = section("Sunbird", rows);
       let mut ops = Vec::new();
       let root = self.build(&mut section, None, &mut ops);
       (
@@ -273,7 +294,8 @@ impl Settings {
             super::refresh();
          }
       }
-      self.find_screen(&creates, &parents);
+      let mut retired = Vec::new();
+      self.find_screen(&creates, &parents, &mut retired);
       self.screen.as_ref()?;
       let stacks = creates
          .iter()
@@ -318,31 +340,50 @@ impl Settings {
                if ids.contains(&list)
                   || navigator.is_some_and(|navigator| ids.contains(&navigator)) =>
             {
-               // Java's delete does not recurse, so phoenix's nodes are listed
-               // here.
-               let screen = self.screen.take().expect("checked above");
-               let ours = screen
-                  .rows
-                  .into_iter()
-                  .flat_map(|rows| rows.entry.ids)
-                  .chain(screen.stack.into_iter().flat_map(|page| page.ids))
-                  .collect::<Vec<i32>>();
-               self.forget(&ours);
-               ids.extend(ours);
+               self.delete_screen_nodes(&mut ids);
                out.push(Op::Delete { ids });
-               out.extend(rest.by_ref());
+               if self.screen.is_none() {
+                  out.extend(rest.by_ref());
+               }
                changed = true;
             },
             other => out.push(other),
          }
       }
+      if !retired.is_empty() {
+         self.forget(&retired);
+         out.push(Op::Delete { ids: retired });
+         changed = true;
+      }
       changed.then_some(out)
+   }
+
+   fn delete_screen_nodes(&mut self, ids: &mut Vec<i32>) {
+      let Some(mut screen) = self.screen.take() else {
+         return;
+      };
+      // Java deletes only the named nodes. A list can go away underneath
+      // a page that is still mounted on the navigator.
+      let start = ids.len();
+      if let Some(rows) = screen.rows.take() {
+         ids.extend(rows.entry.ids);
+      }
+      if !screen.stack.is_empty() {
+         if screen.navigator_id().is_some_and(|id| !ids.contains(&id)) {
+            self.screen = Some(screen);
+         } else {
+            phoenix_runtime::offer_pending_restart();
+            ids.extend(screen.stack.into_iter().flat_map(|page| page.ids));
+         }
+      }
+      self.forget(&ids[start..]);
    }
 
    fn find_screen(
       &mut self,
       creates: &HashMap<i32, (&ViewKind, &Props)>,
       parents: &HashMap<i32, i32>,
+      retired: &mut Vec<i32>,
    ) {
       for (id, (_, props)) in creates {
          let is_logout = props.iter().any(|(key, value)| {
@@ -392,6 +433,20 @@ impl Settings {
             .values()
             .find(|(_, props)| props.iter().any(|(key, _)| *key == Prop::STACK_HEADER))
             .map(|(_, props)| (*props).clone());
+         // A replacement Settings list can arrive without its navigator in
+         // the batch. The pages above it still belong to that navigator.
+         if let Some(screen) = &mut self.screen
+            && (navigator == screen.navigator_id() || navigator.is_none())
+         {
+            if let Some(rows) = screen.rows.take() {
+               retired.extend(rows.entry.ids);
+            }
+            screen.list = list;
+            if header.is_some() {
+               screen.header = header;
+            }
+            continue;
+         }
          self.screen = Some(Screen {
             list,
             rows: None,

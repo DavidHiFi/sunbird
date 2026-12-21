@@ -43,7 +43,7 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
             let embeds = RawValue::from_string(embeds.unwrap_or_else(|| "[]".to_owned()))
                .map_err(|err| Exception::throw_type(&ctx, &format!("embeds: {err}")))?;
             let options = local::Options {
-               author:   author.as_deref().unwrap_or("Phoenix"),
+               author:   author.as_deref().unwrap_or("HaloCord"),
                guild_id: guild_id.as_deref(),
                embeds:   &embeds,
             };

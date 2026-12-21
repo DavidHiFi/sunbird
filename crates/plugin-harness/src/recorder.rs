@@ -15,10 +15,12 @@ use std::{
    path::Path,
    str::FromStr,
    sync::{
+      Arc,
       Mutex,
       MutexGuard,
       PoisonError,
    },
+   time::Duration,
 };
 
 use phoenix_hook::image::Image;
@@ -29,9 +31,12 @@ use phoenix_runtime::{
    ButtonSpec,
    ChoiceSpec,
    CommandRefusal,
+   DmListLayoutSpec,
    Face,
+   HeldKeys,
    Here,
    Holding,
+   ImageLens,
    Look,
    LookError,
    MenuTarget,
@@ -42,10 +47,15 @@ use phoenix_runtime::{
    PanelSpec,
    Picker,
    Platform,
+   Share,
+   ShareSources,
    ShortcutSpec,
+   ShortcutWait,
+   SoundSource,
    ThemeInfo,
    Tweak,
    UiRefusal,
+   VoiceAction,
    WasmAction,
    WasmCommand,
    WasmCompletions,
@@ -53,6 +63,10 @@ use phoenix_runtime::{
    WasmGifAction,
    WasmTab,
    account::FrontAccount,
+   capabilities::{
+      MobileSlot,
+      MobileTweak,
+   },
    discord::{
       Authorization,
       DiscordError,
@@ -75,37 +89,43 @@ use rquickjs::{
 
 use crate::{
    app::Api,
-   calls,
    discord::Discord,
 };
 
 /// The signed-in user every run sees.
 pub const ACCOUNT: u64 = 1;
 
+type Delivery = Box<dyn FnOnce() + Send>;
+
 struct State {
+   query:    Option<[Delivery; 2]>,
+   answer:   Option<Delivery>,
+   drawn:    Option<(u64, Arc<str>)>,
    trace:    Vec<String>,
    /// How many holds were handed out.
    holds:    u64,
    /// What the plugins registered and have not taken back.
    kept:     BTreeSet<String>,
    host:     Host,
-   /// The optional calls `host`'s client has.
-   calls:    BTreeSet<String>,
-   /// The commands the Discord build played has, when its list was read.
-   commands: Option<BTreeSet<String>>,
    /// Menu rows by the menu they sit in, with their labels.
    actions:  Vec<(MenuTarget, String, u64)>,
-   /// The status each scripted Discord request gets.
-   replies:  Vec<(Api, u16)>,
+   /// The status each scripted Discord request gets, and the body when the
+   /// test gave one.
+   replies:  Vec<ScriptedReply>,
    requests: Vec<Api>,
    toasts:   Vec<String>,
    /// The links the plugins opened in the browser.
    opened:   Vec<String>,
    copied:   Vec<String>,
+   /// Text the plugins typed into the message box, oldest first.
+   composed: Vec<String>,
    /// The banners the plugins showed, as title and body.
    banners:  Vec<(String, String)>,
    /// The themes and fonts the plugins have on.
    looks:    Vec<(u64, Look)>,
+   sounds:   Vec<(u64, String, SoundSource)>,
+   imported: Vec<String>,
+   file:     Option<Result<bool, UiRefusal>>,
    /// The tweaks the plugins hold.
    tweaks:   Vec<(u64, Tweak)>,
    /// The parts of Discord the plugins keep hidden, by the host's id.
@@ -113,15 +133,33 @@ struct State {
    /// The views the plugins keep hidden, by their type name.
    views:    Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
-   web:      Vec<(String, u16, Vec<u8>)>,
+   web:      Vec<(String, Response)>,
+   front:    u64,
+   switch:   Option<u64>,
+   parallel: bool,
+   /// The URLs the plugins asked of them, oldest first.
+   fetched:  Vec<String>,
    /// The panel drawn above the account's own, when one is.
    panel:    Option<PanelSpec>,
+   /// The custom Home DM list layout when a plugin holds it.
+   dm_list:  Option<(u64, DmListLayoutSpec)>,
+   lens:     Option<(u64, ImageLens)>,
    /// The page the plugins last opened, as last drawn.
    page:     Option<(u64, PageSpec)>,
    /// The options the user takes in the pickers still to come.
    picks:    VecDeque<u32>,
-   /// Mounted buttons by slot, with their labels.
-   buttons:  Vec<(MountSlot, String, u64)>,
+   /// Mounted buttons by slot, as last drawn.
+   buttons:  Vec<(MountSlot, ButtonSpec, u64)>,
+   /// Mounted pictures by handle, server folder and URL.
+   icons:    Vec<(u64, u64, String)>,
+   /// The keys the user holds down.
+   held:     HeldKeys,
+   /// The global shortcuts the plugins hold, oldest first.
+   global:   Vec<(u64, ShortcutSpec)>,
+   /// The keys the user presses at the recordings still to come.
+   pressing: VecDeque<ShortcutSpec>,
+   /// The plugin's own settings page is on screen, which a recording needs.
+   settings: bool,
    discord:  Discord,
 }
 
@@ -130,6 +168,14 @@ impl State {
       self.holds += 1;
       self.holds
    }
+}
+
+/// A scripted answer to a request to Discord.
+struct ScriptedReply {
+   request: Api,
+   status:  u16,
+   /// The body; `None` takes the one a 200 would hold.
+   body:    Option<Vec<u8>>,
 }
 
 /// The client the plugins believe they run in.
@@ -150,6 +196,45 @@ impl Host {
       Self::Macos,
       Self::Windows,
    ];
+
+   const fn desktop(self) -> bool {
+      match self {
+         Self::Linux | Self::Macos | Self::Windows => true,
+         Self::Android | Self::Ios => false,
+      }
+   }
+
+   fn desktop_ui(self) -> Result<(), UiRefusal> {
+      self
+         .desktop()
+         .then_some(())
+         .ok_or(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn windows_share(self) -> Result<(), DiscordError> {
+      matches!(self, Self::Windows)
+         .then_some(())
+         .ok_or(DiscordError::NotOnThisPlatform)
+   }
+
+   fn windows_ui(self) -> Result<(), UiRefusal> {
+      matches!(self, Self::Windows)
+         .then_some(())
+         .ok_or(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn desktop_look(self) -> Result<(), LookError> {
+      self
+         .desktop()
+         .then_some(())
+         .ok_or(LookError::NotOnThisPlatform)
+   }
+
+   fn android_fonts(self) -> Result<(), LookError> {
+      matches!(self, Self::Android)
+         .then_some(())
+         .ok_or(LookError::NotOnThisPlatform)
+   }
 
    /// The OS and CPU as `std::env::consts` names them.
    #[must_use]
@@ -198,52 +283,78 @@ impl Recorder {
          self.0.lock().unwrap_or_else(PoisonError::into_inner);
       run(state.get_or_insert_with(|| {
          State {
+            query:    None,
+            answer:   None,
+            drawn:    None,
             trace:    Vec::new(),
             holds:    0,
             kept:     BTreeSet::new(),
             host:     Host::Linux,
-            calls:    BTreeSet::new(),
-            commands: None,
             actions:  Vec::new(),
             replies:  Vec::new(),
             requests: Vec::new(),
             toasts:   Vec::new(),
             opened:   Vec::new(),
             copied:   Vec::new(),
+            composed: Vec::new(),
             banners:  Vec::new(),
             looks:    Vec::new(),
+            sounds:   Vec::new(),
+            imported: Vec::new(),
+            file:     None,
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
             views:    Vec::new(),
             web:      Vec::new(),
+            front:    ACCOUNT,
+            switch:   None,
+            parallel: false,
+            fetched:  Vec::new(),
             panel:    None,
+            dm_list:  None,
+            lens:     None,
             page:     None,
             picks:    VecDeque::new(),
             buttons:  Vec::new(),
+            icons:    Vec::new(),
+            held:     HeldKeys::default(),
+            global:   Vec::new(),
+            pressing: VecDeque::new(),
+            settings: false,
             discord:  Discord::default(),
          }
       }))
    }
 
    /// Answers as `host`'s client from here on, refusing the calls it lacks.
-   pub fn run_as(&self, host: Host) -> Result<(), String> {
-      let calls = calls::of(host)?;
-      self.with(|state| {
-         state.host = host;
-         state.calls = calls;
-      });
-      Ok(())
+   pub fn run_as(&self, host: Host) {
+      self.with(|state| state.host = host);
    }
 
-   /// Refuses every command outside `names`, what `sigscan <binary> commands`
-   /// printed for the Discord build played.
-   pub fn pin_commands(&self, names: &str) {
-      let names = names.lines().map(str::to_owned).collect();
-      self.with(|state| state.commands = Some(names));
+   pub fn on_query(&self, deliveries: [Delivery; 2]) {
+      self.with(|state| state.query = Some(deliveries));
+   }
+
+   pub fn before_answer(&self, deliver: Delivery) {
+      self.with(|state| state.answer = Some(deliver));
+   }
+
+   pub fn draw(&self, id: u64, message: String) {
+      self.with(|state| state.drawn = Some((id, message.into())));
    }
 
    pub fn reply(&self, request: Api, status: u16) {
-      self.with(|state| state.replies.push((request, status)));
+      self.reply_with(request, status, None);
+   }
+
+   pub fn reply_with(&self, request: Api, status: u16, body: Option<Vec<u8>>) {
+      self.with(|state| {
+         state.replies.push(ScriptedReply {
+            request,
+            status,
+            body,
+         });
+      });
    }
 
    /// The id and label of the row the plugins last added to `menu`.
@@ -258,15 +369,27 @@ impl Recorder {
       })
    }
 
-   /// The id and label of the button the plugins last mounted in `slot`.
-   pub fn button(&self, slot: MountSlot) -> Option<(u64, String)> {
+   /// The id and label of every row the plugins added to `menu`, oldest first.
+   pub fn actions(&self, menu: MenuTarget) -> Vec<(u64, String)> {
+      self.with(|state| {
+         state
+            .actions
+            .iter()
+            .filter(|(known, ..)| *known == menu)
+            .map(|(_, label, id)| (*id, label.clone()))
+            .collect()
+      })
+   }
+
+   /// The id and spec of the button the plugins last mounted in `slot`.
+   pub fn button(&self, slot: MountSlot) -> Option<(u64, ButtonSpec)> {
       self.with(|state| {
          state
             .buttons
             .iter()
             .rev()
             .find(|(known, ..)| *known == slot)
-            .map(|(_, label, id)| (*id, label.clone()))
+            .map(|(_, button, id)| (*id, button.clone()))
       })
    }
 
@@ -276,7 +399,7 @@ impl Recorder {
             .buttons
             .iter()
             .filter(|(known, ..)| *known == slot)
-            .map(|(_, label, _)| label.clone())
+            .map(|(_, button, _)| button.label.clone())
             .collect()
       })
    }
@@ -298,12 +421,64 @@ impl Recorder {
       self.with(|state| state.panel.clone())
    }
 
-   pub fn web(&self, url: &str, status: u16, body: Vec<u8>) {
-      self.with(|state| state.web.push((url.to_owned(), status, body)));
+   pub fn lens(&self) -> Option<(u64, ImageLens)> {
+      self.with(|state| state.lens)
+   }
+
+   pub fn dm_list(&self) -> Option<DmListLayoutSpec> {
+      self.with(|state| state.dm_list.as_ref().map(|(_, layout)| layout.clone()))
+   }
+
+   pub fn web(&self, url: &str, status: u16, body: Vec<u8>, location: Option<&str>) {
+      let reply = Response {
+         status: i32::from(status),
+         headers: location
+            .into_iter()
+            .map(|next| ("Location".to_owned(), next.to_owned()))
+            .collect(),
+         body,
+      };
+      self.with(|state| state.web.push((url.to_owned(), reply)));
+   }
+
+   pub fn switch_on_fetch(&self, user: u64) {
+      self.with(|state| state.switch = Some(user));
+   }
+
+   pub fn accounts(&self, front: u64, parallel: bool) {
+      self.with(|state| {
+         state.front = front;
+         state.parallel = parallel;
+      });
+   }
+
+   pub fn fetched(&self) -> Vec<String> {
+      self.with(|state| state.fetched.clone())
+   }
+
+   pub fn pick_sound(&self, result: Result<bool, UiRefusal>) {
+      self.with(|state| state.file = Some(result));
+   }
+
+   pub fn sound(&self, name: &str) -> Option<SoundSource> {
+      self.with(|state| {
+         state.sounds.iter().rev().find(|(_, sound, _)| sound == name).map(|(_, _, source)| *source)
+      })
    }
 
    pub fn tweaks(&self) -> Vec<Tweak> {
       self.with(|state| state.tweaks.iter().map(|(_, tweak)| *tweak).collect())
+   }
+
+   pub fn folder_icon(&self, folder: u64) -> Option<String> {
+      self.with(|state| {
+         state
+            .icons
+            .iter()
+            .rev()
+            .find(|(_, id, _)| *id == folder)
+            .map(|(_, _, url)| url.clone())
+      })
    }
 
    pub fn hidden(&self) -> Vec<String> {
@@ -326,12 +501,36 @@ impl Recorder {
       self.with(|state| state.copied.clone())
    }
 
+   pub fn composed(&self) -> Vec<String> {
+      self.with(|state| state.composed.clone())
+   }
+
+   /// Whether a picker or a recording has an answer waiting.
    pub fn picks_waiting(&self) -> bool {
-      self.with(|state| !state.picks.is_empty())
+      self.with(|state| !state.picks.is_empty() || !state.pressing.is_empty())
    }
 
    pub fn pick(&self, option: u32) {
       self.with(|state| state.picks.push_back(option));
+   }
+
+   pub fn hold(&self, held: HeldKeys) {
+      self.with(|state| state.held = held);
+   }
+
+   /// Shows or leaves the plugin's own settings page.
+   pub fn show_settings(&self, shown: bool) {
+      self.with(|state| state.settings = shown);
+   }
+
+   /// Has the user press `keys` at the next shortcut recording.
+   pub fn press_next(&self, keys: ShortcutSpec) {
+      self.with(|state| state.pressing.push_back(keys));
+   }
+
+   /// The global shortcuts the plugins hold, oldest first.
+   pub fn global_shortcuts(&self) -> Vec<(u64, ShortcutSpec)> {
+      self.with(|state| state.global.clone())
    }
 
    pub fn toasts(&self) -> Vec<String> {
@@ -359,15 +558,20 @@ impl Recorder {
       self.with(|state| state.kept.clone())
    }
 
-   /// Records `line` for the optional call `call` and returns whether the
-   /// client has it.
-   fn asked(&self, call: &str, line: String) -> bool {
+   /// Records `line` for an optional call, including refusals in the trace.
+   fn asked<Error>(
+      &self,
+      line: String,
+      check: impl FnOnce(Host) -> Result<(), Error>,
+   ) -> Result<(), Error> {
       self.with(|state| {
-         let has = state.calls.contains(call);
-         state
-            .trace
-            .push(if has { line } else { format!("{line} refused") });
-         has
+         let result = check(state.host);
+         state.trace.push(if result.is_ok() {
+            line
+         } else {
+            format!("{line} refused")
+         });
+         result
       })
    }
 
@@ -379,31 +583,62 @@ impl Recorder {
 impl Platform for Recorder {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       record(format!("http {} {}", request.method, request.url));
-      let answer = self.with(|state| {
+      self.with(|state| {
+         state.fetched.push(request.url.clone());
+         if let Some(user) = state.switch.take() {
+            state.front = user;
+         }
          state
             .web
             .iter()
             .rev()
             .find(|(url, ..)| request.url.starts_with(url))
-            .map(|(_, status, body)| (*status, body.clone()))
-      });
-      let (status, body) = answer.ok_or_else(|| {
-         FetchError::Platform {
-            url:     request.url.clone(),
-            message: "the scenario has no answer".to_owned(),
-         }
-      })?;
-      Ok(Response {
-         status: i32::from(status),
-         headers: Vec::new(),
-         body,
+            .map(|(_, reply)| {
+               Response {
+                  status:  reply.status,
+                  headers: reply.headers.clone(),
+                  body:    reply.body.clone(),
+               }
+            })
+            .ok_or_else(|| {
+               FetchError::Platform {
+                  url:     request.url.clone(),
+                  message: "the scenario has no answer".to_owned(),
+               }
+            })
+      })
+   }
+
+   fn drawn_message(&self, id: u64) -> Option<Arc<str>> {
+      self.with(|state| {
+         let (known, json) = state.drawn.as_ref()?;
+         (state.host.desktop() && *known == id).then(|| Arc::clone(json))
       })
    }
 
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       record(format!("query {sql}"));
-      self.with(|state| state.discord.save(database))?;
-      phoenix_runtime::store::sqlite(database, sql, args)
+      let after = if sql.contains("FROM messages") {
+         self
+            .with(|state| state.query.take())
+            .map(|[before, after]| {
+               before();
+               after
+            })
+      } else {
+         None
+      };
+      // A concurrent plugin query must not rebuild the fixture under this read.
+      let result = self.with(|state| {
+         if database.ends_with(format!("{ACCOUNT}/cache.sqlite")) {
+            state.discord.save(database)?;
+         }
+         phoenix_runtime::store::sqlite(database, sql, args)
+      });
+      if let Some(deliver) = after {
+         deliver();
+      }
+      result
    }
 
    fn discord(
@@ -418,36 +653,50 @@ impl Platform for Recorder {
          String::from_utf8_lossy(&body)
       ));
       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
+      if let Some(deliver) = self.with(|state| state.answer.take()) {
+         deliver();
+      }
+      // A scripted reply wins, so a scenario can make even the requests the
+      // fake Discord answers itself fail.
+      let scripted = self.with(|state| {
+         state
+            .replies
+            .iter()
+            .rev()
+            .find(|reply| reply.request == request)
+            .map(|reply| (reply.status, reply.body.clone()))
+      });
+      // What the fake Discord answers itself.
       let read = match request {
          Api::FavoriteGifs => Some(self.with(|state| state.discord.favorites_reply())),
          Api::ServerCounts => Some(self.with(|state| state.discord.counted_reply())),
          Api::Sessions => Some(self.with(|state| state.discord.sessions_reply())),
          _ => None,
       };
-      if let Some(body) = read {
-         return Ok(Response {
-            status: 200,
-            headers: Vec::new(),
-            body,
-         });
-      }
+      let Some((status, body)) = scripted else {
+         if let Some(body) = read {
+            return Ok(Response {
+               status: 200,
+               headers: Vec::new(),
+               body,
+            });
+         }
+         self.with(|state| state.requests.push(request));
+         return Err(DiscordError::NoSession);
+      };
 
       let answer = request.answer();
-      let status = self.with(|state| {
-         let status = state
-            .replies
-            .iter()
-            .rev()
-            .find(|(known, _)| *known == request)
-            .map(|(_, status)| *status);
-         state.requests.push(request);
-         status
-      });
-      let status = status.ok_or(DiscordError::NoSession)?;
+      self.with(|state| state.requests.push(request));
       Ok(Response {
          status:  i32::from(status),
          headers: Vec::new(),
-         body:    if status == 200 { answer } else { Vec::new() },
+         // A body given wins; a plain 200 gets what the fake Discord or the
+         // request's own answer would hold; other statuses come bare.
+         body:    match (status, body) {
+            (_, Some(body)) => body,
+            (200, None) => read.unwrap_or(answer),
+            _ => Vec::new(),
+         },
       })
    }
 
@@ -455,34 +704,82 @@ impl Platform for Recorder {
       Err(DiscordError::Unsupported)
    }
 
-   fn command(&self, name: &str, request: &str) -> Result<String, DiscordError> {
-      if !self.asked("command", format!("command {request}")) {
-         return Err(DiscordError::NoCommands);
-      }
-      let known = self.with(|state| {
-         state
-            .commands
-            .as_ref()
-            .is_none_or(|names| names.contains(name))
-      });
-      if !known {
-         return Err(DiscordError::Command {
-            name:    name.to_owned(),
-            message: "this Discord build has no such command".to_owned(),
-         });
-      }
+   fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
+      self.asked(format!("mark_read {guilds:?}"), |host| {
+         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+      })?;
 
-      let ok = self.with(|state| state.discord.command(request));
-      ok.map(|ok| format!(r#"{{"ok":{ok}}}"#))
-         .ok_or_else(|| {
-            DiscordError::CommandPending {
-               name: name.to_owned(),
-            }
-         })
+      self.with(|state| state.discord.ack(guilds));
+      Ok(())
+   }
+
+   fn set_game_activity(&self, shown: bool) -> Result<(), DiscordError> {
+      self.asked(format!("set_game_activity {shown}"), |host| {
+         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+      })?;
+
+      self.with(|state| state.discord.set_shows_game(shown));
+      Ok(())
+   }
+
+   fn set_account_switch(&self, key: &str, on: bool) -> Result<(), DiscordError> {
+      self.asked(format!("set_account_switch {key} {on}"), |host| {
+         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+      })?;
+
+      self.with(|state| state.discord.set_switch(key, on))
+   }
+
+   fn share_screen(&self, source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
+      self.asked(
+         format!("share_screen {source:?} {sound:?}"),
+         Host::windows_share,
+      )?;
+      phoenix_runtime::discord::check_share_source(source)?;
+      self.with(|state| {
+         let go_live = state.discord.go_live();
+         if sound.is_some() && go_live.missed {
+            return Err(DiscordError::NotInBuild {
+               what: "Go Live's sound flag",
+            });
+         }
+         go_live.share(source, sound.unwrap_or(true));
+         Ok(())
+      })
+   }
+
+   fn stop_stream(&self, key: &str) -> Result<(), DiscordError> {
+      self.asked(format!("stop_stream {key:?}"), Host::windows_share)?;
+      phoenix_runtime::discord::check_stream_key(key)?;
+      self.with(|state| state.discord.go_live().stop(key));
+      Ok(())
+   }
+
+   fn last_share(&self) -> Option<Share> {
+      self.with(|state| {
+         matches!(state.host, Host::Windows)
+            .then(|| state.discord.go_live().last())
+            .flatten()
+      })
+   }
+
+   fn share_sources(&self) -> Result<ShareSources, DiscordError> {
+      self.asked("share_sources".to_owned(), Host::windows_share)?;
+      Ok(self.with(|state| state.discord.go_live().sources.clone()))
+   }
+
+   fn voice(&self, action: VoiceAction) -> Result<(), DiscordError> {
+      self.asked(format!("voice {action:?}"), |host| {
+         host.desktop().then_some(()).ok_or(DiscordError::NotOnThisPlatform)
+      })
    }
 
    fn front_account(&self) -> FrontAccount {
-      FrontAccount::User(ACCOUNT)
+      self.with(|state| FrontAccount::User(state.front))
+   }
+
+   fn only_account(&self, user: u64) -> bool {
+      self.with(|state| !state.parallel && state.front == user)
    }
 
    fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -560,9 +857,15 @@ impl Platform for Recorder {
          "action_added {} {:?} {:?} conditional={}",
          action.plugin, action.target, action.row.label, action.conditional
       );
-      if !self.asked("action_added", line) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+
+      self.asked(line, |host| {
+         if host.desktop() {
+            Ok(())
+         } else {
+            action.target.on_mobile()
+         }
+      })?;
+
       self.keep(format!("action {}", action.id));
       self.with(|state| {
          state
@@ -590,9 +893,9 @@ impl Platform for Recorder {
    fn update_button(&self, id: u64, button: &ButtonSpec) {
       record(format!("update_button {id:?} {button:?}"));
       self.with(|state| {
-         for (_, label, known) in &mut state.buttons {
+         for (_, drawn, known) in &mut state.buttons {
             if *known == id {
-               label.clone_from(&button.label);
+               drawn.clone_from(button);
             }
          }
       });
@@ -601,6 +904,7 @@ impl Platform for Recorder {
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
       self.free(&format!("button {id}"));
+      self.with(|state| state.icons.retain(|(held, ..)| *held != id));
    }
 
    fn remove_shortcut(&self, id: u64) {
@@ -628,6 +932,30 @@ impl Platform for Recorder {
       self.with(|state| state.panel = None);
    }
 
+   fn set_dm_list(&self, id: u64, layout: DmListLayoutSpec) -> Result<(), UiRefusal> {
+      self.asked(format!("set_dm_list {id:?}"), Host::desktop_ui)?;
+      self.keep(format!("dm_list {id}"));
+      self.with(|state| state.dm_list = Some((id, layout)));
+      Ok(())
+   }
+
+   fn update_dm_list(&self, id: u64, layout: DmListLayoutSpec) {
+      record(format!("update_dm_list {id:?}"));
+      self.with(|state| {
+         if let Some((held, current)) = &mut state.dm_list
+            && *held == id
+         {
+            *current = layout;
+         }
+      });
+   }
+
+   fn remove_dm_list(&self, id: u64) {
+      record(format!("remove_dm_list {id:?}"));
+      self.free(&format!("dm_list {id}"));
+      self.with(|state| state.dm_list.take_if(|(held, _)| *held == id));
+   }
+
    fn update_page(&self, id: u64, page: &PageSpec) {
       record(format!("update_page {id:?} {page:?}"));
       self.with(|state| state.page = Some((id, page.clone())));
@@ -649,7 +977,11 @@ impl Platform for Recorder {
       self.free(&format!("{holding:?}"));
       self.with(|state| {
          match holding {
-            Holding::Tweak(held) => state.tweaks.retain(|(id, _)| *id != held),
+            Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
+            Holding::Tweak(held) => {
+               state.tweaks.retain(|(id, _)| *id != held);
+               state.sounds.retain(|(id, _, _)| *id != held);
+            },
             Holding::Hidden(held) => state.hidden.retain(|(id, _)| *id != held),
             Holding::View(held) => state.views.retain(|(id, _)| *id != held),
          }
@@ -670,6 +1002,7 @@ impl Platform for Recorder {
    fn action_removed(&self, action: &WasmAction) {
       record(format!("action_removed {action:?}"));
       self.free(&format!("action {}", action.id));
+      self.with(|state| state.actions.retain(|(_, _, id)| *id != action.id));
    }
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
@@ -699,14 +1032,19 @@ impl Platform for Recorder {
       id: u64,
       button: &ButtonSpec,
    ) -> Result<(), UiRefusal> {
-      if !self.asked(
-         "mount_button",
+      self.asked(
          format!("mount_button {plugin:?} {slot:?} {id:?} {button:?}"),
-      ) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+         |host| {
+            if !host.desktop() {
+               MobileSlot::try_from(slot)?;
+            }
+
+            Ok(())
+         },
+      )?;
+
       self.keep(format!("button {id}"));
-      self.with(|state| state.buttons.push((slot, button.label.clone(), id)));
+      self.with(|state| state.buttons.push((slot, button.clone(), id)));
       Ok(())
    }
 
@@ -715,9 +1053,10 @@ impl Platform for Recorder {
       id: u64,
       layout: &phoenix_runtime::AccountLayoutSpec,
    ) -> Result<(), UiRefusal> {
-      if !self.asked("set_account_layout", format!("set_account_layout {id:?} {layout:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      self.asked(
+         format!("set_account_layout {id:?} {layout:?}"),
+         Host::desktop_ui,
+      )?;
       self.keep(format!("account layout {id}"));
       Ok(())
    }
@@ -728,110 +1067,120 @@ impl Platform for Recorder {
    }
 
    fn set_folder_icon(&self, id: u64, folder: u64, url: &str) -> Result<(), UiRefusal> {
-      if !self.asked(
-         "set_folder_icon",
+      self.asked(
          format!("set_folder_icon {id:?} {folder:?} {url:?}"),
-      ) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+         Host::desktop_ui,
+      )?;
+      self.with(|state| state.icons.push((id, folder, url.to_owned())));
       Ok(())
    }
 
    fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
-      if !self.asked("add_shortcut", format!("add_shortcut {id:?} {shortcut:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      self.asked(
+         format!("add_shortcut {id:?} {shortcut:?}"),
+         Host::desktop_ui,
+      )?;
+
       self.keep(format!("shortcut {id}"));
       Ok(())
    }
 
-   fn add_global_shortcut_up(
-      &self,
-      id: u64,
-      shortcut: ShortcutSpec,
-   ) -> Result<(), UiRefusal> {
-      if !self.asked(
-         "add_global_shortcut_up",
-         format!("add_global_shortcut_up {id:?} {shortcut:?}"),
-      ) {
-         return Err(UiRefusal::NotOnThisPlatform);
+   fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      self.asked(
+         format!("add_global_shortcut {id:?} {shortcut:?}"),
+         Host::windows_ui,
+      )?;
+      self.keep(format!("global shortcut {id}"));
+      self.with(|state| state.global.push((id, shortcut)));
+      Ok(())
+   }
+
+   fn remove_global_shortcut(&self, id: u64) {
+      record(format!("remove_global_shortcut {id:?}"));
+      self.free(&format!("global shortcut {id}"));
+      self.with(|state| state.global.retain(|(held, _)| *held != id));
+   }
+
+   fn record_shortcut(&self, owner: &str, _timeout: Duration) -> Result<ShortcutWait, UiRefusal> {
+      self.asked(format!("record_shortcut {owner:?}"), Host::windows_ui)?;
+      // Desktop records only while the plugin's own settings page is open.
+      if !self.with(|state| std::mem::take(&mut state.settings)) {
+         return Err(UiRefusal::Failed);
       }
+      // With nothing pressed the recording runs out, as it does after its
+      // timeout, and Escape alone cancels it as Windows does.
+      let pressed = self
+         .with(|state| state.pressing.pop_front())
+         .filter(|pressed| {
+            &*pressed.key != "escape" || pressed.ctrl || pressed.shift || pressed.alt
+         });
+      Ok(Box::new(move || pressed))
+   }
+
+   fn add_global_shortcut_up(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      self.asked(
+         format!("add_global_shortcut_up {id:?} {shortcut:?}"),
+         Host::windows_ui,
+      )?;
       self.keep(format!("shortcut up {id}"));
       Ok(())
    }
 
    fn user_panels(&self) -> Result<(), UiRefusal> {
-      if !self.asked("user_panels", "user_panels".to_owned()) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
-      Ok(())
+      self.asked("user_panels".to_owned(), Host::desktop_ui)
    }
 
    fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
-      if !self.asked("open_page", format!("open_page {id:?} {page:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("open_page {id:?} {page:?}"));
       self.keep(format!("page {id}"));
       self.with(|state| state.page = Some((id, page.clone())));
       Ok(())
    }
 
    fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
-      if !self.asked("insert_composer", format!("insert_composer {text:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("insert_composer {text:?}"));
+      self.with(|state| state.composed.push(text.to_owned()));
       Ok(())
    }
 
    fn command_added(&self, command: &WasmCommand) -> Result<(), CommandRefusal> {
-      if !self.asked("command_added", format!("command_added {command:?}")) {
-         return Err(CommandRefusal::NotOnThisPlatform);
-      }
+      record(format!("command_added {command:?}"));
       self.keep(format!("command {}", command.id));
       Ok(())
    }
 
    fn copy(&self, text: &str) -> Result<(), UiRefusal> {
-      if !self.asked("copy", format!("copy {text:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("copy {text:?}"));
       self.with(|state| state.copied.push(text.to_owned()));
       Ok(())
    }
 
    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
-      if !self.asked("open_url", format!("open_url {url:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("open_url {url:?}"));
       self.with(|state| state.opened.push(url.to_owned()));
       Ok(())
    }
 
    fn launch_program(&self, program: &str, arg: &str) -> Result<(), UiRefusal> {
-      if !self.asked("launch_program", format!("launch_program {program:?} {arg:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      self.asked(
+         format!("launch_program {program:?} {arg:?}"),
+         Host::windows_ui,
+      )?;
       Ok(())
    }
 
    fn memory_in_use(&self) -> Result<u64, UiRefusal> {
-      if !self.asked("memory_in_use", "memory_in_use".to_owned()) {
-         return Err(UiRefusal::Failed);
-      }
+      self.asked("memory_in_use".to_owned(), Host::desktop_ui)?;
       Ok(256 << 20)
    }
 
    fn seconds_since_input(&self) -> Result<u64, UiRefusal> {
-      if !self.asked("seconds_since_input", "seconds_since_input".to_owned()) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      self.asked("seconds_since_input".to_owned(), Host::windows_ui)?;
       Ok(0)
    }
 
    fn host_state(&self, name: &str) -> Option<String> {
-      if !self.asked("host_state", format!("host_state {name}")) {
-         return None;
-      }
+      self.asked(format!("host_state {name}"), Host::desktop_ui).ok()?;
       match name {
          "window-focused" => Some("true".to_owned()),
          "system-theme" => Some("dark".to_owned()),
@@ -840,70 +1189,86 @@ impl Platform for Recorder {
    }
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
-      if !self.asked("double_taps", format!("double_taps {on:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("double_taps {on:?}"));
       self.set("double taps".to_owned(), on);
       Ok(())
    }
 
-   fn role_presses(&self, on: bool) -> Result<(), UiRefusal> {
-      if !self.asked("role_presses", format!("role_presses {on:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
+   fn image_lens(&self, lens: Option<(u64, ImageLens)>) -> Result<(), UiRefusal> {
+      if let Some((_, lens)) = lens {
+         self.asked(format!("image_lens {lens:?}"), |host| {
+            match host {
+               Host::Windows => Ok(()),
+               Host::Linux if !lens.nearest => Ok(()),
+               _ => Err(UiRefusal::NotOnThisPlatform),
+            }
+         })?;
       }
+      self.set("image lens".to_owned(), lens.is_some());
+      self.with(|state| state.lens = lens);
+      Ok(())
+   }
+
+   fn role_presses(&self, on: bool) -> Result<(), UiRefusal> {
+      self.asked(format!("role_presses {on:?}"), Host::desktop_ui)?;
       self.set("role presses".to_owned(), on);
       Ok(())
    }
 
+   fn message_clicks(&self, on: bool) -> Result<(), UiRefusal> {
+      self.asked(format!("message_clicks {on:?}"), Host::desktop_ui)?;
+      self.set("message clicks".to_owned(), on);
+      Ok(())
+   }
+
+   fn keys_held(&self) -> Option<HeldKeys> {
+      self.with(|state| matches!(state.host, Host::Linux | Host::Windows).then_some(state.held))
+   }
+
+   fn voice_joins(&self, on: bool) -> Result<(), UiRefusal> {
+      self.asked(format!("voice_joins {on:?}"), Host::desktop_ui)?;
+      self.set("voice joins".to_owned(), on);
+      Ok(())
+   }
+
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
-      if !self.asked("themes", "themes".to_owned()) {
-         return Err(LookError::NotOnThisPlatform);
-      }
+      self.asked("themes".to_owned(), Host::desktop_look)?;
       Ok(Vec::new())
    }
 
-   fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
-      if !self.asked("set_look", format!("set_look {id:?} {look:?}")) {
-         return Err(LookError::NotOnThisPlatform);
-      }
+   fn set_look(&self, _plugin: &str, id: u64, look: &Look) -> Result<(), LookError> {
+      self.asked(format!("set_look {id:?} {look:?}"), Host::desktop_look)?;
       self.keep(format!("look {id}"));
       self.with(|state| state.looks.push((id, look.clone())));
       Ok(())
    }
 
    fn open_themes_folder(&self) -> Result<(), LookError> {
-      if !self.asked("open_themes_folder", "open_themes_folder".to_owned()) {
-         return Err(LookError::NotOnThisPlatform);
-      }
-      Ok(())
+      self.asked("open_themes_folder".to_owned(), Host::desktop_look)
    }
 
    fn font_families(&self) -> Result<Vec<String>, LookError> {
-      if !self.asked("font_families", "font_families".to_owned()) {
-         return Err(LookError::NotOnThisPlatform);
-      }
+      self.asked("font_families".to_owned(), Host::desktop_look)?;
       Ok(FONTS.map(str::to_owned).into())
    }
 
    fn import_font(&self, plugin: &str) -> Result<bool, LookError> {
-      if !self.asked("import_font", format!("import_font {plugin:?}")) {
-         return Err(LookError::NotOnThisPlatform);
-      }
+      self.asked(format!("import_font {plugin:?}"), Host::android_fonts)?;
       Ok(false)
    }
 
    fn set_face(&self, plugin: &str, face: Face) -> Result<(), LookError> {
-      if !self.asked("set_face", format!("set_face {plugin:?} {face:?}")) {
-         return Err(LookError::NotOnThisPlatform);
-      }
-      Ok(())
+      self.asked(format!("set_face {plugin:?} {face:?}"), Host::android_fonts)
    }
 
    fn restart(&self) -> Result<(), LookError> {
-      if !self.asked("restart", "restart".to_owned()) {
-         return Err(LookError::NotOnThisPlatform);
-      }
-      Ok(())
+      self.asked("restart".to_owned(), |host| {
+         if matches!(host, Host::Ios) {
+            Err(LookError::NotOnThisPlatform)
+         } else {
+            Ok(())
+         }
+      })
    }
 
    fn choose(
@@ -912,63 +1277,98 @@ impl Platform for Recorder {
       message: Option<&str>,
       options: &[ChoiceSpec],
    ) -> Result<Option<u32>, UiRefusal> {
-      if !self.asked(
-         "choose",
-         format!("choose {title:?} {message:?} {options:?}"),
-      ) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("choose {title:?} {message:?} {options:?}"));
       Ok(self.with(|state| state.picks.pop_front()))
    }
 
    fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
-      if !self.asked("page_control", format!("page_control {control:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
-      Ok(())
+      self.asked(format!("page_control {control:?}"), |host| {
+         if host.desktop() {
+            Ok(())
+         } else {
+            control.on_mobile()
+         }
+      })
    }
 
    fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
-      if !self.asked("gif_action_added", format!("gif_action_added {action:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      self.asked(format!("gif_action_added {action:?}"), Host::desktop_ui)?;
       self.keep(format!("gif action {}", action.id));
       Ok(())
    }
 
    fn completions_added(&self, completions: WasmCompletions) -> Result<(), UiRefusal> {
-      if !self.asked(
-         "completions_added",
+      self.asked(
          format!("completions_added {completions:?}"),
-      ) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+         Host::desktop_ui,
+      )?;
+
       self.keep(format!("completions {}", completions.id));
       Ok(())
    }
 
    fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
-      if !self.asked("tab_added", format!("tab_added {tab:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("tab_added {tab:?}"));
       self.keep(format!("tab {}", tab.id));
       Ok(())
    }
 
    fn show_tab(&self, tab: &WasmTab, user: u64, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
-      if !self.asked(
-         "show_tab",
-         format!("show_tab {tab:?} {user:?} {id:?} {page:?}"),
-      ) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("show_tab {tab:?} {user:?} {id:?} {page:?}"));
       Ok(())
    }
 
+   fn sounds(&self) -> Result<Vec<String>, UiRefusal> {
+      self.asked("sounds".to_owned(), Host::desktop_ui)?;
+      Ok(vec!["message1".to_owned(), "call_ringing".to_owned()])
+   }
+
+   fn import_sound(&self, plugin: &str, name: &str) -> Result<bool, UiRefusal> {
+      self.asked(format!("import_sound {plugin:?} {name:?}"), Host::desktop_ui)?;
+      self.with(|state| {
+         let picked = state.file.take().unwrap_or(Ok(false))?;
+         if picked && !state.imported.iter().any(|sound| sound == name) {
+            state.imported.push(name.to_owned());
+         }
+         Ok(picked)
+      })
+   }
+
+   fn replace_sound(
+      &self,
+      plugin: &str,
+      name: &str,
+      source: SoundSource,
+   ) -> Result<Holding, UiRefusal> {
+      self.asked(format!("replace_sound {plugin:?} {name:?} {source:?}"), Host::desktop_ui)?;
+      let holding = self.with(|state| {
+         if source == SoundSource::Imported && !state.imported.iter().any(|sound| sound == name) {
+            return Err(UiRefusal::Failed);
+         }
+         let held = state.next();
+         state.sounds.push((held, name.to_owned(), source));
+         Ok(Holding::Tweak(held))
+      })?;
+      self.keep(format!("{holding:?}"));
+      Ok(holding)
+   }
+
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
-      if !self.asked("take", format!("take {plugin:?} {tweak:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
+      self.asked(format!("take {plugin:?} {tweak:?}"), |host| {
+         if host.desktop() {
+            return tweak.check_desktop(host.names());
+         }
+
+         MobileTweak::try_from(tweak).map(drop)
+      })?;
+
+      if let Tweak::StreamCodecs(options) = tweak {
+         phoenix_runtime::codecs::ready();
+         let holding = phoenix_runtime::codecs::take(options)?;
+         self.keep(format!("{holding:?}"));
+         return Ok(holding);
       }
+
       let held = self.with(|state| {
          let held = state.next();
          state.tweaks.push((held, tweak));
@@ -980,9 +1380,7 @@ impl Platform for Recorder {
    }
 
    fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
-      if !self.asked("hide", format!("hide {plugin:?} {id:?}")) {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
+      record(format!("hide {plugin:?} {id:?}"));
       let view = id.strip_prefix("view:").map(str::to_owned);
       let held = self.with(|state| {
          let held = state.next();

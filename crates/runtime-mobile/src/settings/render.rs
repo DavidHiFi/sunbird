@@ -14,13 +14,14 @@ use phoenix_wire::Value;
 
 use crate::settings::{
    Field,
+   Import,
    Job,
    Page,
    PageKind,
    Press,
+   Search,
    Settings,
    Slot,
-   TITLE,
    code::{
       code_sections,
       code_spans,
@@ -32,9 +33,13 @@ use crate::settings::{
    pages::{
       install_sections,
       main_sections,
+      plugins_sections,
+      updater_sections,
    },
    plugin::plugin_sections,
+   themes,
    tree::{
+      Filter,
       Tree,
       same_shape,
       text,
@@ -47,6 +52,50 @@ const PAGE_CONTENT: u32 = 0x4E4;
 const PAGE_HEADER: u32 = 0x562;
 const PAGE_BACK: u32 = 0x565;
 const PAGE_TITLE: u32 = 0x56A;
+
+/// Filter in place so the focused native input and its selection survive edits.
+/// Each catalog source has its own empty row, which terminates its group.
+fn filter_cards(trees: &mut [Tree], query: &str) -> Vec<Op> {
+   let mut found = false;
+   let mut ops = Vec::new();
+   for tree in trees {
+      let hidden = match &tree.filter {
+         Some(Filter::Card(name, description)) => {
+            let matched =
+               phoenix_runtime::plugin_list::matches_query(name, Some(description), query);
+            found |= matched;
+            !matched
+         },
+         Some(Filter::Empty) => std::mem::take(&mut found),
+         None => continue,
+      };
+      let key = prop!("hidden");
+      let value = Value::Bool(hidden);
+      if phoenix_ui_mobile::get_prop(&tree.props, key) != Some(&value) {
+         tree.set(key, Some(value.clone()));
+         if tree.id != 0 {
+            ops.push(Op::Update {
+               id:    tree.id,
+               props: vec![(key, value)],
+            });
+         }
+      }
+   }
+   ops
+}
+
+fn forced_text(seq: i64, value: &str) -> (Prop, Value) {
+   let end = i32::try_from(value.encode_utf16().count()).unwrap_or(i32::MAX);
+   (
+      prop!("forceValue"),
+      Value::Obj(vec![
+         (prop!("seq").key(), Value::I64(seq)),
+         (prop!("text").key(), text(value)),
+         (prop!("start").key(), Value::I32(end)),
+         (prop!("end").key(), Value::I32(end)),
+      ]),
+   )
+}
 
 impl Settings {
    pub fn page_index(&self) -> usize {
@@ -68,6 +117,14 @@ impl Settings {
          self.handlers.insert(tree.id, press);
       }
       let mut props = tree.props.clone();
+      // Only restore a search on mount. Echoing every edit can move the
+      // cursor or overwrite a newer composition still in the keyboard.
+      if let Some(Slot::Input(field @ Field::Search(_))) = tree.slot
+         && let Some(query) = self.drafts.get(&field).filter(|text| !text.is_empty())
+      {
+         self.force_seq += 1;
+         props.push(forced_text(self.force_seq, query));
+      }
       let motion = tree.animate.as_ref().map(|animate| {
          let (first, reused) = self.slots.take(tree.id, animate.worklet.slot_count());
          let bound = animate.worklet.bind(first);
@@ -198,24 +255,31 @@ impl Settings {
             self.force_seq += 1;
             Op::Update {
                id,
-               props: vec![(
-                  prop!("forceValue"),
-                  Value::Obj(vec![
-                     (prop!("seq").key(), Value::I64(self.force_seq)),
-                     (prop!("text").key(), text("")),
-                     (prop!("start").key(), Value::I32(0)),
-                     (prop!("end").key(), Value::I32(0)),
-                  ]),
-               )],
+               props: vec![forced_text(self.force_seq, "")],
             }
          })
          .collect()
    }
 
+   #[expect(clippy::too_many_lines, reason = "one arm per job")]
    pub fn run(&mut self, job: Job) -> Vec<Op> {
       match job {
          Job::Draft(field, draft) => {
             let ops = match field {
+               Field::Search(_) => {
+                  self
+                     .screen
+                     .iter_mut()
+                     .flat_map(|screen| &mut screen.stack)
+                     .filter(|page| {
+                        page
+                           .slots
+                           .iter()
+                           .any(|(_, slot)| *slot == Slot::Input(field))
+                     })
+                     .flat_map(|page| filter_cards(&mut page.trees, &draft))
+                     .collect()
+               },
                Field::Code(_) => {
                   self
                      .slots()
@@ -235,32 +299,58 @@ impl Settings {
          },
          Job::Log => self.log_ops(),
          Job::ThemeChanged => self.theme_changed(),
-         Job::Submit(Field::Eval) => {
+         Job::Press(Press::Submit(Field::Eval)) => {
             let mut ops = self.log_ops();
             ops.extend(self.clear_ops(Field::Eval));
             ops
          },
-         Job::Submit(Field::Code(_))
+         Job::Haptic(_)
          | Job::Press(
-            Press::PickFile | Press::OpenSite | Press::Measure | Press::CheckUpdates,
+            Press::Submit(Field::Search(_) | Field::Code(_))
+            | Press::PickFile
+            | Press::ExportList
+            | Press::ImportList
+            | Press::PickTheme
+            | Press::OpenSite
+            | Press::Measure
+            | Press::CheckUpdates
+            | Press::PluginEntry(_),
          ) => Vec::new(),
          Job::Refresh
          | Job::Press(
-            Press::SaveCode(_)
+            Press::Submit(Field::Repository | Field::Setting(..) | Field::ThemeParam(..))
+            | Press::SaveCode(_)
             | Press::Reload(_)
             | Press::ApplyUpdate
             | Press::Listed(_)
-            | Press::StartDiscordUpdate,
+            | Press::RepoListed(..)
+            | Press::RemoveRepo(_)
+            | Press::RefetchRepos
+            | Press::StartDiscordUpdate
+            | Press::ThemeParam(..),
          )
          | Job::Picked(_)
-         | Job::Submit(Field::Install | Field::Setting(..)) => self.rerender_all(None),
+         | Job::PickedTheme(_) => self.rerender_all(None),
+         Job::Press(Press::Submit(field @ (Field::Install | Field::ThemeUrl))) => {
+            let mut ops = self.clear_ops(field);
+            ops.extend(self.rerender_all(None));
+            ops
+         },
+         Job::Press(Press::OpenThemes) => {
+            self.theme_status = None;
+            self.open_page(PageKind::Themes)
+         },
          Job::Press(Press::OpenMain) => self.open_page(PageKind::Main),
+         Job::Press(Press::OpenPlugins) => self.open_page(PageKind::Plugins),
+         Job::Press(Press::OpenImport(page)) => self.open_page(PageKind::Import(page)),
+         Job::Press(Press::OpenUpdater) => self.open_page(PageKind::Updater),
          Job::Press(Press::OpenConsole) => {
             let mut ops = self.open_page(PageKind::Console);
             ops.extend(self.log_ops());
             ops
          },
          Job::Press(Press::OpenPlugin(index)) => self.open_page(PageKind::Plugin(index)),
+         Job::Press(Press::OpenTheme(index)) => self.open_page(PageKind::Theme(index)),
          Job::Press(Press::OpenInstall) => {
             self.install_status = None;
             self.open_page(PageKind::Install)
@@ -273,10 +363,12 @@ impl Settings {
             | Press::Choose(..)
             | Press::ToggleStaff
             | Press::ToggleRemoteShell
-            | Press::ToggleChannel),
+            | Press::ToggleChannel
+            | Press::ToggleTheme(_)
+            | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
          Job::Press(Press::Back) => self.close_top(),
-         Job::Press(Press::Uninstall(_)) => {
+         Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_)) => {
             let mut ops = self.close_top();
             ops.extend(self.rerender_all(None));
             ops
@@ -298,12 +390,26 @@ impl Settings {
 
    fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {
       match kind {
-         PageKind::Main => (TITLE.to_owned(), main_sections(&self.plugins)),
+         PageKind::Main => ("General".to_owned(), main_sections(&self.plugins)),
+         PageKind::Plugins => ("Plugins".to_owned(), plugins_sections(&self.plugins)),
+         PageKind::Import(page) => {
+            let status = match page {
+               Import::Theme => &self.theme_status,
+               Import::Plugin | Import::Repositories => &self.install_status,
+            };
+            (page.title().to_owned(), page.sections(status.as_ref()))
+         },
+         PageKind::Updater => ("Updater".to_owned(), updater_sections()),
          PageKind::Console => ("Console".to_owned(), console_sections()),
          PageKind::Install => {
             (
-               "Install plugin".to_owned(),
-               install_sections(self.install_status.as_ref(), &self.plugins),
+               "Plugin Catalog".to_owned(),
+               install_sections(
+                  self.install_status.as_ref(),
+                  &self.plugins,
+                  &self.installing,
+                  self.hide_installed,
+               ),
             )
          },
          PageKind::Code(index) => {
@@ -320,6 +426,13 @@ impl Settings {
                |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
             )
          },
+         PageKind::Themes => {
+            (
+               "Themes".to_owned(),
+               themes::sections(self.theme_status.as_ref()),
+            )
+         },
+         PageKind::Theme(index) => themes::theme_page(index),
          PageKind::DiscordUpdate => {
             #[cfg(target_os = "android")]
             let sections = super::updater::sections();
@@ -328,15 +441,6 @@ impl Settings {
             ("Discord update".to_owned(), sections)
          },
       }
-   }
-
-   fn build_sections(&mut self, sections: &mut [Tree], ops: &mut Vec<Op>) -> (Vec<i32>, Vec<i32>) {
-      let roots = sections
-         .iter_mut()
-         .map(|section| self.build(section, None, ops))
-         .collect();
-      let ids = sections.iter().flat_map(Tree::ids).collect();
-      (roots, ids)
    }
 
    /// Rebuilds every open page. The switches `flipped` targets spring from
@@ -356,7 +460,7 @@ impl Settings {
             continue;
          }
          let (_, mut sections) = self.render(kind);
-         self.apply_drafts(&mut sections);
+         self.apply_drafts(kind, &mut sections);
          // Same layout: update the changed nodes and spring the flipped switch,
          // so the other rows are not rebuilt (and do not flicker).
          let old = self
@@ -364,26 +468,23 @@ impl Settings {
             .as_mut()
             .and_then(|screen| screen.stack.get_mut(position))
             .map_or_default(|page| std::mem::take(&mut page.trees));
-         if old.len() == sections.len() && old.iter().zip(&sections).all(|(a, b)| same_shape(a, b))
-         {
-            for (old, new) in old.iter().zip(&mut sections) {
-               self.patch(old, new, &mut ops);
+         // Keep the matching prefix mounted. A catalog response or a new
+         // install can change the results below a focused input.
+         let mut kept = 0;
+         for (before, after) in old.iter().zip(&mut sections) {
+            if !same_shape(before, after) {
+               break;
             }
-            if let Some(page) = self
-               .screen
-               .as_mut()
-               .and_then(|screen| screen.stack.get_mut(position))
-            {
-               page.trees = sections;
-            }
-            continue;
+            self.patch(before, after, &mut ops);
+            kept += 1;
          }
-         if let Some(press) = flipped {
-            for section in &mut sections {
+         let changed = kept != old.len() || kept != sections.len();
+         for section in &mut sections[kept..] {
+            if let Some(press) = flipped {
                section.flip(press, false);
             }
+            self.build(section, None, &mut ops);
          }
-         let (roots, ids) = self.build_sections(&mut sections, &mut ops);
          let Some(page) = self
             .screen
             .as_mut()
@@ -391,17 +492,23 @@ impl Settings {
          else {
             continue;
          };
-         page.slots = sections.iter().flat_map(Tree::slots).collect();
          page.trees = sections;
-         let old = std::mem::replace(&mut page.sections, ids.clone());
-         page.ids.retain(|id| !old.contains(id));
-         page.ids.extend(ids);
-         ops.push(Op::Children {
-            id:  page.content,
-            ids: roots,
-         });
-         ops.push(Op::Delete { ids: old.clone() });
-         self.forget(&old);
+         if changed {
+            page.slots = page.trees.iter().flat_map(Tree::slots).collect();
+            let removed = old[kept..].iter().flat_map(Tree::ids).collect::<Vec<_>>();
+            page.ids.retain(|id| !removed.contains(id));
+            page
+               .ids
+               .extend(page.trees[kept..].iter().flat_map(Tree::ids));
+            ops.push(Op::Children {
+               id:  page.content,
+               ids: page.trees.iter().map(|tree| tree.id).collect(),
+            });
+            if !removed.is_empty() {
+               self.forget(&removed);
+               ops.push(Op::Delete { ids: removed });
+            }
+         }
       }
       ops
    }
@@ -410,6 +517,15 @@ impl Settings {
    fn patch(&mut self, old: &Tree, new: &mut Tree, ops: &mut Vec<Op>) {
       new.id = old.id;
       if let Some(animate) = &new.animate {
+         // The motion worklet only updates visual channels.
+         if let Some(checked) = phoenix_ui_mobile::get_prop(&new.props, Prop::ACCESSIBILITY_CHECKED)
+            && Some(checked) != phoenix_ui_mobile::get_prop(&old.props, Prop::ACCESSIBILITY_CHECKED)
+         {
+            ops.push(Op::Update {
+               id:    old.id,
+               props: vec![(Prop::ACCESSIBILITY_CHECKED, checked.clone())],
+            });
+         }
          if old.props != new.props
             && let Some(&(first, _)) = self.slots.owned.get(&old.id)
          {
@@ -440,11 +556,14 @@ impl Settings {
    }
 
    /// Restores unsubmitted text when a page with inputs is rebuilt.
-   fn apply_drafts(&self, trees: &mut [Tree]) {
+   fn apply_drafts(&self, kind: PageKind, trees: &mut [Tree]) {
       fn apply(tree: &mut Tree, drafts: &HashMap<Field, String>) {
          if let Some(Slot::Input(field)) = tree.slot
             && let Some(draft) = drafts.get(&field)
          {
+            if matches!(field, Field::Search(_)) {
+               return;
+            }
             tree.set(Prop::VALUE, Some(text(draft)));
             if matches!(field, Field::Code(_)) {
                tree.set(prop!("valueSpans"), Some(code_spans(draft)));
@@ -455,6 +574,21 @@ impl Settings {
          }
       }
 
+      let search = match kind {
+         PageKind::Plugins => Some(Search::Plugins),
+         PageKind::Install => Some(Search::Catalog),
+         PageKind::Themes => Some(Search::Themes),
+         _ => None,
+      };
+      if let Some(field) = search {
+         filter_cards(
+            trees,
+            self
+               .drafts
+               .get(&Field::Search(field))
+               .map_or("", String::as_str),
+         );
+      }
       for tree in trees {
          apply(tree, &self.drafts);
       }
@@ -464,13 +598,16 @@ impl Settings {
       let Some(screen) = &self.screen else {
          return Vec::new();
       };
+      if screen.stack.last().is_some_and(|page| page.kind == kind) {
+         return Vec::new();
+      }
       if screen.rust_pages().is_none() {
          log::warn!("settings: no navigator pages known yet");
          return Vec::new();
       }
       let header = screen.header.clone();
       let (title, mut sections) = self.render(kind);
-      self.apply_drafts(&mut sections);
+      self.apply_drafts(kind, &mut sections);
       let title = title.as_str();
 
       let mut page = Tree::from_template(&templates().page);
@@ -513,7 +650,6 @@ impl Settings {
          log::warn!("settings: the page layout has no content node");
          return Vec::new();
       };
-      let sections = content.kids.iter().flat_map(Tree::ids).collect();
       let trees = std::mem::take(&mut content.kids);
       let content = content.id;
       if let Some(screen) = &mut self.screen {
@@ -522,7 +658,6 @@ impl Settings {
             ids,
             kind,
             content,
-            sections,
             slots,
             trees,
          });
@@ -535,23 +670,19 @@ impl Settings {
    /// in another theme.
    fn theme_changed(&mut self) -> Vec<Op> {
       let mut ops = self.replace_entry();
-      let kinds = self.screen.as_ref().map_or_default(|screen| {
-         screen
-            .stack
-            .iter()
-            .map(|page| page.kind)
-            .collect::<Vec<PageKind>>()
-      });
-      while self
-         .screen
-         .as_ref()
-         .is_some_and(|screen| !screen.stack.is_empty())
-      {
-         ops.extend(self.close_top());
+      let Some(screen) = &mut self.screen else {
+         return ops;
+      };
+      // Closing the last page here would offer a pending restart while the
+      // user is still editing the theme.
+      let pages = std::mem::take(&mut screen.stack);
+      let console_open = pages.iter().any(|page| page.kind == PageKind::Console);
+      for page in &pages {
+         self.forget(&page.ids);
       }
-      let console_open = kinds.contains(&PageKind::Console);
-      for kind in kinds {
-         ops.extend(self.open_page(kind));
+      for page in pages {
+         ops.extend(self.open_page(page.kind));
+         ops.push(Op::Delete { ids: page.ids });
       }
       if console_open {
          ops.extend(self.log_ops());
@@ -587,6 +718,13 @@ impl Settings {
       let Some(page) = self.screen.as_mut().and_then(|screen| screen.stack.pop()) else {
          return Vec::new();
       };
+      if self
+         .screen
+         .as_ref()
+         .is_some_and(|screen| screen.stack.is_empty())
+      {
+         phoenix_runtime::offer_pending_restart();
+      }
       self.forget(&page.ids);
       let mut ops = self.navigator_ops();
       ops.push(Op::Delete { ids: page.ids });

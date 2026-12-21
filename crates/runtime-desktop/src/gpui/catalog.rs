@@ -23,10 +23,13 @@ use super::{
    Builder,
    CatalogGroup,
    DesktopCompat,
+   Installed,
    RawDiv,
+   SWITCH_FN_VTBL,
    UiState,
    humanize,
    matches_query,
+   register_action,
 };
 
 /// The filters, the user's repositories, then the site's plugins and theirs
@@ -60,24 +63,30 @@ pub(super) fn render_tab(
          })
          .collect(),
    };
-   let mut actions = b.h_row(6.0, false);
-   actions = b.push_button(
-      actions,
-      "sunbird-catalog-add-repo",
-      "+ Repository",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::AddRepository,
-   );
-   actions = b.push_button(
-      actions,
-      "sunbird-catalog-refresh",
-      "Refresh",
-      BtnVariant::Secondary,
-      BtnSize::Small,
-      Action::RefreshCatalog,
-   );
-   let (mut root, query) = super::page::toolbar(b, root, search, &[dropdown], actions);
+   // Icons with tooltips, like the plugins page's.
+   let mut buttons = b.h_row(2.0, false);
+   for (id, icon, label, action) in [
+      (
+         "sunbird-catalog-add-repo",
+         "PlusLarge",
+         "Add Repository",
+         Action::AddRepository,
+      ),
+      (
+         "sunbird-catalog-refresh",
+         "Refresh",
+         "Refresh",
+         Action::RefreshCatalog,
+      ),
+   ] {
+      if let Some(mut tool) = b.tool_button(id, icon, label, b.theme.muted, action) {
+         b.push_any(&mut buttons, &mut tool);
+      }
+   }
+   let mut actions = b.h_row(12.0, false);
+   actions = hide_installed(b, actions, ui.catalog_installed);
+   actions = b.push_div(actions, buttons);
+   let (mut root, query) = super::page::toolbar(b, root, search, std::slice::from_ref(&dropdown), actions);
 
    repos::fetch_all(false);
    let added = repos::list();
@@ -116,9 +125,9 @@ pub(super) fn render_tab(
                &query,
             )
       })
-      .map(|item| {
+      .filter_map(|item| {
          let ours = installed.contains(&item.name) && sources.get(&item.name) == item.repo.as_ref();
-         item_card(b, item, ours)
+         (!ours || ui.catalog_installed == Installed::Shown).then(|| item_card(b, item, ours))
       })
       .collect();
    let total = cards.len();
@@ -130,7 +139,44 @@ pub(super) fn render_tab(
          cards,
          "No plugins match the current filters.",
          total,
+         None,
       ),
+   )
+}
+
+/// Adds the Hide Installed tick box to `row`, or on a build without
+/// Discord's `Checkbox` a button that does the same.
+fn hide_installed(b: &Builder, row: RawDiv, installed: Installed) -> RawDiv {
+   const ID: &str = "sunbird-catalog-hide-installed";
+   let (hidden, press) = match installed {
+      Installed::Shown => (false, Action::SetCatalogInstalled(Installed::Hidden)),
+      Installed::Hidden => (true, Action::SetCatalogInstalled(Installed::Shown)),
+   };
+   if b.sym.div_push_any.is_some()
+      && let Some(mut tick) = super::hosted::checkbox(
+         ID,
+         "Hide Installed",
+         hidden,
+         &raw const SWITCH_FN_VTBL,
+         register_action(press.clone()),
+      )
+   {
+      let mut wrap = b.h_row(0.0, false);
+      if b.push_any(&mut wrap, &mut tick) {
+         return b.push_div(row, wrap);
+      }
+   }
+   b.push_button(
+      row,
+      ID,
+      if hidden {
+         "Show Installed"
+      } else {
+         "Hide Installed"
+      },
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      press,
    )
 }
 
@@ -148,7 +194,7 @@ fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
             message,
             b.text_block(
                "Fetching catalog...",
-               "Loading official plugins from assets.sunbird.tools.",
+               "Loading the plugin catalogue.",
             ),
          );
          (b.push_div(root, message), Vec::new())
@@ -217,14 +263,15 @@ fn repositories(b: &Builder, added: &[Repo]) -> RawDiv {
       });
       let mut row = b.h_row(12.0, true);
       row = b.push_div(row, text);
-      row = b.push_button(
-         row,
+      if let Some(mut remove) = b.tool_button(
          &format!("sunbird-repo-remove-{index}"),
-         "Remove",
-         BtnVariant::Critical,
-         BtnSize::Small,
+         "Trash",
+         "Remove Repository",
+         b.theme.danger,
          Action::RemoveRepository(repo.url.clone()),
-      );
+      ) {
+         b.push_any(&mut row, &mut remove);
+      }
       card = b.push_div(card, row);
    }
    card

@@ -31,3 +31,75 @@ scenario!(reads_the_words_as_regexes_when_set_to, |app| {
 
    assert!(app.receive(Event::MessageCreate, &blocked).is_none());
 });
+
+scenario!(never_hides_the_accounts_own_message, |app| {
+   app.setting("blockedWords").text("spoiler");
+
+   let mine = Message::new(900).by(app.me()).saying("spoiler ahead");
+
+   assert!(app.receive(Event::MessageCreate, &mine).is_some());
+});
+
+scenario!(hides_an_edit_that_adds_a_blocked_word, |app| {
+   app.setting("blockedWords").text("spoiler");
+
+   let edit = Message::new(900).saying("edited: spoiler");
+
+   assert!(app.receive(Event::MessageUpdate, &edit).is_none());
+});
+
+scenario!(hides_a_message_by_its_preview_title, |app| {
+   app.setting("blockedWords").text("spoiler");
+   let previewed =
+      || Message::new(900).video("https://www.youtube.com/watch?v=abc", "Finale spoiler");
+
+   assert!(app.receive(Event::MessageCreate, &previewed()).is_none());
+
+   app.setting("checkEmbeds").switch(false);
+   assert!(app.receive(Event::MessageCreate, &previewed()).is_some());
+});
+
+scenario!(blocks_whole_words_taken_literally, |app| {
+   app.setting("blockedWords").text("spoiler\na.b");
+   let shown = |text: &str| {
+      app.receive(Event::MessageCreate, &Message::new(900).saying(text))
+         .is_some()
+   };
+
+   assert!(!shown("no spoiler!"));
+   assert!(shown("spoilers ahead"));
+   assert!(shown("nospoiler"));
+   assert!(!shown("see a.b"));
+   assert!(shown("see axb"));
+});
+
+scenario!(splits_words_on_commas_but_not_regexes, |app| {
+   let shown = |text: &str| {
+      app.receive(Event::MessageCreate, &Message::new(900).saying(text))
+         .is_some()
+   };
+
+   app.setting("blockedWords").text("spoiler, leak");
+   assert!(!shown("a leak"));
+
+   app.setting("useRegex").switch(true);
+   app.setting("blockedWords").text("^a{2,4}$");
+   assert!(!shown("aaa"));
+   assert!(shown("a"));
+});
+
+scenario!(warns_once_about_a_broken_regex, |app| {
+   app.setting("useRegex").switch(true);
+   app.setting("blockedWords").text("sp(oiler\nleak");
+   app.setting("checkEmbeds").switch(false);
+
+   assert!(
+      app.receive(Event::MessageCreate, &Message::new(900).saying("leak"))
+         .is_none()
+   );
+
+   app.setting("notifyInvalidRegex").switch(false);
+   app.setting("blockedWords").text("sp(oiler\nle[ak");
+
+   assert_eq!(app.toasts(), ["1 blocked regex pattern(s) invalid"]);
+});

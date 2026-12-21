@@ -121,9 +121,9 @@ struct TextReplace;
 
 #[sunbird_sdk::plugin(
    settings: Options,
-   grants: [messages],
+   grants: [messages, http],
    description: "Rewrites your outgoing messages by find and replace rules",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "amaanq",
 )]
 impl Plugin for TextReplace {

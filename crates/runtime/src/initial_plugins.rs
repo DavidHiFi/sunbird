@@ -6,7 +6,10 @@ use std::{
    collections::BTreeMap,
    fs,
    io::ErrorKind,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    sync::{
       Mutex,
       MutexGuard,
@@ -18,10 +21,14 @@ use std::{
 use crate::{
    Code,
    Error,
+   Header,
    Plugin,
    atomic_file,
    io_error,
-   update::Site,
+   update::{
+      Site,
+      newer_version,
+   },
 };
 
 const RECORD: &str = "initial-plugins.json";
@@ -69,6 +76,28 @@ fn present(home: &Path, name: &str) -> Result<bool, Error> {
    Ok(false)
 }
 
+/// The file plugin `name` runs from in `home/plugins`, and the version it
+/// declares.
+fn installed(home: &Path, name: &str) -> Result<Option<(PathBuf, Option<String>)>, Error> {
+   for ext in ["wasm", "js"] {
+      let path = home.join("plugins").join(format!("{name}.{ext}"));
+      let bytes = match fs::read(&path) {
+         Ok(bytes) => bytes,
+         Err(err) if err.kind() == ErrorKind::NotFound => continue,
+         Err(err) => return Err(io_error(&path)(err)),
+      };
+      let version = if ext == "wasm" {
+         crate::wasm::version_of(&bytes)
+      } else {
+         std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|source| Header::from(source).version)
+      };
+      return Ok(Some((path, version)));
+   }
+   Ok(None)
+}
+
 fn catalog_name(name: &str) -> bool {
    !name.is_empty()
       && name
@@ -98,16 +127,36 @@ pub fn prepare(home: &Path, selected: Vec<String>, legacy: Vec<Plugin>) -> Resul
       {
          return Err(Error::PluginSetup("invalid embedded plugin name".into()));
       }
-      if entries.get(&name) == Some(&Status::Complete) {
-         continue;
-      }
-      if !present(home, &name)? {
-         let (ext, bytes) = match code {
-            Code::Js(source) => ("js", source.into_bytes()),
-            Code::Wasm(bytes) => ("wasm", bytes),
-         };
-         let path = home.join("plugins").join(format!("{name}.{ext}"));
-         atomic_file::replace(&path, &bytes).map_err(io_error(&path))?;
+      let (ext, version, bytes) = match code {
+         Code::Js(source) => {
+            (
+               "js",
+               Header::from(source.as_str()).version,
+               source.into_bytes(),
+            )
+         },
+         Code::Wasm(bytes) => ("wasm", crate::wasm::version_of(&bytes), bytes),
+      };
+      let stale = match installed(home, &name)? {
+         None if entries.get(&name) == Some(&Status::Complete) => continue,
+         None => None,
+         Some((existing, existing_version)) => {
+            let newer = version
+               .as_deref()
+               .zip(existing_version.as_deref())
+               .and_then(|(embedded, existing)| newer_version(embedded, existing));
+            if newer != Some(true) {
+               entries.insert(name, Status::Complete);
+               continue;
+            }
+            log::info!("{name} {existing_version:?} replaced by the embedded {version:?}");
+            Some(existing)
+         },
+      };
+      let path = home.join("plugins").join(format!("{name}.{ext}"));
+      atomic_file::replace(&path, &bytes).map_err(io_error(&path))?;
+      if let Some(stale) = stale.filter(|stale| *stale != path) {
+         fs::remove_file(&stale).map_err(io_error(&stale))?;
       }
       entries.insert(name, Status::Complete);
    }
@@ -169,7 +218,7 @@ fn download_pending(home: &Path) -> Result<(), String> {
                      .unwrap_or_else(|| !crate::Header::from(source.as_str()).default_off);
                   crate::save_source_locked(&name, source, enabled)
                },
-               Code::Wasm(bytes) => crate::save_wasm_locked(&name, bytes),
+               Code::Wasm(bytes) => crate::save_wasm_locked(&name, &bytes),
             }
          })
          .map_err(|err| err.to_string())

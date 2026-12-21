@@ -7,6 +7,8 @@ use phoenix_ui_mobile::{
       Spring,
       Worklet,
    },
+   prop,
+   set_prop,
    templates,
 };
 use phoenix_wire::Value;
@@ -97,6 +99,21 @@ pub fn button_row(title: &str, icon: &str, press: Option<Press>, chevron: bool) 
    }
    root.press = press;
    root
+}
+
+/// `row`, a [`button_row`], with its icon and label in the danger color, for a
+/// press that removes something.
+pub fn danger(mut row: Tree) -> Tree {
+   // `root > row > [icon, label]`.
+   if let Some(inner) = row.kids.first_mut() {
+      if let Some(icon) = inner.kids.get_mut(0) {
+         icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
+      }
+      if let Some(label) = inner.kids.get_mut(1) {
+         label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
+      }
+   }
+   row
 }
 
 /// A button row without an icon, with a checkmark in the chevron's place when
@@ -213,13 +230,8 @@ pub fn switch_row(
          None => column.kids.truncate(1),
       }
    }
-   if let Some(track) = row.kids.get_mut(2).and_then(|wrap| wrap.kids.get_mut(0)) {
-      track.press = Some(toggle);
-      let (track_worklet, knob_worklet) = super::batch::switch_worklets();
-      animate(track, track_worklet, &layouts.track_off, on);
-      if let Some(knob) = track.kids.get_mut(0) {
-         animate(knob, knob_worklet, &layouts.knob_off, on);
-      }
+   if let Some(track) = row.kids.get_mut(2).and_then(|wrap| wrap.kids.first_mut()) {
+      configure_switch(track, on, toggle);
    }
    if icon.is_none() {
       row.kids.remove(0);
@@ -227,11 +239,59 @@ pub fn switch_row(
    root
 }
 
+/// A standalone track needs the semantics normally supplied by its row.
+pub fn switch_widget(on: bool, toggle: Press, label: &str) -> Option<Tree> {
+   let row = templates().switch_row.kids.first()?;
+   let mut track = Tree::from_template(row.kids.get(2)?.kids.first()?);
+   configure_switch(&mut track, on, toggle);
+   track.set(prop!("accessibilityHidden"), Some(Value::Bool(false)));
+   track.set(Prop::ROLE, Some(text("switch")));
+   track.set(Prop::ACCESSIBILITY_LABEL, Some(text(label)));
+   track.set(Prop::ACCESSIBILITY_CHECKED, Some(Value::Bool(on)));
+   Some(track)
+}
+
+fn configure_switch(track: &mut Tree, on: bool, toggle: Press) {
+   let layouts = templates();
+   track.press = Some(toggle);
+   let (track_worklet, knob_worklet) = super::batch::switch_worklets();
+   animate(track, track_worklet, &layouts.track_off, on);
+   if let Some(knob) = track.kids.first_mut() {
+      animate(knob, knob_worklet, &layouts.knob_off, on);
+   }
+}
+
 /// Gives a switch part built from the "on" template the props for `on` and a
 /// worklet to spring between both states.
 fn animate(node: &mut Tree, worklet: &'static Worklet, off: &Props, on: bool) {
    let mut off = off.clone();
    template_props(&mut off);
+   // Track, border and thumb share stock colors with unrelated controls.
+   let mut paint = |key, selected, idle| {
+      for (props, slot) in [(&mut node.props, selected), (&mut off, idle)] {
+         if let Some(color) = crate::themes::painted(slot) {
+            set_prop(props, key, Some(Value::I64(i64::from(color))));
+         }
+      }
+   };
+   if node.press.is_some() {
+      paint(
+         prop!("background"),
+         "switch_background_selected_default",
+         "switch_background_default",
+      );
+      paint(
+         prop!("borderColor"),
+         "switch_border_selected_default",
+         "switch_border_default",
+      );
+   } else {
+      paint(
+         prop!("background"),
+         "switch_thumb_background_selected_default",
+         "switch_thumb_background_default",
+      );
+   }
    let other = if on {
       off
    } else {
@@ -284,7 +344,9 @@ pub fn text_field(
          (entry == InputKind::Secret).then_some(Value::Bool(true)),
       );
       input.set(Prop::RETURN_KEY, Some(text("go")));
-      input.set(Prop::ROLE, None);
+      if !matches!(field, Field::Search(_)) {
+         input.set(Prop::ROLE, None);
+      }
       input.set(
          Prop::ACCESSIBILITY_ID,
          Some(text(&format!("phoenix-{placeholder}"))),

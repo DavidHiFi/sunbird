@@ -22,10 +22,12 @@ use crate::{
    DesktopHost,
    Error,
    Pick,
+   Pointer,
    TrayAction,
 };
 
 const CF_UNICODETEXT: u32 = 13;
+const SM_SWAPBUTTON: i32 = 23;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const SW_SHOWNORMAL: i32 = 1;
 
@@ -105,7 +107,7 @@ struct Point {
 }
 
 #[repr(C)]
-struct Msg {
+pub struct Msg {
    hwnd:    *mut c_void,
    message: u32,
    wparam:  usize,
@@ -206,6 +208,8 @@ unsafe extern "system" {
    ) -> i32;
    fn DestroyMenu(menu: *mut c_void) -> i32;
    fn GetCursorPos(pt: *mut Point) -> i32;
+   fn GetAsyncKeyState(key: i32) -> i16;
+   fn GetSystemMetrics(index: i32) -> i32;
    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
    fn PostQuitMessage(code: i32);
    fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
@@ -386,7 +390,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
             let pixel = if dist <= 5.5 {
                0xFFFF_F3B0 // warm bright core (BGRA: 0xAARRGGBB in little-endian u32)
             } else if dist <= 12.5 {
-               0xFFF5_9E0B // Sunbird amber
+               0xFFF5_9E0B // HaloCord amber
             } else if dist <= 14.5 {
                0xFF1E_1F22 // dark Discord surface border
             } else {
@@ -449,7 +453,7 @@ unsafe fn add_tray_icon(hwnd: *mut c_void, icon: *mut c_void) -> bool {
    let mut nid = empty_nid(hwnd);
    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
    nid.h_icon = icon;
-   fill_wide(&mut nid.sz_tip, "Sunbird — Click for DevTools");
+   fill_wide(&mut nid.sz_tip, "HaloCord — Click for DevTools");
    // SAFETY: `hwnd` and `icon` are live Win32 handles on the tray thread.
    unsafe { Shell_NotifyIconW(NIM_ADD, &raw mut nid) != 0 }
 }
@@ -470,7 +474,7 @@ fn start_tray() {
 
 fn run_tray_loop() {
    let class_name = wide("SunbirdTrayWindow");
-   let title = wide("Sunbird");
+   let title = wide("HaloCord");
    let taskbar_msg_name = wide("TaskbarCreated");
    // SAFETY: Win32 hidden message window, hotkey, and tray registration on
    // dedicated thread.
@@ -1278,7 +1282,7 @@ fn utf16_text(units: &[u16]) -> String {
 fn installed_launcher() -> Result<PathBuf, Error> {
    launcher().ok_or_else(|| {
       Error::Platform {
-         message: "the Sunbird launcher is not installed".to_owned(),
+         message: "the HaloCord launcher is not installed".to_owned(),
       }
    })
 }
@@ -1369,6 +1373,39 @@ fn reg_err(what: &str, code: i32) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "screen pixels stay far inside what f32 counts exactly"
+   )]
+   fn pointer() -> Option<Pointer> {
+      let mut at = Point { x: 0, y: 0 };
+      // SAFETY: `at` is a live `POINT` the call only writes.
+      if unsafe { GetCursorPos(&raw mut at) } == 0 {
+         return None;
+      }
+      // `GetAsyncKeyState` reads physical buttons, so a left-handed setup's
+      // primary is `VK_RBUTTON`. The high bit is held now; the low bit only
+      // says it was pressed since the last read.
+      // SAFETY: no preconditions.
+      let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+      // SAFETY: no preconditions.
+      let down = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) } < 0;
+      let scale = crate::webview::window_metrics().map_or(1.0, |(_, scale)| scale);
+      Some(Pointer {
+         x:            at.x as f32 / scale,
+         y:            at.y as f32 / scale,
+         primary_down: down,
+      })
+   }
+
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      crate::webview::pointer()
+   }
+
+   fn window_size() -> Option<(f32, f32)> {
+      crate::webview::window_metrics().map(|(size, _)| size)
+   }
+
    fn alert(title: &str, body: &str) {
       message_box(title, body, MB_ICONWARNING);
    }
@@ -1667,7 +1704,7 @@ mod toast {
    fn notifier() -> Option<Com> {
       static REGISTERED: OnceLock<bool> = OnceLock::new();
       let registered = *REGISTERED.get_or_init(|| {
-         super::write_value(APP_KEY, "DisplayName", Some("Sunbird"))
+         super::write_value(APP_KEY, "DisplayName", Some("HaloCord"))
             .inspect_err(|err| log::info!("toast: {err}"))
             .is_ok()
       });

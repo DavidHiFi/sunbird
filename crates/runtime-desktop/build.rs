@@ -8,9 +8,9 @@ fn main() {
 }
 
 /// Bakes `HALOCORD_BUILD`, the commit's UTC time and short hash
-/// (`202612181015-0c6291bf`), which HaloCord's own updater compares with its
+/// (`202612181015-0c6291bf`), which the `HaloCord` app's own updater compares with its
 /// feed. The runtime's `PHOENIX_VERSION` is pinned to the upstream build these
-/// loaders track, so it can't tell two HaloCord builds apart. `HALOCORD_BUILD`
+/// loaders track, so it can't tell two `HaloCord` builds apart. `HALOCORD_BUILD`
 /// in the environment wins; with neither it is `0`, older than any build.
 fn halocord_build() {
    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");

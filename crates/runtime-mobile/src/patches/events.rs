@@ -110,6 +110,15 @@ impl Patches {
             frames.push(raw);
             continue;
          };
+         if *event == Prop::PRESS.key() {
+            if let Some(question) = self.confirmations.remove(node) {
+               question.confirm(self, &mut frames);
+               changed = true;
+               continue;
+            }
+            self.delete_pressed(*node);
+            self.press_before_menu(*node);
+         }
          changed |= self.take_view(*node, *event, payload, raw, &mut frames);
       }
       if !changed {
@@ -134,7 +143,7 @@ impl Patches {
          self.record_view(node, event, payload);
       }
       if event == mentions::LINK_PRESS
-         && mentions::on()
+         && mentions::HOLDS.any()
          && let Some(press) = self.mention_press(node, payload)
       {
          // The lookup waits on Discord, which the worker must not.
@@ -157,11 +166,7 @@ impl Patches {
       {
          queue(Job::Leave { pager, index });
       }
-      if event == ROW_LONG_PRESS
-         && let Some(index) = payload.field(Prop::INDEX.key()).and_then(Value::as_i32)
-      {
-         self.seen.long_pressed = self.row_place(node, index);
-      }
+      self.hold_before_menu(node, event, payload);
       if !self.event_hooks.is_empty()
          && self.event_hooks.iter().any(|hook| hook.event == event)
          && self.hook_view(node, event, payload, &raw)
@@ -451,6 +456,54 @@ impl Patches {
          .mirror
          .find_down(row, &|aid| message_id(aid).is_some(), 8)?;
       message_id(self.mirror.accessibility_id(hit)?).map(str::to_owned)
+   }
+
+   /// The channel, server or message in row `index` of list `node`.
+   fn held_row(&self, node: i32, index: i32) -> Option<Place> {
+      let row = self.mirror.row(node, index)?;
+      self
+         .mirror
+         .search(row, 3, &|node| {
+            let aid = self.mirror.accessibility_id(node)?;
+            let channel = aids::snowflake(aid, aids::CHANNEL_ROW_PREFIX)
+               .or_else(|| aids::snowflake(aid, aids::DM_ROW_PREFIX));
+            if let Some(channel) = channel {
+               return Some(Place::Channel(channel.to_owned()));
+            }
+            let server = aids::snowflake(aid, aids::SERVER_ROW_PREFIX)?;
+            Some(Place::Guild(Some(server.to_owned())))
+         })
+         .or_else(|| self.row_place(node, index))
+   }
+
+   /// Keeps what a hold on `node` opens the menu of.
+   fn hold_before_menu(&mut self, node: i32, event: Key, payload: &Value) {
+      if event == ROW_LONG_PRESS
+         && let Some(index) = payload.field(Prop::INDEX.key()).and_then(Value::as_i32)
+      {
+         self.seen.menu_on = self.held_row(node, index);
+      }
+      if event == LONG_PRESS {
+         // A category reports its own hold, where a channel's row does.
+         self.seen.menu_on = self
+            .mirror
+            .accessibility_id(node)
+            .and_then(|aid| aids::snowflake(aid, aids::CATEGORY_ROW_PREFIX))
+            .map(|category| Place::Channel(category.to_owned()));
+      }
+   }
+
+   /// Keeps track of whose menu a press on `node` opens, so a sheet opened
+   /// some other way is not taken for a channel's or server's.
+   fn press_before_menu(&mut self, node: i32) {
+      let aid = self.mirror.accessibility_id(node).unwrap_or_default();
+      if aid == aids::SERVER_HEADER {
+         self.seen.menu_on = Some(Place::Guild(None));
+      } else if !aid.starts_with(aids::POPUP_ROW_PREFIX)
+         && matches!(self.seen.menu_on, Some(Place::Channel(_) | Place::Guild(_)))
+      {
+         self.seen.menu_on = None;
+      }
    }
 
    /// The message in row `index` of list `node`. A row without a message id

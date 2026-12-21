@@ -327,12 +327,14 @@ struct AlwaysSuper;
    settings: Options,
    grants: [discord_write, gateway],
    description: "Sends every reaction you add as a super reaction",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "Vimjoyer",
 )]
 impl Plugin for AlwaysSuper {
    async fn init() -> Result<(), String> {
-      ON.set(Options::load().enabled);
+      let options = Options::load();
+      // The chat bar button saves here and cannot change the setting.
+      ON.set(storage::get(KEY).map_or(options.enabled, |saved| saved == "true"));
 
       let mode = match take(Tweak::SuperReactions.name()) {
          Ok(_) => Mode::Native(None),

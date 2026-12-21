@@ -1,35 +1,22 @@
-//! The servers and channels the signed-in account sees, answering
-//! libdiscord's read state commands the way Discord 0.1.0.2498 does.
-//!
-//! `list_unread_channels` leaves out a muted channel and every channel of a
-//! muted server, pinged or not, while `list_guilds` still counts their
-//! mentions and `ack_guilds` clears them.
-//!
-//! What the account sees is also what the plugins' SQL finds in its cache
-//! ([`Discord::save`]).
-//!
-//! The replies are the structs a real client's replies are checked against
-//! ([`Reply::check`]), so this Discord cannot drift from a pinned build's
-//! shapes unseen.
+//! The servers and channels the signed-in account sees, written into its
+//! cache the way Discord 0.1.0.2498 does ([`Discord::save`]), where the
+//! plugins' SQL finds them.
 
 use std::{
-   borrow::Cow,
-   collections::BTreeSet,
-   fmt,
+   collections::BTreeMap,
    iter,
    path::Path,
-   str::FromStr,
 };
 
 use base64::{
    Engine,
    engine::general_purpose::STANDARD,
 };
-use phoenix_runtime::store::StoreError;
-use serde::{
-   Deserialize,
-   Serialize,
+use phoenix_runtime::{
+   discord::DiscordError,
+   store::StoreError,
 };
+use serde::Serialize;
 
 use crate::{
    cache::{
@@ -37,18 +24,35 @@ use crate::{
       Row,
       Table,
    },
+   go_live::GoLive,
    recorder::ACCOUNT,
 };
 
 #[derive(Default)]
 struct Channel {
-   unread:   bool,
-   muted:    bool,
-   mentions: u32,
+   unread:     bool,
+   muted:      bool,
+   mentions:   u32,
+   kind:       u8,
+   recipients: Vec<u64>,
+   /// The newest message's id.
+   last:       Option<u64>,
+   cached:     Cached,
+}
+
+/// How the cache keeps a channel next to what Discord knows of it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Cached {
+   #[default]
+   Current,
+   /// Never opened, so the cache keeps no read state for it.
+   Unopened,
+   /// Its row in `channels` names the message before the newest, which only
+   /// its read state has.
+   Stale,
 }
 
 struct Server {
-   name:     String,
    muted:    bool,
    channels: Vec<u64>,
    members:  Vec<(u64, Member)>,
@@ -80,8 +84,10 @@ pub fn username(user: u64) -> String {
    format!("user{user}")
 }
 
-/// Ids count up from here, clear of the ones tests make up.
-const FIRST: u64 = 1_000_000;
+/// Ids count up from here, clear of the ones tests make up and past 40 bits,
+/// below which the desktop runtime takes an id for something other than a
+/// user and draws no member decorations for it.
+const FIRST: u64 = 1 << 50;
 
 #[derive(Default)]
 pub struct Discord {
@@ -102,39 +108,13 @@ pub struct Discord {
    hidden:    bool,
    /// The language Discord is set to, American English when empty.
    language:  String,
-}
+   /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
+   pub(crate) cached: BTreeMap<String, Vec<u8>>,
+   last_said: u64,
+   go_live:   GoLive,
 
-#[derive(Serialize, Deserialize)]
-struct Guild<'discord> {
-   id:       String,
-   #[serde(borrow)]
-   name:     Cow<'discord, str>,
-   unread:   bool,
-   mentions: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Unread {
-   channel_id: String,
-   guild_id:   Option<String>,
-   mentions:   u32,
-}
-
-#[derive(Serialize, Deserialize)]
-struct MuteState {
-   muted:   bool,
-   expired: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct MuteSettings {
-   state: MuteState,
-}
-
-/// What `get_locale` answers.
-#[derive(Serialize, Deserialize)]
-struct Locale {
-   locale: String,
+   /// Server folders in the account's settings, in sidebar order.
+   pub folders: Vec<u64>,
 }
 
 /// A server as `GET /users/@me/guilds?with_counts=true` lists one.
@@ -145,224 +125,74 @@ struct Counted {
    approximate_presence_count: u64,
 }
 
-/// The settings `get_settings` answers with that this Discord plays.
-#[derive(Serialize, Deserialize)]
-struct Settings {
-   show_current_game: bool,
-}
+/// The one switch in the account's settings the harness keeps.
+pub const SHOW_CURRENT_GAME: &str = "status.show_current_game";
+pub const DISABLE_STREAM_PREVIEWS: &str = "voice_and_video.disable_stream_previews";
 
-/// A friend as `list_relationships` lists one.
-#[derive(Serialize, Deserialize)]
-struct Relationship {
-   user_id: String,
-   name:    String,
-   status:  String,
-}
-
-#[derive(Deserialize)]
-enum SettingKey {
-   #[serde(rename = "status.show_current_game")]
-   ShowCurrentGame,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RelationshipFilter {
-   Online,
-}
-
-/// The requests this Discord plays, as libdiscord spells them.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Command {
-   ListGuilds,
-   ListUnreadChannels,
-   GuildMuteSettings { guild_id: String },
-   AckGuilds { guild_ids: Vec<String> },
-   GetLocale,
-   GetSettings,
-   SetSetting { key: SettingKey, value: bool },
-   ListRelationships { filter: RelationshipFilter },
-}
-
-/// A command whose reply this Discord plays.
-#[derive(Clone, Copy, Debug)]
-pub enum Reply {
-   ListGuilds,
-   ListUnreadChannels,
-   GuildMuteSettings,
-   GetSettings,
-   ListRelationships,
-   GetLocale,
-}
-
-impl FromStr for Reply {
-   type Err = ();
-
-   fn from_str(name: &str) -> Result<Self, ()> {
-      match name {
-         "list_guilds" => Ok(Self::ListGuilds),
-         "list_unread_channels" => Ok(Self::ListUnreadChannels),
-         "guild_mute_settings" => Ok(Self::GuildMuteSettings),
-         "get_settings" => Ok(Self::GetSettings),
-         "get_locale" => Ok(Self::GetLocale),
-         "list_relationships" => Ok(Self::ListRelationships),
-         _ => Err(()),
+/// A protobuf varint off the front of `bytes`.
+fn varint(bytes: &mut &[u8]) -> Option<u64> {
+   let mut value = 0;
+   for shift in (0..64).step_by(7) {
+      let (&byte, rest) = bytes.split_first()?;
+      *bytes = rest;
+      value |= u64::from(byte & 0x7F) << shift;
+      if byte & 0x80 == 0 {
+         return Some(value);
       }
    }
+   None
 }
 
-/// What a client wraps a command's reply in.
-#[derive(Deserialize)]
-struct Answer<T> {
-   ok: T,
+enum Field<'proto> {
+   Varint(u64),
+   Bytes(&'proto [u8]),
 }
 
-impl Reply {
-   /// Checks `reply`, a real client's whole answer to this command, against
-   /// the struct this Discord answers with. Returns the fields the client
-   /// sends that the struct lacks, with `*` for a list's items.
-   ///
-   /// # Errors
-   ///
-   /// When the reply no longer parses as the struct, so a field this Discord
-   /// plays is gone, renamed or of another type.
-   pub fn check(self, reply: &str) -> Result<BTreeSet<String>, Drift> {
-      let mut extra = BTreeSet::new();
-      let mut seen = |path: serde_ignored::Path<'_>| {
-         let path = path
-            .to_string()
-            .split('.')
-            .map(|part| {
-               if part.bytes().all(|byte| byte.is_ascii_digit()) {
-                  "*"
-               } else {
-                  part
-               }
-            })
-            .collect::<Vec<&str>>()
-            .join(".");
-         extra.insert(path);
+/// Each varint and length-delimited field of `proto` with its number, or
+/// `None` when it does not decode.
+fn fields(mut proto: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
+   let mut fields = Vec::new();
+   while !proto.is_empty() {
+      let key = varint(&mut proto)?;
+      let value = match key & 7 {
+         0 => Field::Varint(varint(&mut proto)?),
+         1 | 5 => {
+            let width = if key & 7 == 1 { 8 } else { 4 };
+            proto = proto.get(width..)?;
+            continue;
+         },
+         2 => {
+            let len = usize::try_from(varint(&mut proto)?).ok()?;
+            let (bytes, rest) = proto.split_at_checked(len)?;
+            proto = rest;
+            Field::Bytes(bytes)
+         },
+         _ => return None,
       };
-      let json = &mut serde_json::Deserializer::from_str(reply);
-      match self {
-         Self::ListGuilds => {
-            serde_ignored::deserialize::<_, _, Answer<Vec<Guild<'_>>>>(json, &mut seen)
-               .map_err(|err| Drift::of(&err))?;
-         },
-         Self::ListUnreadChannels => {
-            serde_ignored::deserialize::<_, _, Answer<Vec<Unread>>>(json, &mut seen)
-               .map_err(|err| Drift::of(&err))?;
-         },
-         Self::GuildMuteSettings => {
-            serde_ignored::deserialize::<_, _, Answer<MuteSettings>>(json, &mut seen)
-               .map_err(|err| Drift::of(&err))?;
-         },
-         Self::GetSettings => {
-            serde_ignored::deserialize::<_, _, Answer<Settings>>(json, &mut seen)
-               .map_err(|err| Drift::of(&err))?;
-         },
-         Self::GetLocale => {
-            serde_ignored::deserialize::<_, _, Answer<Locale>>(json, &mut seen)
-               .map_err(|err| Drift::of(&err))?;
-         },
-         Self::ListRelationships => {
-            serde_ignored::deserialize::<_, _, Answer<Vec<Relationship>>>(json, &mut seen)
-               .map_err(|err| Drift::of(&err))?;
-         },
+      fields.push((key >> 3, value));
+   }
+   Some(fields)
+}
+
+/// The last message field `number` of `proto`, the one a reader keeps.
+fn message(proto: &[u8], number: u64) -> Option<&[u8]> {
+   fields(proto)?.into_iter().rev().find_map(|(at, value)| {
+      match value {
+         Field::Bytes(bytes) if at == number => Some(bytes),
+         _ => None,
       }
-      Ok(extra)
-   }
+   })
 }
 
-/// Why a client's reply no longer parses, without any of the reply in it.
-#[derive(Debug, flub::Error)]
-#[error("{what} (column {column})")]
-pub struct Drift {
-   what:   String,
-   column: usize,
-}
-
-impl Drift {
-   fn of(err: &serde_json::Error) -> Self {
-      // Any other message of serde's can quote the reply.
-      let message = err.to_string();
-      let what = message
-         .split(" at line ")
-         .next()
-         .filter(|what| what.starts_with("missing field"))
-         .map_or_else(|| format!("{:?}", err.classify()), str::to_owned);
-      Self {
-         what,
-         column: err.column(),
-      }
-   }
-}
-
-/// How one channel and its server look to the account.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Seen {
-   /// The server's icon shows the unread dot.
-   pub unread:   bool,
-   /// The number on the server's badge.
-   pub mentions: u32,
-   /// `list_unread_channels` lists the channel.
-   pub listed:   bool,
-}
-
-impl Seen {
-   /// Reads `channel` of `server` out of a client's answers to `list_guilds`
-   /// and `list_unread_channels`.
-   pub fn of(guilds: &str, unread: &str, server: &str, channel: &str) -> Option<Self> {
-      let guilds = serde_json::from_str::<Answer<Vec<Guild<'_>>>>(guilds).ok()?;
-      let unread = serde_json::from_str::<Answer<Vec<Unread>>>(unread).ok()?;
-      let guild = guilds.ok.into_iter().find(|guild| guild.id == server)?;
-      Some(Self {
-         unread:   guild.unread,
-         mentions: guild.mentions,
-         listed:   unread.ok.iter().any(|entry| entry.channel_id == channel),
-      })
-   }
-}
-
-impl fmt::Display for Seen {
-   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-      let Self {
-         unread,
-         mentions,
-         listed,
-      } = self;
-      write!(out, "unread {unread}, {mentions} mentions, listed {listed}")
-   }
-}
-
-/// What this Discord shows for a muted channel before a ping in it, after
-/// the ping, and once its server is acked: what a real client must show too.
-pub fn muted_ping() -> Option<[Seen; 3]> {
-   let mut discord = Discord::default();
-   let server = discord.add_server();
-   let channel = discord.add_channel(Some(server));
-   discord.mute_channel(channel);
-   let (server_id, channel_id) = (server.to_string(), channel.to_string());
-
-   let seen = |discord: &mut Discord| {
-      let wrap = |ok: String| format!(r#"{{"ok":{ok}}}"#);
-      let guilds = wrap(discord.command(r#"{"type":"list_guilds"}"#)?);
-      let unread = wrap(discord.command(r#"{"type":"list_unread_channels"}"#)?);
-      Seen::of(&guilds, &unread, &server_id, &channel_id)
-   };
-   let before = seen(&mut discord)?;
-   discord.post(channel, 1);
-   let pinged = seen(&mut discord)?;
-   discord.command(&format!(r#"{{"type":"ack_guilds","guild_ids":["{server}"]}}"#))?;
-   let acked = seen(&mut discord)?;
-   Some([before, pinged, acked])
-}
-
-/// The id of the first server in a client's answer to `list_guilds`.
-pub fn first_guild(reply: &str) -> Option<String> {
-   let guilds = serde_json::from_str::<Answer<Vec<Guild<'_>>>>(reply).ok()?;
-   guilds.ok.into_iter().next().map(|guild| guild.id)
+/// `status.show_current_game` in a `PreloadedUserSettings`, or `None` when
+/// it leaves it out, as a partial write of other settings does.
+pub fn shown_in(proto: &[u8]) -> Option<bool> {
+   let wrapped = message(message(proto, 11)?, 3)?;
+   Some(
+      fields(wrapped)?
+         .into_iter()
+         .any(|(at, value)| at == 1 && matches!(value, Field::Varint(on) if on != 0)),
+   )
 }
 
 /// A protobuf field of wire type 2, `bytes` under `number`.
@@ -396,8 +226,50 @@ impl Discord {
       self.online.push(user);
    }
 
+   /// The friends who are online.
+   pub fn online_friends(&self) -> Vec<u64> {
+      self.online.clone()
+   }
+
    pub const fn shows_game(&self) -> bool {
       !self.hidden
+   }
+
+   pub const fn hide_game(&mut self) {
+      self.hidden = true;
+   }
+
+   pub const fn set_shows_game(&mut self, shown: bool) {
+      self.hidden = !shown;
+   }
+
+   /// Turns the account's switch `key` on or off, as the client's own
+   /// settings code does.
+   ///
+   /// # Errors
+   ///
+   /// When `key` is a switch the harness does not keep.
+   pub fn set_switch(&mut self, key: &str, on: bool) -> Result<(), DiscordError> {
+      match key {
+         SHOW_CURRENT_GAME => self.hidden = !on,
+         DISABLE_STREAM_PREVIEWS => self.go_live.previews_off = on,
+         _ => {
+            return Err(DiscordError::SettingRefused {
+               setting: key.to_owned(),
+            });
+         },
+      }
+      Ok(())
+   }
+
+   pub const fn go_live(&mut self) -> &mut GoLive {
+      &mut self.go_live
+   }
+
+   /// Puts the account in a new voice channel of `server`.
+   pub fn join_call(&mut self, server: u64) {
+      let channel = self.add_channel(Some(server));
+      self.go_live.join(server, channel);
    }
 
    pub fn set_language(&mut self, language: &str) {
@@ -496,7 +368,6 @@ impl Discord {
    pub fn add_server(&mut self) -> u64 {
       let id = self.next();
       self.servers.push((id, Server {
-         name:     format!("server {}", self.servers.len() + 1),
          muted:    false,
          channels: Vec::new(),
          members:  Vec::new(),
@@ -551,6 +422,9 @@ impl Discord {
          bot:          false,
          premium_type: 2,
       })?];
+      for (key, json) in &self.cached {
+         rows.push(Row(Table::Messages, key.clone(), json.clone()));
+      }
       for user in &self.users {
          rows.push(Row::new(Table::Users, cache::key(*user), &cache::User {
             id:            user.to_string(),
@@ -586,7 +460,7 @@ impl Discord {
             rows.push(Row::new(Table::Members, cache::key_in(*id, *user), &row)?);
          }
       }
-      for (id, _) in &self.channels {
+      for (id, channel) in &self.channels {
          let server = self
             .servers
             .iter()
@@ -594,16 +468,124 @@ impl Discord {
             .map(|(server, _)| *server);
          // A DM's key was not read off a real cache: server 0 is a guess.
          let key = cache::key_in(server.unwrap_or(0), *id);
+         let listed = if channel.cached == Cached::Stale {
+            channel.last.map(|last| last - 1)
+         } else {
+            channel.last
+         };
          rows.push(Row::new(Table::Channels, key, &cache::Channel {
-            id:       id.to_string(),
-            guild_id: server.map(|server| server.to_string()),
-            nsfw:     false,
-            kind:     u8::from(server.is_none()),
-            flags:    0,
-            position: 0,
+            id:              id.to_string(),
+            guild_id:        server.map(|server| server.to_string()),
+            nsfw:            false,
+            kind:            if channel.kind != 0 {
+               channel.kind
+            } else {
+               u8::from(server.is_none())
+            },
+            flags:           0,
+            position:        0,
+            last_message_id: listed.map(|last| last.to_string()),
+            recipient_ids:   channel.recipients.iter().map(u64::to_string).collect(),
          })?);
+         if let Some(last) = channel.last.filter(|_| channel.cached != Cached::Unopened) {
+            let acked = if channel.unread { last - 1 } else { last };
+            rows.push(Row::new(
+               Table::ReadStates,
+               cache::key(*id),
+               &cache::ReadState {
+                  ack_message_id:  Some(acked.to_string()),
+                  last_message_id: Some(last.to_string()),
+                  mention_count:   channel.mentions,
+                  badge_count:     0,
+                  flags:           0,
+               },
+            )?);
+         }
       }
+      rows.extend(self.state_rows()?);
       Ok(rows)
+   }
+
+   /// The rows of the account's mutes, friends and settings.
+   fn state_rows(&self) -> serde_json::Result<Vec<Row>> {
+      let mut rows = Vec::new();
+      for (id, server) in &self.servers {
+         let overrides = server
+            .channels
+            .iter()
+            .filter(|id| self.channel(**id).is_some_and(|known| known.muted))
+            .map(|channel| {
+               cache::ChannelOverride {
+                  channel_id:  channel.to_string(),
+                  muted:       true,
+                  mute_config: None,
+               }
+            })
+            .collect::<Vec<_>>();
+         if server.muted || !overrides.is_empty() {
+            rows.push(Row::new(
+               Table::GuildSettings,
+               cache::key(*id),
+               &cache::GuildSettings {
+                  guild_id:          Some(id.to_string()),
+                  muted:             server.muted,
+                  mute_config:       None,
+                  channel_overrides: overrides,
+               },
+            )?);
+         }
+      }
+      for friend in &self.online {
+         rows.push(Row::new(
+            Table::Relationships,
+            cache::key(*friend),
+            &cache::Relationship {
+               id:   friend.to_string(),
+               kind: 1,
+            },
+         )?);
+      }
+      if !self.folders.is_empty() {
+         #[derive(Serialize)]
+         struct Folder {
+            id: u64,
+         }
+         #[derive(Serialize)]
+         struct Settings {
+            guild_folders: Vec<Folder>,
+         }
+         rows.push(Row::new(
+            Table::Settings,
+            "settings.v2".to_owned(),
+            &Settings {
+               guild_folders: self.folders.iter().map(|&id| Folder { id }).collect(),
+            },
+         )?);
+      }
+      rows.push(Row(
+         Table::Settings,
+         cache::PRELOADED.to_owned(),
+         self.preloaded(),
+      ));
+      Ok(rows)
+   }
+
+   /// The account's `PreloadedUserSettings`: `status.show_current_game` and
+   /// `localization.locale`.
+   fn preloaded(&self) -> Vec<u8> {
+      let locale = if self.language.is_empty() {
+         "en-US"
+      } else {
+         &self.language
+      };
+      let shown = field(3, &[1 << 3, u8::from(!self.hidden)]);
+      let previews_off = field(10, &[1 << 3, u8::from(self.go_live.previews_off)]);
+      [
+         field(5, &previews_off),
+         field(11, &shown),
+         field(12, &field(1, &field(1, locale.as_bytes()))),
+      ]
+      .concat()
    }
 
    /// Writes what the account sees into the cache at `database`, for the
@@ -622,6 +604,28 @@ impl Discord {
       if let Some(server) = server.and_then(|server| self.server(server)) {
          server.channels.push(id);
       }
+      id
+   }
+
+   /// A 1-on-1 DM with `user`.
+   pub fn add_dm_with(&mut self, user: u64) -> u64 {
+      let id = self.next();
+      self.channels.push((id, Channel {
+         kind: 1,
+         recipients: vec![user],
+         ..Channel::default()
+      }));
+      id
+   }
+
+   /// A group DM containing `users`.
+   pub fn add_group_dm(&mut self, users: &[u64]) -> u64 {
+      let id = self.next();
+      self.channels.push((id, Channel {
+         kind: 3,
+         recipients: users.to_vec(),
+         ..Channel::default()
+      }));
       id
    }
 
@@ -661,12 +665,27 @@ impl Discord {
       }
    }
 
+   pub fn unopen_channel(&mut self, id: u64) {
+      if let Some(channel) = self.channel_mut(id) {
+         channel.cached = Cached::Unopened;
+      }
+   }
+
+   pub fn stale_channel(&mut self, id: u64) {
+      if let Some(channel) = self.channel_mut(id) {
+         channel.cached = Cached::Stale;
+      }
+   }
+
    /// A new message in channel `id` that mentions the account `mentions`
    /// times.
    pub fn post(&mut self, id: u64, mentions: u32) {
+      let message = self.last_said.max(FIRST_SAID - 1) + 1;
+      self.last_said = message;
       if let Some(channel) = self.channel_mut(id) {
          channel.unread = true;
          channel.mentions += mentions;
+         channel.last = Some(message);
       }
    }
 
@@ -703,118 +722,27 @@ impl Discord {
          .sum()
    }
 
-   fn unread(&self) -> Vec<Unread> {
-      self
-         .channels
-         .iter()
-         .filter(|(_, channel)| channel.unread && !channel.muted)
-         .filter_map(|(id, channel)| {
-            let server = self
-               .servers
-               .iter()
-               .find(|(_, server)| server.channels.contains(id));
-            if server.is_some_and(|(_, server)| server.muted) {
-               return None;
-            }
-            Some(Unread {
-               channel_id: id.to_string(),
-               guild_id:   server.map(|(id, _)| id.to_string()),
-               mentions:   channel.mentions,
-            })
-         })
-         .collect()
-   }
-
-   fn ack(&mut self, servers: &[String]) {
+   /// Marks `servers` read, as their menus' Mark As Read does.
+   pub fn ack(&mut self, servers: &[u64]) {
       let channels = self
          .servers
          .iter()
-         .filter(|(id, _)| servers.contains(&id.to_string()))
+         .filter(|(id, _)| servers.contains(id))
          .flat_map(|(_, server)| server.channels.clone())
          .collect::<Vec<u64>>();
       for id in channels {
          if let Some(channel) = self.channel_mut(id) {
             channel.unread = false;
             channel.mentions = 0;
+            // Acking a channel gives it a read state.
+            if channel.cached == Cached::Unopened {
+               channel.cached = Cached::Current;
+            }
          }
       }
    }
-
-   /// The `ok` value of `request`, or `None` for one this Discord does not
-   /// play.
-   pub fn command(&mut self, request: &str) -> Option<String> {
-      let reply = match serde_json::from_str::<Command>(request).ok()? {
-         Command::ListGuilds => {
-            let guilds = self
-               .servers
-               .iter()
-               .map(|(id, server)| {
-                  Guild {
-                     id:       id.to_string(),
-                     name:     Cow::Borrowed(&server.name),
-                     unread:   self.server_unread(*id),
-                     mentions: self.server_mentions(*id),
-                  }
-               })
-               .collect::<Vec<Guild<'_>>>();
-            serde_json::to_string(&guilds)
-         },
-         Command::ListUnreadChannels => serde_json::to_string(&self.unread()),
-         Command::GuildMuteSettings { guild_id } => {
-            let muted = self
-               .servers
-               .iter()
-               .any(|(id, server)| id.to_string() == guild_id && server.muted);
-            serde_json::to_string(&MuteSettings {
-               state: MuteState {
-                  muted,
-                  expired: false,
-               },
-            })
-         },
-         Command::AckGuilds { guild_ids } => {
-            self.ack(&guild_ids);
-            return Some("null".to_owned());
-         },
-         Command::GetLocale => {
-            let locale = if self.language.is_empty() {
-               "en-US"
-            } else {
-               &self.language
-            };
-            serde_json::to_string(&Locale {
-               locale: locale.to_owned(),
-            })
-         },
-         Command::GetSettings => {
-            serde_json::to_string(&Settings {
-               show_current_game: !self.hidden,
-            })
-         },
-         Command::SetSetting {
-            key: SettingKey::ShowCurrentGame,
-            value,
-         } => {
-            self.hidden = !value;
-            return Some("null".to_owned());
-         },
-         Command::ListRelationships {
-            filter: RelationshipFilter::Online,
-         } => {
-            let friends = self
-               .online
-               .iter()
-               .map(|user| {
-                  Relationship {
-                     user_id: user.to_string(),
-                     name:    format!("user {user}"),
-                     status:  "online".to_owned(),
-                  }
-               })
-               .collect::<Vec<Relationship>>();
-            serde_json::to_string(&friends)
-         },
-      };
-      reply.ok()
-   }
 }
+
+/// Message ids count up from here, clear of [`FIRST`]'s: the snowflake of 2026's first
+/// millisecond, since the arm64 clients draw decorations only on ids past 32 bits.
+const FIRST_SAID: u64 = 347_155_200_000 << 22;

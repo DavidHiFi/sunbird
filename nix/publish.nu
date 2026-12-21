@@ -58,6 +58,16 @@ def deploy [] {
    send post dispatches {event_type: deploy-site} | ignore
 }
 
+# morphe-patches bundles stable's loader into its own release, so it releases again once
+# deploy-site.yml serves the new one. The token reaches it through circus's effect_repositories.
+def morphe [] {
+   (
+      http post --content-type application/json --headers (headers)
+         https://api.github.com/repos/sunbird-tools/morphe-patches/dispatches {event_type: loader}
+   )
+   | ignore
+}
+
 def main [] {
    error make {msg: "usage: publish.nu tag | release | prerelease"}
 }
@@ -99,6 +109,7 @@ def "main release" [--version: string, --site: path] {
       upload $release $asset
    }
    deploy
+   morphe
 }
 
 # Moves the rolling prerelease-build release to this push. The Windows launcher updates itself

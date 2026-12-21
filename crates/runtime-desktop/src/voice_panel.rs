@@ -312,12 +312,13 @@ unsafe extern "C" fn element_id_detour(
       .get()
       .expect("the detour only runs once ELEMENT_ID is set");
    let inside = INSIDE.with_borrow(Option::is_some);
+   let in_panel = crate::user_panel::inside();
    let account = crate::panel_fit::account_row();
    // SAFETY: the caller's `ElementId`, read before `Div::id` takes it.
    let bytes = (!id.is_null()).then(|| unsafe { element_bytes(id) }).flatten();
    let fit = bytes.and_then(|bytes| crate::panel_fit::fit_for(bytes, account));
    let name = bytes
-      .filter(|_| inside || account)
+      .filter(|_| inside || account || in_panel)
       .and_then(|bytes| std::str::from_utf8(bytes).ok())
       .map(str::to_owned);
    // SAFETY: forwards `Div::id`'s own arguments.
@@ -332,6 +333,9 @@ unsafe extern "C" fn element_id_detour(
       if account && name.ends_with(CHEVRON) {
          // SAFETY: `out` holds the div `Div::id` just returned.
          hide(unsafe { &mut *out });
+      }
+      if in_panel {
+         crate::user_panel::note_panel_div(name.as_bytes(), out);
       }
       note(name.as_bytes(), out);
    }
@@ -419,7 +423,7 @@ fn apply(settings: &Settings, noted: &[(Part, Styled)]) {
       // SAFETY: the render that named these divs just returned them into the
       // panel it draws on this thread, and nothing touches them until it does.
       unsafe {
-         gpui::restyle(
+         gpui::restyle_hover(
             styled,
             |style| {
                ring(style);

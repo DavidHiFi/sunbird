@@ -5,11 +5,14 @@ use std::cell::{
 
 use exports::sunbird::plugin::ui_handler;
 use sunbird::plugin::{
-   discord_write::command,
-   json::Value,
+   discord_write::mark_read,
    log::{
       Level,
       write,
+   },
+   stores::{
+      self,
+      sql,
    },
    ui::{
       Button,
@@ -40,20 +43,23 @@ struct Options {
       default = ""
    )]
    blacklisted_guild_ids: String,
+   #[setting(
+      key = "textOnly",
+      title = "Text-only button",
+      description = "Show the button as plain text, with no background",
+      default = false
+   )]
+   text_only:             bool,
 }
 
-#[derive(sunbird_sdk::ToJson)]
-struct Args {
-   guild_ids: Vec<String>,
-}
-
-#[derive(sunbird_sdk::ToJson)]
-struct GuildArg {
-   guild_id: String,
+/// Holds the mount too, since dropping it removes the button.
+struct ListButton {
+   node:     Node,
+   _mounted: Mounted,
 }
 
 thread_local! {
-   static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static BUTTON: RefCell<Option<ListButton>> = const { RefCell::new(None) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -63,11 +69,11 @@ const BELL_SVG: &str = concat!(
    r#"<path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>"#,
 );
 
-fn look() -> Component {
+fn look(text_only: bool) -> Component {
    Component::Button(Button {
       label:    String::new(),
       icon:     Some(Icon::Svg(BELL_SVG.to_owned())),
-      style:    ButtonStyle::Secondary,
+      style:    if text_only { ButtonStyle::Ghost } else { ButtonStyle::Secondary },
       active:   false,
       disabled: false,
    })
@@ -78,76 +84,69 @@ fn plural(count: usize, word: &str) -> String {
    format!("{count} {word}{ending}")
 }
 
-async fn is_muted(guild_id: &str) -> Result<bool, String> {
-   let args = GuildArg {
-      guild_id: guild_id.to_owned(),
+/// The server, or `None` for a DM, of each channel with messages past its
+/// read state or a mention in it. A channel's cached row can lag its read
+/// state's `last_message_id`, and a channel never opened has no read state, so
+/// it counts from when the account joined its server (a snowflake from
+/// `joined_at_ms`).
+const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c LEFT \
+                      JOIN read_states r ON r.k = substr(c.k, -20) LEFT JOIN guilds g ON g.k = \
+                      substr(c.k, 1, 20) WHERE max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(r.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER)), coalesce(CAST(json_extract(CAST(r.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(c.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER))) > \
+                      coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS \
+                      INTEGER), (coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) - \
+                      1420070400000) * 4194304) OR json_extract(CAST(r.v AS TEXT), \
+                      '$.mention_count') > 0";
+
+/// Servers muted until a time still to come, or for good.
+const MUTED: &str = "SELECT k FROM user_guild_settings WHERE json_extract(CAST(v AS TEXT), \
+                     '$.muted') = 1 AND coalesce(json_extract(CAST(v AS TEXT), \
+                     '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
+
+fn id(cell: &stores::Cell) -> Option<u64> {
+   match cell {
+      stores::Cell::Text(text) => text.parse().ok(),
+      stores::Cell::Integer(id) => u64::try_from(*id).ok(),
+      _ => None,
    }
-   .to_json();
-   let raw = command("guild_mute_settings".to_owned(), args).await?;
-   let state = Value::parse(&raw)
-      .ok_or("mute settings are not JSON")?
-      .get("state");
-   let flag = |name: &str| {
-      state
-         .as_ref()
-         .and_then(|state| state.get(name))
-         .and_then(|value| value.boolean())
-   };
-   Ok(flag("muted") == Some(true) && flag("expired") != Some(true))
+}
+
+async fn ids(query: &str) -> Result<Vec<Option<u64>>, String> {
+   let rows = sql(query.to_owned(), Vec::new()).await?;
+   Ok(rows
+      .rows
+      .iter()
+      .map(|row| row.first().and_then(id))
+      .collect())
 }
 
 async fn read_all() -> Result<(), String> {
-   // `list_unread_channels` leaves out muted channels and servers, pinged or
-   // not, so it cannot say which servers to mark.
-   let raw = command("list_guilds".to_owned(), "{}".to_owned()).await?;
-   let servers = Value::parse(&raw)
-      .ok_or("servers are not JSON")?
-      .items()
-      .into_iter()
-      .filter(|server| {
-         let unread = server.get("unread").and_then(|unread| unread.boolean()) == Some(true);
-         unread
-            || server
-               .get("mentions")
-               .and_then(|mentions| mentions.unsigned())
-               .is_some_and(|mentions| mentions > 0)
-      })
-      .filter_map(|server| server.get("id")?.text())
-      .collect::<Vec<String>>();
-
-   let raw = command("list_unread_channels".to_owned(), "{}".to_owned()).await?;
-   let dms = Value::parse(&raw)
-      .ok_or("unread channels are not JSON")?
-      .items()
-      .iter()
-      .filter(|entry| {
-         entry
-            .get("guild_id")
-            .and_then(|id| id.text())
-            .is_none_or(|id| id.is_empty())
-      })
-      .count();
+   let unread = ids(UNREAD).await?;
+   let dms = unread.iter().filter(|server| server.is_none()).count();
+   let mut servers = unread.into_iter().flatten().collect::<Vec<u64>>();
+   servers.sort_unstable();
+   servers.dedup();
 
    let options = Options::load();
    let blacklist = options
       .blacklisted_guild_ids
       .split(',')
-      .map(str::trim)
-      .filter(|id| !id.is_empty())
+      .filter_map(|id| id.trim().parse::<u64>().ok())
       .collect::<Vec<_>>();
-   let candidates = servers
+   let muted_servers = if options.include_muted {
+      Vec::new()
+   } else {
+      ids(MUTED).await?.into_iter().flatten().collect()
+   };
+   let blacklisted = servers.iter().filter(|id| blacklist.contains(id)).count();
+   let eligible = servers
       .iter()
-      .filter(|id| !blacklist.contains(&id.as_str()))
-      .cloned()
+      .copied()
+      .filter(|id| !blacklist.contains(id) && !muted_servers.contains(id))
       .collect::<Vec<_>>();
-   let blacklisted = servers.len() - candidates.len();
-
-   let mut eligible = Vec::with_capacity(candidates.len());
-   for guild_id in candidates {
-      if options.include_muted || !is_muted(&guild_id).await? {
-         eligible.push(guild_id);
-      }
-   }
    let muted = servers.len() - blacklisted - eligible.len();
 
    let skipped = [(blacklisted, "blacklisted"), (muted, "muted")]
@@ -172,14 +171,7 @@ async fn read_all() -> Result<(), String> {
    }
 
    let count = eligible.len();
-   command(
-      "ack_guilds".to_owned(),
-      Args {
-         guild_ids: eligible,
-      }
-      .to_json(),
-   )
-   .await?;
+   mark_read(eligible).await?;
    let suffix = if skipped.is_empty() {
       String::new()
    } else {
@@ -196,17 +188,22 @@ struct ReadAll;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write],
+   grants: [discord_write, gateway],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.1.3",
+   version: "1.3.0",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {
    async fn init() -> Result<(), String> {
-      let node = Node::create(0, &look())?;
+      let node = Node::create(0, &look(Options::load().text_only))?;
       match mount(Slot::ServerList.name(), &node) {
-         Ok(mounted) => BUTTON.set(Some(mounted)),
+         Ok(mounted) => {
+            BUTTON.set(Some(ListButton {
+               node,
+               _mounted: mounted,
+            }));
+         },
          Err(err) => {
             write(
                Level::Info,
@@ -215,6 +212,19 @@ impl Plugin for ReadAll {
          },
       }
       Ok(())
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if !matches!(key, OptionsKey::TextOnly) {
+         return;
+      }
+      BUTTON.with_borrow(|button| {
+         if let Some(button) = button
+            && let Err(err) = button.node.update(&look(options.text_only))
+         {
+            write(Level::Warn, &format!("read-all: button style: {}", err.name()));
+         }
+      });
    }
 
    async fn ui_event(_tag: u32, event: ui_handler::Event, _place: sunbird::plugin::types::Place) {

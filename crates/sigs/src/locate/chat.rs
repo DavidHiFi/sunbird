@@ -32,6 +32,7 @@ pub struct PaneCommands {
 /// `MessageCommand` numbers, as `chat/message_command.rs` matches them.
 const REPLY: u64 = 0;
 const EDIT: u64 = 1;
+const DELETE: u64 = 12;
 
 /// `chat/message_command.rs` runs a command on the pane.
 ///
@@ -46,6 +47,83 @@ const EDIT: u64 = 1;
 /// handler:  ..; lea rax, [vtable]; ..; call update_entity
 /// ```
 pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
+   let (runner, shim) = command_runner(ix)?;
+   let both = |via: usize| {
+      Ok::<_, String>((
+         command_callback(ix, via, REPLY, b"reply")?,
+         command_callback(ix, via, EDIT, b"edit")?,
+      ))
+   };
+   // 101557 inlines the shim, so each callback calls the runner itself.
+   let (reply, edit) = both(shim.start).or_else(|err| both(runner.start).map_err(|_| err))?;
+   let pane_type = pane_type(ix, &edit)?;
+   if pane_type != self::pane_type(ix, &reply)? {
+      return Err("reply and edit check different pane types".to_owned());
+   }
+   let (reply, edit) = (handler(ix, &reply)?, handler(ix, &edit)?);
+   // The numbers are the enum's order, so the menu's own items confirm them.
+   for (id, handler) in [(&b"reply"[..], reply), (b"edit", edit)] {
+      if !menu_item_runs(ix, id, handler) {
+         return Err(format!(
+            "the menu's {:?} item does not run {handler:#x}",
+            String::from_utf8_lossy(id)
+         ));
+      }
+   }
+   Ok(PaneCommands {
+      reply,
+      edit,
+      pane_type,
+   })
+}
+
+/// Where every message command runs, with the number Delete has there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeleteCommand {
+   /// `run(pane, command: u8, message id, skip: bool, window, app)`, where
+   /// `skip` is Shift held, which deletes without the confirmation.
+   pub run:     usize,
+   pub command: u8,
+}
+
+/// Locates [`DeleteCommand`], once the menu's own Delete confirms its number
+/// and its path hands the runner a `skip`.
+pub fn delete_command(ix: &Index<'_>) -> Found<DeleteCommand> {
+   /// Steps before the call that set its arguments.
+   const ARGS: usize = 12;
+   let (runner, shim) = command_runner(ix)?;
+   let find = |via: usize| command_callback(ix, via, DELETE, b"delete");
+   let (via, callback) = match find(shim.start) {
+      Ok(callback) => (shim, callback),
+      Err(err) => {
+         let callback = find(runner.start).map_err(|_| err)?;
+         (callback, callback)
+      },
+   };
+   if !menu_item_runs(ix, b"delete", handler(ix, &callback)?) {
+      return Err("the menu's delete item does not run the delete command".to_owned());
+   }
+   let skip = ix.isa.arg(3).ok_or("no fourth argument register")?;
+   let steps = via.flat_steps();
+   let call = steps
+      .iter()
+      .position(|step| via.callee(step) == Some(runner.start))
+      .ok_or("the delete command does not reach its runner")?;
+   if !steps[call.saturating_sub(ARGS)..call]
+      .iter()
+      .any(|step| step.writes & (1 << skip) != 0)
+   {
+      return Err("the delete command hands its runner no skip".to_owned());
+   }
+   Ok(DeleteCommand {
+      run:     runner.start,
+      command: DELETE.to_le_bytes()[0],
+   })
+}
+
+/// The function running every message command, and its busiest caller, the
+/// shim menu items go through.
+fn command_runner<'ix>(ix: &'ix Index<'_>) -> Found<(Func<'ix>, Func<'ix>)> {
    let mut runner = ix
       .source("message_command.rs")
       .iter()
@@ -67,37 +145,32 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
       .max_by_key(|func| func.flat_callers().iter().count())
       .copied()
       .ok_or("message command runner has no callers")?;
-   let callbacks = shim.flat_callers();
-   let callback = |command| {
-      let found = callbacks
-         .iter()
-         .filter(|func| passes(ix, func, shim.start, command))
-         .collect::<Vec<_>>();
-      match found.as_slice() {
-         [func] => Ok(**func),
-         funcs => Err(format!("message command {command} callbacks: {funcs:?}")),
-      }
-   };
-   let (reply, edit) = (callback(REPLY)?, callback(EDIT)?);
-   let pane_type = pane_type(ix, &edit)?;
-   if pane_type != self::pane_type(ix, &reply)? {
-      return Err("reply and edit check different pane types".to_owned());
+   Ok((*runner, shim))
+}
+
+/// The update callback running `command` through `via`.
+fn command_callback<'ix>(
+   ix: &'ix Index<'_>,
+   via: usize,
+   command: u64,
+   id: &[u8],
+) -> Found<Func<'ix>> {
+   let mut found = ix
+      .func(via)?
+      .flat_callers()
+      .iter()
+      .filter(|func| passes(ix, func, via, command))
+      .copied()
+      .collect::<Vec<_>>();
+   // 101557 also runs reply from a second closure, so the menu's item picks
+   // between them.
+   if found.len() > 1 {
+      found.retain(|func| handler(ix, func).is_ok_and(|run| menu_item_runs(ix, id, run)));
    }
-   let (reply, edit) = (handler(ix, &reply)?, handler(ix, &edit)?);
-   // The numbers are the enum's order, so the menu's own items confirm them.
-   for (id, handler) in [(&b"reply"[..], reply), (b"edit", edit)] {
-      if !menu_item_runs(ix, id, handler) {
-         return Err(format!(
-            "the menu's {:?} item does not run {handler:#x}",
-            String::from_utf8_lossy(id)
-         ));
-      }
+   match found.as_slice() {
+      [func] => Ok(*func),
+      funcs => Err(format!("message command {command} callbacks: {funcs:?}")),
    }
-   Ok(PaneCommands {
-      reply,
-      edit,
-      pane_type,
-   })
 }
 
 /// Whether some menu builds its item with id `id` around a click handler that
@@ -262,7 +335,16 @@ fn action_id(ix: &Index<'_>, func: usize, number: usize) -> Option<Vec<u8>> {
       }
       case = Some(target);
    }
-   let block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
+   let mut block = crate::index::op::decode(ix.image, ix.isa, case?, func.end);
+   // macOS x86-64 2.0.101557 jumps from each case to a shared `pop rbp; ret`.
+   if let Some(jump) = block.iter().take(8).position(|step| matches!(step.op, Op::Jump(_)))
+      && !block[..jump].iter().any(|step| step.op == Op::Ret)
+      && let Op::Jump(tail) = block[jump].op
+      && (func.start..func.end).contains(&tail)
+   {
+      block.truncate(jump);
+      block.extend(crate::index::op::decode(ix.image, ix.isa, tail, func.end));
+   }
    let ret = block.iter().take(8).position(|step| step.op == Op::Ret)?;
    let regs = crate::locate::regs_of(ix, &block[..=ret]);
    // A `&str` comes back in the first two return registers.

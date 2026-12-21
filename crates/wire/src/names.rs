@@ -15,10 +15,12 @@ pub enum Method {
    TimingSet,
    AppStateSetTheme,
    KeyboardDismiss,
+   HapticsPerform,
+   UpdatesRestart,
 }
 
 impl Method {
-   pub const ALL: [Self; 10] = [
+   pub const ALL: [Self; 12] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -29,6 +31,8 @@ impl Method {
       Self::TimingSet,
       Self::AppStateSetTheme,
       Self::KeyboardDismiss,
+      Self::HapticsPerform,
+      Self::UpdatesRestart,
    ];
 
    #[must_use]
@@ -44,6 +48,8 @@ impl Method {
          Self::TimingSet => "Timing.set",
          Self::AppStateSetTheme => "AppState.setTheme",
          Self::KeyboardDismiss => "Keyboard.dismiss",
+         Self::HapticsPerform => "Haptics.perform",
+         Self::UpdatesRestart => "Updates.restart",
       }
    }
 
@@ -62,10 +68,18 @@ pub enum Event {
    Read,
    Timer,
    Ws,
+   Appearance,
 }
 
 impl Event {
-   pub const ALL: [Self; 5] = [Self::Http, Self::Picked, Self::Read, Self::Timer, Self::Ws];
+   pub const ALL: [Self; 6] = [
+      Self::Http,
+      Self::Picked,
+      Self::Read,
+      Self::Timer,
+      Self::Ws,
+      Self::Appearance,
+   ];
 
    #[must_use]
    pub const fn name(self) -> &'static str {
@@ -75,6 +89,7 @@ impl Event {
          Self::Read => "@read",
          Self::Timer => "@timer",
          Self::Ws => "@ws",
+         Self::Appearance => "@appearance",
       }
    }
 }
@@ -90,6 +105,7 @@ pub enum Field {
    Status,
    Text,
    Kind,
+   Type,
    Max,
    Extensions,
    Files,
@@ -104,10 +120,14 @@ pub enum Field {
    TextMuted,
    Ripple,
    Danger,
+   Background,
+   WindowBackground,
+   LightBarIcons,
+   StatusBarLight,
 }
 
 impl Field {
-   pub const ALL: [Self; 22] = [
+   pub const ALL: [Self; 27] = [
       Self::Id,
       Self::Error,
       Self::Method,
@@ -116,6 +136,7 @@ impl Field {
       Self::Status,
       Self::Text,
       Self::Kind,
+      Self::Type,
       Self::Max,
       Self::Extensions,
       Self::Files,
@@ -130,6 +151,10 @@ impl Field {
       Self::TextMuted,
       Self::Ripple,
       Self::Danger,
+      Self::Background,
+      Self::WindowBackground,
+      Self::LightBarIcons,
+      Self::StatusBarLight,
    ];
 
    #[must_use]
@@ -143,6 +168,7 @@ impl Field {
          Self::Status => "status",
          Self::Text => "text",
          Self::Kind => "kind",
+         Self::Type => "type",
          Self::Max => "max",
          Self::Extensions => "extensions",
          Self::Files => "files",
@@ -157,6 +183,10 @@ impl Field {
          Self::TextMuted => "textMuted",
          Self::Ripple => "ripple",
          Self::Danger => "danger",
+         Self::Background => "background",
+         Self::WindowBackground => "windowBackground",
+         Self::LightBarIcons => "lightBarIcons",
+         Self::StatusBarLight => "statusBarLight",
       }
    }
 }

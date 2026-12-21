@@ -78,6 +78,7 @@ pub fn sapi_rate(rate: f32) -> i32 {
 }
 
 /// Words per minute for a speed multiplier, for espeak and `say`.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 #[must_use]
 pub fn words_per_minute(rate: f32) -> u32 {
    if !rate.is_finite() || rate <= 0.0 {
