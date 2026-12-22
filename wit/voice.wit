@@ -88,6 +88,12 @@ interface voice {
    set-self-mute: async func(muted: bool) -> result<_, voice-error>;
    set-self-deaf: async func(deafened: bool) -> result<_, voice-error>;
    camera-off: async func() -> result<_, voice-error>;
+   /// Makes the client send the account's voice state to Discord again, unchanged, for when
+   /// Discord shows it muted or deafened when it is not (or the other way round). The client
+   /// flips mute (or deafen, when already muted) for a moment and back; the voice state updates
+   /// that flip sends leave with the real state, so others never see it, though the mute sounds
+   /// may play. `failed` while deafened, since that flip would open the microphone.
+   resend-state: async func() -> result<_, voice-error>;
 
    /// Calls `voice-handler.on-levels` with `tag` up to `fps` times a second (1 to 30) with
    /// everyone's levels in the account's channel, and stream audio levels when `streams` is set.

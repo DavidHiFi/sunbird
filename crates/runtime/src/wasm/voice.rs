@@ -852,6 +852,69 @@ fn command(engine: &impl Engine, name: &str, args: Json) -> Result<(), Fault> {
    engine.call(name, args).map(drop)
 }
 
+/// How long `resend-state` keeps a flag flipped before putting it back.
+const RESEND_PAUSE: Duration = Duration::from_millis(150);
+/// How many voice state updates the gateway rewrites to the real state for one resend: the flip
+/// and the flip back.
+const RESEND_FRAMES: u8 = 2;
+/// How long the gateway keeps rewriting them, in case the client sends fewer.
+const RESEND_WINDOW: Duration = Duration::from_secs(2);
+
+/// The flag `resend-state` flips for a moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flip {
+   Mute,
+   Deaf,
+}
+
+/// Which flag to flip so the client sends the voice state again: mute when unmuted, deafen when
+/// muted. Deafened refuses, as the way back would unmute the microphone.
+const fn resend_plan(state: &State) -> Result<Flip, Fault> {
+   if state.self_deaf {
+      Err(Fault::Failed)
+   } else if state.self_mute {
+      Ok(Flip::Deaf)
+   } else {
+      Ok(Flip::Mute)
+   }
+}
+
+/// Runs `resend-state`. `hold` asks the gateway to send the real state in place of the flip
+/// (channel, mute, deafen), `release` drops that when the flip never went through.
+fn resend(
+   engine: &impl Engine,
+   pause: Duration,
+   hold: impl FnOnce(u64, bool, bool),
+   release: impl FnOnce(),
+) -> Result<(), Fault> {
+   let state = current(engine)?;
+   let flip = resend_plan(&state)?;
+   let channel = state.channel.ok_or(Fault::NotConnected)?;
+   hold(channel, state.self_mute, state.self_deaf);
+   let done = flip_and_back(engine, flip, pause, state.self_mute);
+   if done.is_err() {
+      release();
+   }
+   done
+}
+
+/// Flips `flip` on, waits `pause`, flips it off, then puts mute back to `muted` if the client
+/// changed it on the way.
+fn flip_and_back(engine: &impl Engine, flip: Flip, pause: Duration, muted: bool) -> Result<(), Fault> {
+   let key = match flip {
+      Flip::Mute => "mute",
+      Flip::Deaf => "deaf",
+   };
+   command(engine, "set_self_mute_deaf", json!({ key: true }))?;
+   std::thread::sleep(pause);
+   let back = || command(engine, "set_self_mute_deaf", json!({ key: false }));
+   back().or_else(|_| back())?;
+   if current(engine)?.self_mute != muted {
+      command(engine, "set_self_mute_deaf", json!({ "mute": muted }))?;
+   }
+   Ok(())
+}
+
 impl voice::Host for Guest {
    fn watch_levels(
       &mut self,
@@ -1035,6 +1098,20 @@ impl<T: Send> voice::HostWithStore<T> for HasSelf<Guest> {
       })
       .await
    }
+
+   async fn resend_state(accessor: &Accessor<T, Self>) -> Result<(), voice::VoiceError> {
+      engine(owner(accessor), |engine, _| {
+         resend(
+            engine,
+            RESEND_PAUSE,
+            |channel, mute, deaf| {
+               crate::gateway::hold_voice_flags(channel, mute, deaf, RESEND_FRAMES, RESEND_WINDOW);
+            },
+            crate::gateway::release_voice_flags,
+         )
+      })
+      .await
+   }
 }
 
 /// `join_voice`'s arguments.
@@ -1088,6 +1165,7 @@ mod tests {
       parse_participants,
       parse_state,
       percent,
+      resend,
       solo,
       solo_plan,
       subtitle_user,
@@ -1532,5 +1610,120 @@ mod tests {
       let watch = LevelWatch { id };
       drop(watch);
       assert!(lock(&WATCHES).iter().all(|watch| watch.id != id));
+   }
+
+   /// A fake engine whose `set_self_mute_deaf` changes the state `voice_state` reports, like the
+   /// client's, and logs each change.
+   fn toggling(fake: &Fake, mute: bool, deaf: bool) {
+      fake.reply(
+         "voice_state",
+         json!({ "connected": true, "channel_id": ROOM.to_string(),
+            "guild_id": GUILD.to_string(), "self_mute": mute, "self_deaf": deaf }),
+      );
+      fake.reply("set_self_mute_deaf", Json::Null);
+   }
+
+   /// What a resend held, whether it let the hold go, and how it ended.
+   type Outcome = (Vec<(u64, bool, bool)>, bool, Result<(), Fault>);
+
+   fn held_and_released(fake: &Fake) -> Outcome {
+      let held = RefCell::new(Vec::new());
+      let released = RefCell::new(false);
+      let done = resend(
+         fake,
+         Duration::ZERO,
+         |channel, mute, deaf| held.borrow_mut().push((channel, mute, deaf)),
+         || *released.borrow_mut() = true,
+      );
+      (held.into_inner(), released.into_inner(), done)
+   }
+
+   #[test]
+   fn resend_flips_mute_when_unmuted_and_holds_the_real_state() {
+      let fake = Fake::default();
+      toggling(&fake, false, false);
+      let (held, released, done) = held_and_released(&fake);
+      assert_eq!(done, Ok(()));
+      assert_eq!(held, vec![(ROOM, false, false)]);
+      assert!(!released);
+      assert_eq!(
+         fake.called("set_self_mute_deaf"),
+         vec![json!({ "mute": true }), json!({ "mute": false })]
+      );
+   }
+
+   #[test]
+   fn resend_flips_deafen_when_muted_and_keeps_mute() {
+      let fake = Fake::default();
+      toggling(&fake, true, false);
+      let (held, _, done) = held_and_released(&fake);
+      assert_eq!(done, Ok(()));
+      assert_eq!(held, vec![(ROOM, true, false)]);
+      assert_eq!(
+         fake.called("set_self_mute_deaf"),
+         vec![json!({ "deaf": true }), json!({ "deaf": false })]
+      );
+   }
+
+   #[test]
+   fn resend_puts_mute_back_when_undeafening_dropped_it() {
+      struct Flaky<'a> {
+         fake:  &'a Fake,
+         reads: &'a std::cell::Cell<u32>,
+      }
+      impl Engine for Flaky<'_> {
+         fn call(&self, name: &str, args: Json) -> Result<Json, Fault> {
+            if name == "voice_state" {
+               self.reads.set(self.reads.get() + 1);
+               let muted = self.reads.get() == 1;
+               return Ok(json!({ "connected": true, "channel_id": ROOM.to_string(),
+                  "self_mute": muted }));
+            }
+            self.fake.call(name, args)
+         }
+      }
+      let fake = Fake::default();
+      toggling(&fake, true, false);
+      // The first read sees muted; after the flip the client reports unmuted.
+      let held = RefCell::new(Vec::new());
+      let reads = std::cell::Cell::new(0);
+      let done = resend(
+         &Flaky { fake: &fake, reads: &reads },
+         Duration::ZERO,
+         |channel, mute, deaf| held.borrow_mut().push((channel, mute, deaf)),
+         || {},
+      );
+      assert_eq!(done, Ok(()));
+      assert_eq!(
+         fake.called("set_self_mute_deaf"),
+         vec![json!({ "deaf": true }), json!({ "deaf": false }), json!({ "mute": true })]
+      );
+   }
+
+   #[test]
+   fn resend_refuses_while_deafened_and_out_of_a_call() {
+      let fake = Fake::default();
+      toggling(&fake, true, true);
+      let (held, _, done) = held_and_released(&fake);
+      assert_eq!(done, Err(Fault::Failed));
+      assert_eq!(held, []);
+      assert_eq!(fake.called("set_self_mute_deaf"), Vec::<Json>::new());
+
+      let fake = Fake::default();
+      fake.reply("voice_state", json!({ "connected": false }));
+      let (held, _, done) = held_and_released(&fake);
+      assert_eq!(done, Err(Fault::NotConnected));
+      assert_eq!(held, []);
+   }
+
+   #[test]
+   fn resend_releases_the_hold_when_the_flip_fails() {
+      let fake = Fake::default();
+      toggling(&fake, false, false);
+      fake.replies.borrow_mut().remove("set_self_mute_deaf");
+      let (held, released, done) = held_and_released(&fake);
+      assert_eq!(done, Err(Fault::Failed));
+      assert_eq!(held.len(), 1);
+      assert!(released);
    }
 }

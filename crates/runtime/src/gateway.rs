@@ -316,16 +316,112 @@ struct FrameOp {
    op: u32,
 }
 
+/// The voice state update opcode.
+const VOICE_STATE_OP: u32 = 4;
+
+/// A voice state resend in flight: the next few voice state updates for
+/// `channel` carry these flags, whatever the client put in them.
+#[derive(Clone, Copy, Debug)]
+struct VoiceFlags {
+   channel:   u64,
+   self_mute: bool,
+   self_deaf: bool,
+   frames:    u8,
+   until:     Instant,
+}
+
+static VOICE_FLAGS: Mutex<Option<VoiceFlags>> = Mutex::new(None);
+static VOICE_FLAGS_SET: AtomicBool = AtomicBool::new(false);
+
+/// Makes the next `frames` voice state updates for `channel` within `window`
+/// say `self_mute` and `self_deaf`, for `voice.resend-state`.
+pub(crate) fn hold_voice_flags(
+   channel: u64,
+   self_mute: bool,
+   self_deaf: bool,
+   frames: u8,
+   window: Duration,
+) {
+   *VOICE_FLAGS.lock().unwrap_or_else(PoisonError::into_inner) = Some(VoiceFlags {
+      channel,
+      self_mute,
+      self_deaf,
+      frames,
+      until: Instant::now() + window,
+   });
+   VOICE_FLAGS_SET.store(true, Ordering::Release);
+}
+
+pub(crate) fn release_voice_flags() {
+   *VOICE_FLAGS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   VOICE_FLAGS_SET.store(false, Ordering::Release);
+}
+
+/// The held flags written into voice state update `frame`, using up one of
+/// the frames they were held for, or `None` when nothing is held for it.
+fn take_voice_flags(frame: &str, now: Instant) -> Option<String> {
+   let mut held = VOICE_FLAGS.lock().unwrap_or_else(PoisonError::into_inner);
+   let flags = (*held)?;
+   if now > flags.until || flags.frames == 0 {
+      *held = None;
+      VOICE_FLAGS_SET.store(false, Ordering::Release);
+      return None;
+   }
+   let rewritten = with_voice_flags(frame, &flags)?;
+   let left = flags.frames - 1;
+   *held = (left > 0).then_some(VoiceFlags { frames: left, ..flags });
+   VOICE_FLAGS_SET.store(left > 0, Ordering::Release);
+   drop(held);
+   Some(rewritten)
+}
+
+/// `frame` with `flags`' mute and deafen, when it is a voice state update
+/// for their channel. Everything else in it stays as the client wrote it.
+fn with_voice_flags(frame: &str, flags: &VoiceFlags) -> Option<String> {
+   let mut value = serde_json::from_str::<serde_json::Value>(frame).ok()?;
+   let data = value.get_mut("d")?.as_object_mut()?;
+   let channel = match data.get("channel_id")? {
+      serde_json::Value::String(text) => text.parse::<u64>().ok()?,
+      serde_json::Value::Number(number) => number.as_u64()?,
+      _ => return None,
+   };
+   if channel != flags.channel {
+      return None;
+   }
+   data.insert("self_mute".to_owned(), flags.self_mute.into());
+   data.insert("self_deaf".to_owned(), flags.self_deaf.into());
+   serde_json::to_string(&value).ok()
+}
+
 /// Runs the JS send hooks for the frame's opcode, then the wasm ones on what
-/// they left.
+/// they left. A voice state resend in flight rewrites its frames first, so
+/// the hooks see what Discord will get.
 #[must_use]
 pub fn observe_send(frame_json: &str) -> SendAction {
-   if SEND_HOOK_COUNT.load(Ordering::Acquire) == 0 || IN_JS.get() {
+   let hooked = SEND_HOOK_COUNT.load(Ordering::Acquire) != 0 && !IN_JS.get();
+   if !hooked && !VOICE_FLAGS_SET.load(Ordering::Acquire) {
       return SendAction::Pass;
    }
    let Ok(FrameOp { op }) = serde_json::from_str::<FrameOp>(frame_json) else {
       return SendAction::Pass;
    };
+   let held = if op == VOICE_STATE_OP && VOICE_FLAGS_SET.load(Ordering::Acquire) {
+      take_voice_flags(frame_json, Instant::now())
+   } else {
+      None
+   };
+   if !hooked {
+      return held.map_or(SendAction::Pass, SendAction::Replace);
+   }
+   let frame = held.as_deref().unwrap_or(frame_json);
+   match run_send_hooks(op, frame) {
+      SendAction::Pass => held.map_or(SendAction::Pass, SendAction::Replace),
+      action => action,
+   }
+}
+
+/// The send hooks' verdict on `frame_json`, whose opcode is `op`.
+fn run_send_hooks(op: u32, frame_json: &str) -> SendAction {
    let MatchedSends { js, wasm } = matching_send_hooks(op);
    let js = if js.is_empty() {
       SendAction::Pass
@@ -931,6 +1027,54 @@ mod tests {
          SendAction::Replace(edited.to_owned())
       });
       assert_eq!(action, SendAction::Replace(edited.to_owned()));
+   }
+
+   #[test]
+   fn held_voice_flags_rewrite_only_their_channel_and_run_out() {
+      const ROOM: u64 = 444_444_444_444_444_444;
+      let frame = |channel: &str, mute: bool| {
+         format!(
+            r#"{{"op":4,"d":{{"guild_id":"5","channel_id":{channel},"self_mute":{mute},"self_deaf":false,"self_video":false}}}}"#
+         )
+      };
+      let flags = VoiceFlags {
+         channel:   ROOM,
+         self_mute: false,
+         self_deaf: false,
+         frames:    2,
+         until:     Instant::now() + Duration::from_secs(3),
+      };
+      let flipped = frame(&format!("\"{ROOM}\""), true);
+      let fixed = with_voice_flags(&flipped, &flags).unwrap();
+      let value: serde_json::Value = serde_json::from_str(&fixed).unwrap();
+      assert_eq!(value["d"]["self_mute"], false, "the flip never reaches Discord");
+      assert_eq!(value["d"]["self_deaf"], false);
+      assert_eq!(value["d"]["self_video"], false, "the rest stays");
+      assert_eq!(value["d"]["guild_id"], "5");
+      assert_eq!(value["op"], 4);
+
+      assert!(with_voice_flags(&frame("\"1\"", true), &flags).is_none(), "another channel");
+      assert!(with_voice_flags(&frame("null", true), &flags).is_none(), "leaving voice");
+      assert!(with_voice_flags("{\"op\":4}", &flags).is_none());
+
+      let now = Instant::now();
+      hold_voice_flags(ROOM, false, false, 2, Duration::from_secs(3));
+      assert!(take_voice_flags(&flipped, now).is_some());
+      assert!(VOICE_FLAGS_SET.load(Ordering::Acquire));
+      assert!(take_voice_flags(&flipped, now).is_some());
+      assert!(!VOICE_FLAGS_SET.load(Ordering::Acquire), "two frames, then done");
+      assert!(take_voice_flags(&flipped, now).is_none());
+
+      hold_voice_flags(ROOM, false, false, 2, Duration::from_millis(10));
+      assert!(
+         take_voice_flags(&flipped, now + Duration::from_secs(1)).is_none(),
+         "a late frame is left alone"
+      );
+      assert!(!VOICE_FLAGS_SET.load(Ordering::Acquire));
+
+      hold_voice_flags(ROOM, true, false, 2, Duration::from_secs(3));
+      release_voice_flags();
+      assert!(take_voice_flags(&flipped, now).is_none());
    }
 
    #[test]
