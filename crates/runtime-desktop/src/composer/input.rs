@@ -24,10 +24,14 @@ use std::{
 };
 
 use phoenix_runtime::{
+   ComposerText,
    Platform,
    UiRefusal,
 };
-use phoenix_sigs::locate::gpui::composer_input::ComposerInput;
+use phoenix_sigs::locate::gpui::composer_input::{
+   self,
+   ComposerInput,
+};
 
 use crate::{
    Desktop,
@@ -42,6 +46,12 @@ thread_local! {
 }
 
 static INPUT: OnceLock<ComposerInput> = OnceLock::new();
+/// Where the editor's state keeps its text and selection.
+static TEXT: OnceLock<composer_input::ComposerText> = OnceLock::new();
+/// The text and selection of the message box drawn last, with its channel.
+static SEEN: Mutex<Option<(u64, ComposerText)>> = Mutex::new(None);
+/// Longer text than this is not read: Discord's limit is 4,000 characters.
+const MAX_TEXT: usize = 1 << 20;
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 static PENDING: Mutex<Vec<Edit>> = Mutex::new(Vec::new());
 /// The channel whose message box the active window drew last, 0 before one
@@ -61,6 +71,87 @@ pub(super) fn install(ix: &located::LazyIndex<'_>) {
          let _ = INPUT.set(input);
       },
       Err(err) => log::warn!("composer insertion: {err}"),
+   }
+   match located::COMPOSER_TEXT.get(ix) {
+      Ok(text) => {
+         let _ = TEXT.set(text);
+      },
+      Err(err) => log::warn!("composer text: {err}"),
+   }
+}
+
+/// The selected channel's message box text and selection, as it last drew.
+pub fn text() -> Option<ComposerText> {
+   let drawn = drawn_channel()?;
+   SEEN.lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|(channel, _)| *channel == drawn)
+      .map(|(_, text)| text.clone())
+}
+
+/// Reads the text and selection out of a message box editor's state.
+///
+/// # Safety
+///
+/// `state` is a live, unleased `RichTextState` on GPUI's thread.
+unsafe fn read(state: *const u8, at: composer_input::ComposerText) -> Option<ComposerText> {
+   // SAFETY: as this function's; the locator found these fields read by
+   // `insert_text` on the same state.
+   let (bytes, len, start, end) = unsafe {
+      (
+         state.add(at.text).cast::<*const u8>().read_unaligned(),
+         state.add(at.text + 8).cast::<usize>().read_unaligned(),
+         state.add(at.selection).cast::<usize>().read_unaligned(),
+         state.add(at.selection + 8).cast::<usize>().read_unaligned(),
+      )
+   };
+   if len > MAX_TEXT || (len > 0 && bytes.is_null()) {
+      return None;
+   }
+   let text = if len == 0 {
+      ""
+   } else {
+      // SAFETY: the state owns `len` initialized bytes at `bytes`.
+      std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?
+   };
+   let snap = |at: usize| {
+      let mut at = at.min(text.len());
+      while !text.is_char_boundary(at) {
+         at -= 1;
+      }
+      at
+   };
+   let (start, end) = (snap(start), snap(end));
+   Some(ComposerText {
+      text:  text.to_owned(),
+      start: start.min(end),
+      end:   start.max(end),
+   })
+}
+
+/// Notes what the message box holds, and tells the plugins watching it when
+/// that changed.
+///
+/// # Safety
+///
+/// As [`read`].
+unsafe fn note(channel: u64, state: *const u8, at: composer_input::ComposerText) {
+   // SAFETY: as this function's.
+   let Some(now) = (unsafe { read(state, at) }) else {
+      return;
+   };
+   let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+   if seen
+      .as_ref()
+      .is_some_and(|(known, text)| *known == channel && *text == now)
+   {
+      return;
+   }
+   *seen = Some((channel, now.clone()));
+   drop(seen);
+   if phoenix_runtime::wasm_watches_composer() {
+      phoenix_runtime::wasm_composer_changed(&now, Some(channel));
    }
 }
 
@@ -178,13 +269,17 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() },
       LIST_DRAWN.get(),
    );
-   {
-      static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-      let id = unsafe { pane.add(input.editor).cast::<u64>().read_unaligned() };
-      let app = unsafe { ptr::with_exposed_provenance::<*mut c_void>(cx).read() };
-      let state = unsafe { crate::modal::entity_state(app, id) } as usize;
-      if LAST.swap(state, Ordering::Relaxed) != state {
-         log::info!("H-DEBUG composer state @ {state:#x} id {id:#x} pane {:#x}", pane as usize);
+   if let Some(&at) = TEXT.get() {
+      // SAFETY: the pane owns its editor `Entity`, which opens with its id,
+      // and the Context still borrows the App that maps it. Its render has
+      // returned, so the state is not leased.
+      unsafe {
+         let id = pane.add(input.editor).cast::<u64>().read_unaligned();
+         let app = ptr::with_exposed_provenance::<*mut c_void>(cx).read();
+         let state = crate::modal::entity_state(app, id);
+         if !state.is_null() && state.addr() != 1 {
+            note(channel as u64, state.cast::<u8>(), at);
+         }
       }
    }
    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);

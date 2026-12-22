@@ -127,9 +127,18 @@ unsafe fn observed(a0: *const u8, a1: *const u8, a2: *mut c_void, a3: *mut c_voi
 ///
 /// `window` is the live `&mut Window` a key is being dispatched to.
 pub unsafe fn swaps(window: *const c_void) -> bool {
-   let Some(layout) = FOCUS.get().filter(|_| ON.load(Ordering::Acquire)) else {
-      return false;
-   };
+   // SAFETY: as this function's.
+   ON.load(Ordering::Acquire) && unsafe { message_box_focused(window) } == Some(false)
+}
+
+/// Whether a message box has the focus in `window`, and if so whether its bar
+/// drew a suggestion list last.
+///
+/// # Safety
+///
+/// `window` is the live `&mut Window` a key is being dispatched to.
+pub unsafe fn message_box_focused(window: *const c_void) -> Option<bool> {
+   let layout = FOCUS.get()?;
    // SAFETY: the caller's live `Window`, whose `Option<FocusId>` sits at
    // `focused` with a zero first half for `None`.
    let id = unsafe {
@@ -140,17 +149,16 @@ pub unsafe fn swaps(window: *const c_void) -> bool {
          .read_unaligned()
    };
    if id[0] == 0 {
-      return false;
+      return None;
    }
    let entity = EDITORS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter()
-      .find_map(|&(known, entity)| (known == id).then_some(entity));
-   entity.is_some_and(|entity| {
-      MESSAGE_BOXES
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .contains(&(entity, false))
-   })
+      .find_map(|&(known, entity)| (known == id).then_some(entity))?;
+   MESSAGE_BOXES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find_map(|&(known, suggesting)| (known == entity).then_some(suggesting))
 }

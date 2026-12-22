@@ -11,6 +11,7 @@
 #[cfg(target_os = "macos")] mod macos;
 #[cfg(windows)] mod webview;
 #[cfg(windows)] pub use webview::alt_gr_down;
+#[cfg(windows)] pub use windows::clipboard_text;
 #[cfg(windows)] mod windows;
 
 use std::{
