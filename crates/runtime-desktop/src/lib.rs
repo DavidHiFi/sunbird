@@ -99,6 +99,7 @@ mod titlebar;
 mod toolbar;
 #[cfg(all(windows, x86_desktop))]
 mod typing_dots;
+mod uploads;
 mod user_link;
 mod user_panel;
 #[cfg(windows)]

@@ -91,6 +91,7 @@ use crate::{
             messages_handler::Verdict as SendVerdict,
             rewrite_handler::Verdict,
             ui_handler::Event as UiEvent,
+            upload_handler::UploadVerdict,
          },
          sunbird::plugin::{
             discord,
@@ -1183,10 +1184,28 @@ impl messages::Host for Guest {
    fn hook_sticker_picks(&mut self, tag: u32) -> wasmtime::Result<Resource<PickHook>> {
       self.hook_picks(Picker::Sticker, tag)
    }
+
+   fn hook_uploads(&mut self, tag: u32) -> wasmtime::Result<Resource<UploadHook>> {
+      let id = next_id();
+      lock(&UPLOADS).push(UploadOut {
+         id,
+         plugin: self.plugin.name.clone(),
+         session: self.session.clone(),
+         tag,
+      });
+      Ok(self.table.push(UploadHook { id })?)
+   }
 }
 
 impl messages::HostSendHook for Guest {
    fn drop(&mut self, hook: Resource<SendHook>) -> wasmtime::Result<()> {
+      self.table.delete(hook)?;
+      Ok(())
+   }
+}
+
+impl messages::HostUploadHook for Guest {
+   fn drop(&mut self, hook: Resource<UploadHook>) -> wasmtime::Result<()> {
       self.table.delete(hook)?;
       Ok(())
    }
@@ -1235,6 +1254,185 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
       }
    }
    Some(current)
+}
+
+/// One file of a message about to be sent, as the upload hooks pass it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadFile {
+   /// Its place in the client's list, none for a file a plugin adds.
+   pub file:         Option<u32>,
+   /// The name Discord shows, without folders.
+   pub filename:     String,
+   pub content_type: Option<String>,
+   /// Its size in bytes, as the client knows it.
+   pub size:         Option<u64>,
+   /// Bytes a plugin adds; a kept file sends the client's own.
+   pub bytes:        Option<Vec<u8>>,
+}
+
+impl From<upload_handler::UploadFile> for UploadFile {
+   fn from(file: upload_handler::UploadFile) -> Self {
+      Self {
+         file: file.file,
+         filename: file.filename,
+         content_type: file.content_type,
+         size: file.size,
+         bytes: file.bytes,
+      }
+   }
+}
+
+impl From<UploadFile> for upload_handler::UploadFile {
+   fn from(file: UploadFile) -> Self {
+      Self {
+         file: file.file,
+         filename: file.filename,
+         content_type: file.content_type,
+         size: file.size,
+         bytes: file.bytes,
+      }
+   }
+}
+
+/// What one upload hook did to the files.
+#[derive(Debug, PartialEq, Eq)]
+enum UploadAnswer {
+   Keep,
+   Replace(Vec<UploadFile>),
+}
+
+/// An upload hook a plugin holds; dropping it unregisters the hook.
+pub struct UploadHook {
+   id: u64,
+}
+
+impl Drop for UploadHook {
+   fn drop(&mut self) {
+      lock(&UPLOADS).retain(|upload| upload.id != self.id);
+   }
+}
+
+/// A registered upload hook.
+struct UploadOut {
+   id:      u64,
+   plugin:  String,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+static UPLOADS: Mutex<Vec<UploadOut>> = Mutex::new(Vec::new());
+
+/// Whether any wasm plugin intercepts uploads.
+#[must_use]
+pub fn intercepts_uploads() -> bool {
+   !lock(&UPLOADS).is_empty()
+}
+
+/// The most files an upload hook may leave.
+const UPLOADS_MOST: usize = 10;
+
+/// The most bytes an upload hook may add, the same as `send-multipart` sends.
+const UPLOAD_BYTES_MOST: usize = 256 << 20;
+
+/// Whether `files` can be sent in place of `originals`: a real name each, a client file
+/// that exists or bytes to add, and within the caps.
+fn sendable(files: &[UploadFile], originals: usize) -> bool {
+   let added = files
+      .iter()
+      .filter_map(|file| file.bytes.as_ref())
+      .map(Vec::len)
+      .sum::<usize>();
+   files.len() <= UPLOADS_MOST
+      && added <= UPLOAD_BYTES_MOST
+      && files.iter().all(|file| {
+         let named = !file.filename.is_empty()
+            && !file
+               .filename
+               .chars()
+               .any(|c| c.is_control() || matches!(c, '"' | '/' | '\\'));
+         let typed = file.content_type.as_deref().is_none_or(|kind| {
+            !kind.is_empty() && !kind.chars().any(|c| c.is_control() || matches!(c, '"' | ';'))
+         });
+         named
+            && typed
+            && match file.file {
+               Some(index) => usize::try_from(index).is_ok_and(|index| index < originals),
+               None => file.bytes.is_some(),
+            }
+      })
+}
+
+/// One hook to run on the files, by its plugin.
+struct WasmUpload {
+   plugin:  String,
+   session: Weak<Session>,
+   tag:     u32,
+}
+
+/// `files` after each of `hooks` in turn, where `call` runs one on what the hooks before it
+/// left, and `None` (a gone or trapped store) keeps them. `None` when none changed them.
+fn thread_upload(
+   files: Vec<UploadFile>,
+   hooks: &[WasmUpload],
+   mut call: impl FnMut(&WasmUpload, Vec<UploadFile>) -> Option<UploadAnswer>,
+) -> Option<Vec<UploadFile>> {
+   let mut current = files;
+   let mut changed = false;
+   for hook in hooks {
+      let before = current.len();
+      match call(hook, current.clone()) {
+         Some(UploadAnswer::Replace(files)) => {
+            if sendable(&files, before) {
+               changed |= files != current;
+               current = files;
+            } else {
+               log::warn!(
+                  "[{}] an upload hook left files that can't be sent, kept the ones before",
+                  hook.plugin
+               );
+            }
+         },
+         Some(UploadAnswer::Keep) | None => {},
+      }
+   }
+   changed.then_some(current)
+}
+
+/// The files of a message about to be sent, after every wasm upload hook, or `None` when
+/// none changed them. Blocks on each plugin.
+#[must_use]
+pub fn on_upload(files: Vec<UploadFile>, channel: Option<&str>) -> Option<Vec<UploadFile>> {
+   let hooks = lock(&UPLOADS)
+      .iter()
+      .map(|upload| WasmUpload {
+         plugin:  upload.plugin.clone(),
+         session: upload.session.clone(),
+         tag:     upload.tag,
+      })
+      .collect::<Vec<_>>();
+   if hooks.is_empty() {
+      return None;
+   }
+   let place = Place {
+      channel: channel.and_then(|channel| channel.parse().ok()),
+      guild:   None,
+   };
+   thread_upload(files, &hooks, |hook, files| {
+      let session = hook.session.upgrade()?;
+      let answer = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.upload.as_ref() else {
+            return Ok(UploadVerdict::Keep);
+         };
+         let files = files.into_iter().map(Into::into).collect();
+         handler.call_on_upload(accessor, hook.tag, files, place).await
+      });
+      answer.map(|answer| match answer {
+         UploadVerdict::Keep => UploadAnswer::Keep,
+         UploadVerdict::Replace(files) => {
+            UploadAnswer::Replace(files.into_iter().map(Into::into).collect())
+         },
+      })
+   })
 }
 
 pub struct GatewaySendHook {
@@ -3643,6 +3841,98 @@ mod tests {
       );
       let same = thread_send(r#"{"op":1,"d":42}"#, &hooks, |_, d| Some(FrameVerdict::Replace(d)));
       assert_eq!(same, SendAction::Pass, "an identical `d` leaves the frame as it was");
+   }
+
+   fn upload(plugin: &str) -> WasmUpload {
+      WasmUpload {
+         plugin:  plugin.to_owned(),
+         session: Weak::new(),
+         tag:     0,
+      }
+   }
+
+   fn file(index: u32, name: &str) -> UploadFile {
+      UploadFile {
+         file:         Some(index),
+         filename:     name.to_owned(),
+         content_type: None,
+         size:         None,
+         bytes:        None,
+      }
+   }
+
+   #[test]
+   fn wasm_upload_hooks_thread_the_files_in_order() {
+      let files = vec![file(0, "a.png"), file(1, "b.txt")];
+      let hooks = [upload("first"), upload("bad"), upload("last")];
+      let mut seen = Vec::new();
+      let answer = thread_upload(files, &hooks, |hook, files| {
+         seen.push((hook.plugin.clone(), files.clone()));
+         Some(match hook.plugin.as_str() {
+            "first" => UploadAnswer::Replace(vec![file(1, "renamed.txt"), file(0, "a.png")]),
+            "bad" => UploadAnswer::Replace(vec![file(9, "no.png")]),
+            _ => UploadAnswer::Keep,
+         })
+      })
+      .unwrap();
+      assert_eq!(seen.len(), 3);
+      assert_eq!(seen[0].1, vec![file(0, "a.png"), file(1, "b.txt")]);
+      assert_eq!(seen[1].1, vec![file(1, "renamed.txt"), file(0, "a.png")]);
+      assert_eq!(
+         seen[2].1, seen[1].1,
+         "a hook whose answer can't be sent changes nothing"
+      );
+      assert_eq!(answer, seen[1].1);
+   }
+
+   #[test]
+   fn an_upload_hook_can_add_files_with_bytes() {
+      let added = UploadFile {
+         file:         None,
+         filename:     "bundle.zip".to_owned(),
+         content_type: Some("application/zip".to_owned()),
+         size:         Some(2),
+         bytes:        Some(vec![1, 2]),
+      };
+      let hooks = [upload("adds")];
+      let answer = thread_upload(vec![file(0, "a.png")], &hooks, |_, files| {
+         assert_eq!(files.len(), 1);
+         Some(UploadAnswer::Replace(vec![added.clone()]))
+      });
+      assert_eq!(answer, Some(vec![added]));
+   }
+
+   #[test]
+   fn upload_answers_are_capped_and_must_name_real_files() {
+      let hooks = [upload("caps")];
+      let most = u32::try_from(UPLOADS_MOST).unwrap();
+      let too_many = (0..=most).map(|index| file(index, "a")).collect::<Vec<_>>();
+      let answer = thread_upload(vec![file(0, "a.png")], &hooks, |_, _| {
+         Some(UploadAnswer::Replace(too_many.clone()))
+      });
+      assert_eq!(answer, None, "more files than send-multipart takes are refused");
+      let bad_name = file(0, "a/b.png");
+      let answer = thread_upload(vec![file(0, "a.png")], &hooks, |_, _| {
+         Some(UploadAnswer::Replace(vec![bad_name]))
+      });
+      assert_eq!(answer, None, "a name with a folder is refused");
+      let bad_type = UploadFile {
+         content_type: Some("image/png; x".to_owned()),
+         ..file(0, "a.png")
+      };
+      let answer = thread_upload(vec![file(0, "a.png")], &hooks, |_, _| {
+         Some(UploadAnswer::Replace(vec![bad_type]))
+      });
+      assert_eq!(answer, None, "a type that breaks its header is refused");
+   }
+
+   #[test]
+   fn an_unchanged_upload_answer_is_no_change() {
+      let hooks = [upload("same")];
+      let answer = thread_upload(vec![file(0, "a.png")], &hooks, |_, files| {
+         Some(UploadAnswer::Replace(files))
+      });
+      assert_eq!(answer, None);
    }
 
    #[test]

@@ -894,6 +894,35 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             }
          },
       },
+      Handler {
+         export:  "upload-handler",
+         grant:   Some(("messages", messages)),
+         methods: &["upload"],
+         items:   quote! {
+            /// The files of a message about to be sent, as this plugin leaves them.
+            fn upload(
+               _tag: Tag,
+               _files: Vec<#handlers::upload_handler::UploadFile>,
+               _place: #imports::types::Place,
+            ) -> #handlers::upload_handler::UploadVerdict {
+               #handlers::upload_handler::UploadVerdict::Keep
+            }
+         },
+         forward: quote! {
+            impl #handlers::upload_handler::Guest for SunbirdExports {
+               fn on_upload(
+                  tag: u32,
+                  files: Vec<#handlers::upload_handler::UploadFile>,
+                  place: #imports::types::Place,
+               ) -> #handlers::upload_handler::UploadVerdict {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #handlers::upload_handler::UploadVerdict::Keep;
+                  };
+                  <#ty as Plugin>::upload(tag, files, place)
+               }
+            }
+         },
+      },
    ];
    let known = ["init", "deferred"]
       .into_iter()

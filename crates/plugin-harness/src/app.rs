@@ -1048,6 +1048,26 @@ impl App {
       phoenix_runtime::wasm_on_send(text.to_owned(), open.as_deref())
    }
 
+   /// The names of `files`, a message's files about to be sent, after the
+   /// upload hooks, or `None` when none changed them.
+   #[must_use]
+   pub fn files(&self, files: &[&str]) -> Option<Vec<String>> {
+      let open = RECORDER.discord(|discord| discord.open().map(|channel| channel.to_string()));
+      let files = files
+         .iter()
+         .enumerate()
+         .map(|(index, filename)| phoenix_runtime::wasm::imports::UploadFile {
+            file:         u32::try_from(index).ok(),
+            filename:     (*filename).to_owned(),
+            content_type: None,
+            size:         None,
+            bytes:        None,
+         })
+         .collect();
+      phoenix_runtime::wasm_on_upload(files, open.as_deref())
+         .map(|files| files.into_iter().map(|file| file.filename).collect())
+   }
+
    /// Sends `draft` the way the client does, the text past the plugin's send
    /// hook and then the request past its request hook. `None` when the
    /// plugin drops either.

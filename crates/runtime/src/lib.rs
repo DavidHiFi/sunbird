@@ -623,6 +623,22 @@ pub fn wasm_on_send(text: String, channel: Option<&str>) -> Option<String> {
    wasm::imports::on_send(text, channel)
 }
 
+/// Whether a wasm plugin wants to see the files of messages before they are sent.
+#[must_use]
+pub fn wasm_intercepts_uploads() -> bool {
+   wasm::imports::intercepts_uploads()
+}
+
+/// The files of a message about to be sent, after the wasm upload hooks, or `None` when
+/// none changed them. Blocks on each plugin, so call it off Discord's UI threads.
+#[must_use]
+pub fn wasm_on_upload(
+   files: Vec<wasm::imports::UploadFile>,
+   channel: Option<&str>,
+) -> Option<Vec<wasm::imports::UploadFile>> {
+   wasm::imports::on_upload(files, channel)
+}
+
 /// Whether a wasm plugin draws at `decoration`.
 #[must_use]
 pub fn wasm_decorates(decoration: Decoration) -> bool {

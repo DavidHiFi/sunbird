@@ -1656,6 +1656,12 @@ fn observe(
       },
       RequestAction::Replace(body) => Some(body),
    };
+   // The upload hooks see a message's files, or an attachment request's,
+   // after the send hook's edits.
+   let sent = path
+      .filter(|_| method.eq_ignore_ascii_case("POST"))
+      .and_then(|path| crate::uploads::rewrite(path, sent.as_deref().unwrap_or(body)))
+      .or(sent);
    (
       observe_request(method, url, headers, sent.as_deref().unwrap_or(body)),
       sent,
