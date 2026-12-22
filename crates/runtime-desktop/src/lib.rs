@@ -17,6 +17,7 @@ mod channels;
 #[cfg(windows)]
 mod channel_sidebar_rows;
 mod client_commands;
+mod video_source;
 mod commands;
 mod completions;
 mod composer;
@@ -518,6 +519,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
+   feature("video_source", || video_source::install(&image, &ix));
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("place_watch", place_watch::start);
    feature("builtin_commands", || builtins::install(&image, &ix));
