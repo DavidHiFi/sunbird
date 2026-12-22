@@ -283,6 +283,15 @@ pub mod buttons {
             .is_empty()
    }
 
+   /// How many account buttons the row draws, so the row above the account
+   /// row can grow the room it wraps onto.
+   pub fn account_count() -> usize {
+      ACCOUNT
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .len()
+   }
+
    /// Stops drawing the buttons `ids`, wherever they are.
    pub fn remove(ids: &[u64]) {
       let [composer_changed, account_changed] = [Place::Composer, Place::Account].map(|place| {
@@ -456,8 +465,7 @@ pub mod buttons {
       }
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
-      if in_panel
-         && CHEVRONS_HIDDEN.load(Ordering::Acquire)
+      if CHEVRONS_HIDDEN.load(Ordering::Acquire)
          && (id == b"account-input-menu" || id == b"account-output-menu")
       {
          // SAFETY: `out` holds the div `Div::id` just returned.

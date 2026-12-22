@@ -61,7 +61,7 @@ use phoenix_sigs::{
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
                      main.jsbundle> [check | events | commands | strings <text> | refs <addr> \
                      [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | source \
-                     <path suffix> | channel-rows]";
+                     <path suffix> | channel-rows | views]";
 
 #[expect(clippy::too_many_lines, reason = "one command per subcommand")]
 fn main() -> misstep::Result<()> {
@@ -129,6 +129,26 @@ fn main() -> misstep::Result<()> {
          for (render, convert) in rows.sites {
             println!("row call {}, conversion {}", tools.at(render), tools.at(convert));
          }
+         Ok(())
+      },
+      #[cfg(any(
+         target_arch = "x86_64",
+         target_os = "macos",
+         all(target_arch = "aarch64", target_os = "linux")
+      ))]
+      Some("views") => {
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         let found = locate::views::views(&ix).map_err(misstep::Report::msg)?;
+         for entry in &found.entries {
+            let kind = if entry.entity { "entity" } else { "component" };
+            println!("{} {kind} {}", entry.name, tools.at(entry.render));
+         }
+         println!(
+            "{} named, {} checked, {} unnamed",
+            found.entries.len(),
+            found.checked,
+            found.unnamed.len()
+         );
          Ok(())
       },
       Some("ops") => {
