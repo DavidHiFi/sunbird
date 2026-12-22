@@ -335,6 +335,7 @@ pub fn observe_send(frame_json: &str) -> SendAction {
    if wasm.is_empty() {
       return js;
    }
+<<<<<<< HEAD
    let frame = match &js {
       SendAction::Drop => return SendAction::Drop,
       SendAction::Pass => frame_json,
@@ -343,6 +344,26 @@ pub fn observe_send(frame_json: &str) -> SendAction {
    match guarded(|| crate::wasm::imports::intercept_gateway_send(&wasm, op, frame)) {
       Some(SendAction::Pass) | None => js,
       Some(action) => action,
+=======
+   after_js_send(js, frame_json, |frame| {
+      guarded(|| crate::wasm::imports::intercept_gateway_send(&wasm, op, frame))
+         .unwrap_or(SendAction::Pass)
+   })
+}
+
+/// What `wasm` makes of the frame the JS hooks' verdict `js` on `frame` left,
+/// unless they dropped it.
+fn after_js_send(js: SendAction, frame: &str, wasm: impl FnOnce(&str) -> SendAction) -> SendAction {
+   match js {
+      SendAction::Drop => SendAction::Drop,
+      SendAction::Pass => wasm(frame),
+      SendAction::Replace(frame) => {
+         match wasm(&frame) {
+            SendAction::Pass => SendAction::Replace(frame),
+            action => action,
+         }
+      },
+>>>>>>> 3befd32a (runtime: clear the gateway reentrancy flag when a wasm hook panics)
    }
 }
 
@@ -860,4 +881,100 @@ fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
    outcome
       .inspect_err(|_| log::error!("a gateway hook panicked, the event went through unmodified"))
       .ok()
+<<<<<<< HEAD
+=======
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn wasm_send_hooks_run_after_js_on_what_it_left() {
+      let original = r#"{"op":3,"d":{"status":"online"}}"#;
+      let edited = r#"{"op":3,"d":{"status":"idle"}}"#;
+
+      let mut saw = None;
+      let action = after_js_send(SendAction::Drop, original, |_| {
+         saw = Some(());
+         SendAction::Pass
+      });
+      assert_eq!(
+         (action, saw),
+         (SendAction::Drop, None),
+         "a JS drop skips wasm"
+      );
+
+      let action = after_js_send(SendAction::Replace(edited.to_owned()), original, |frame| {
+         assert_eq!(frame, edited, "wasm sees the JS rewrite");
+         SendAction::Pass
+      });
+      assert_eq!(action, SendAction::Replace(edited.to_owned()));
+
+      let action = after_js_send(SendAction::Replace(edited.to_owned()), original, |_| {
+         SendAction::Drop
+      });
+      assert_eq!(action, SendAction::Drop);
+
+      let action = after_js_send(SendAction::Pass, original, |frame| {
+         assert_eq!(frame, original);
+         SendAction::Replace(edited.to_owned())
+      });
+      assert_eq!(action, SendAction::Replace(edited.to_owned()));
+   }
+
+   #[test]
+   fn a_panicking_hook_leaves_later_hooks_running() {
+      assert_eq!(
+         guarded(|| -> SendAction { panic!("plugin host call") }),
+         None
+      );
+      assert!(!IN_JS.get(), "later hooks on this thread are not skipped");
+      assert_eq!(guarded(|| IN_JS.get()), Some(true));
+   }
+
+   #[test]
+   fn send_hooks_refuse_credential_ops_and_split_by_engine() {
+      const OP: u32 = 9201;
+      let wasm = |tag| {
+         SendHandler::Wasm {
+            session: Weak::new(),
+            tag,
+         }
+      };
+      for op in BLOCKED_SEND_OPS {
+         assert!(register_send_hook("creds", op, SendHandler::Js).is_err());
+         assert!(register_send_hook("creds", op, wasm(0)).is_err());
+      }
+      let first = register_send_hook("same", OP, SendHandler::Js).unwrap();
+      let wasm_first = register_send_hook("same", OP, wasm(1)).unwrap();
+      let second = register_send_hook("same", OP, SendHandler::Js).unwrap();
+      let wasm_second = register_send_hook("same", OP, wasm(2)).unwrap();
+
+      let matched = matching_send_hooks(OP);
+      assert_eq!(matched.js, [first, second]);
+      assert_eq!(
+         matched.wasm.iter().map(|hook| hook.tag).collect::<Vec<_>>(),
+         [1, 2]
+      );
+
+      // Unloading a JS plugin leaves a wasm plugin's hooks of the same name
+      // alone.
+      forget_send_hooks("same");
+      let matched = matching_send_hooks(OP);
+      assert_eq!(matched.js, Vec::<u64>::new());
+      assert_eq!(matched.wasm.len(), 2);
+
+      unregister_send_hook(wasm_first);
+      assert_eq!(
+         matching_send_hooks(OP)
+            .wasm
+            .iter()
+            .map(|hook| hook.tag)
+            .collect::<Vec<_>>(),
+         [2]
+      );
+      unregister_send_hook(wasm_second);
+   }
+>>>>>>> 3befd32a (runtime: clear the gateway reentrancy flag when a wasm hook panics)
 }
