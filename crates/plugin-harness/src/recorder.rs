@@ -614,6 +614,7 @@ impl Platform for Recorder {
          match holding {
             Holding::Tweak(held) => state.tweaks.retain(|(id, _)| *id != held),
             Holding::Hidden(held) => state.hidden.retain(|(id, _)| *id != held),
+            Holding::View(_) => {},
          }
       });
    }
