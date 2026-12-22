@@ -1,15 +1,19 @@
-//! Native custom badge URL unwrapping for Desktop Phoenix.
+//! Custom pictures behind Discord's image hashes on Desktop Phoenix.
 //!
 //! Plugins like `global-badges` inject custom badges into `/users/{id}/profile`
 //! (as `icon: "phx_u_<hex>"`, which Desktop Phoenix turns into
 //! `{cdn}/badge-icons/phx_u_<hex>.png`) and `/users/{id}/badges` (as
 //! `simple_icon_url: "https://cdn.discordapp.com/badge-icons/phx_u_<hex>.png"`).
+//! The same hash in a user's `avatar` or `banner`, or a member's, becomes
+//! `{cdn}/avatars/{user}/phx_u_<hex>.png`, `{cdn}/banners/{user}/phx_u_<hex>.png`
+//! or `{cdn}/guilds/{guild}/users/{user}/{avatars,banners}/phx_u_<hex>.png`.
 //!
 //! On Desktop Phoenix, image fetches run through `libdiscord_media::fetch`
 //! (building its own `reqwest::RequestBuilder`, separate from
 //! `ReqwestTransport::send`). Hooking `libdiscord_media::fetch` and unwrapping
-//! `/badge-icons/phx_u_<hex>` back to the real `https://` URL makes custom
-//! badges render natively in both profile popouts and the Badge Directory.
+//! a `phx_u_<hex>` file name under one of those folders back to the real
+//! `https://` URL draws the picture natively wherever Discord draws that
+//! badge, avatar or banner. `sunbird_sdk::custom_picture` builds the hash.
 
 use std::{
    ffi::c_void,
@@ -27,7 +31,9 @@ use phoenix_sigs::locate;
 
 use crate::gpui;
 
-const MARKER: &str = "/badge-icons/phx_u_";
+const MARKER: &str = "phx_u_";
+/// The CDN folders whose file names are image hashes a plugin may replace.
+const FOLDERS: [&str; 3] = ["badge-icons", "avatars", "banners"];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -91,10 +97,26 @@ fn decode_hex_url(hex: &str) -> Option<String> {
    url.starts_with("https://").then_some(url)
 }
 
-fn unwrap_badge_url(url: &str) -> Option<String> {
-   let pos = url.find(MARKER)?;
-   let rest = &url[pos + MARKER.len()..];
-   let hex = rest.split(['.', '?', '#']).next().unwrap_or(rest);
+/// The `https://` URL a CDN link like `{cdn}/banners/{user}/phx_u_<hex>.png`
+/// stands for. Only the file name counts, and only in [`FOLDERS`], so a
+/// marker anywhere else in a link (a query, an attachment name) is fetched
+/// as it is.
+fn unwrap_custom_url(url: &str) -> Option<String> {
+   let path = url.split(['?', '#']).next().unwrap_or(url);
+   let (folders, file) = path.rsplit_once('/')?;
+   let hex = file.strip_prefix(MARKER)?;
+   let hex = hex.split('.').next().unwrap_or(hex);
+   let mut up = folders.rsplit('/');
+   let parent = up.next()?;
+   // `badge-icons/<file>` and a member's `.../avatars/<file>`, or a user's
+   // `avatars/<user>/<file>`.
+   let named = FOLDERS.contains(&parent)
+      || (!parent.is_empty()
+         && parent.bytes().all(|b| b.is_ascii_digit())
+         && up.next().is_some_and(|folder| FOLDERS[1..].contains(&folder)));
+   if !named {
+      return None;
+   }
    decode_hex_url(hex)
 }
 
@@ -117,9 +139,9 @@ unsafe fn media_fetch_detour(
          // `libdiscord_media`.
          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
          let url = str::from_utf8(bytes).ok()?;
-         let decoded = unwrap_badge_url(url)?;
+         let decoded = unwrap_custom_url(url)?;
          // The returned future borrows `&str` across `.await` points, so intern
-         // it to `'static` lifetime (bounded by distinct badge URLs seen).
+         // it to `'static` lifetime (bounded by distinct custom URLs seen).
          Some(gpui::intern_str(&decoded))
       }))
       .ok()
@@ -151,32 +173,65 @@ mod tests {
 
    use super::*;
 
+   fn hex(text: &str) -> String {
+      text.bytes().fold(String::new(), |mut hex, b| {
+         let _ = write!(hex, "{b:02x}");
+         hex
+      })
+   }
+
    #[test]
    fn unwraps_valid_https_badge_urls() {
       let real = "https://badges.equicord.org/icon.png";
-      let hex = real.bytes().fold(String::new(), |mut hex, b| {
-         let _ = write!(hex, "{b:02x}");
-         hex
-      });
-      let wrapped = format!("https://cdn.discordapp.com/badge-icons/phx_u_{hex}.png?size=64");
-      assert_eq!(unwrap_badge_url(&wrapped).as_deref(), Some(real));
+      let wrapped = format!(
+         "https://cdn.discordapp.com/badge-icons/phx_u_{}.png?size=64",
+         hex(real)
+      );
+      assert_eq!(unwrap_custom_url(&wrapped).as_deref(), Some(real));
+   }
+
+   #[test]
+   fn unwraps_avatars_and_banners() {
+      let real = "https://usrbg.is-hardly.online/usrbg/v2/1?abc";
+      let code = hex(real);
+      for wrapped in [
+         format!("https://cdn.discordapp.com/avatars/1/phx_u_{code}.webp?size=128"),
+         format!("https://cdn.discordapp.com/banners/1/phx_u_{code}.png?size=600"),
+         format!("https://cdn.discordapp.com/guilds/2/users/1/avatars/phx_u_{code}.png"),
+         format!("https://cdn.discordapp.com/guilds/2/users/1/banners/phx_u_{code}.gif"),
+      ] {
+         assert_eq!(unwrap_custom_url(&wrapped).as_deref(), Some(real), "{wrapped}");
+      }
+   }
+
+   #[test]
+   fn leaves_other_folders_and_places_alone() {
+      let code = hex("https://example.com/a.png");
+      for url in [
+         format!("https://cdn.discordapp.com/attachments/1/2/phx_u_{code}.png"),
+         format!("https://cdn.discordapp.com/emojis/phx_u_{code}.png"),
+         format!("https://cdn.discordapp.com/avatars/1/abc.png?phx_u_{code}"),
+         format!("https://cdn.discordapp.com/avatars/phx_u_{code}/abc.png"),
+         format!("https://cdn.discordapp.com/badge-icons/1/phx_u_{code}.png"),
+         format!("https://cdn.discordapp.com/icons/1/phx_u_{code}.png"),
+      ] {
+         assert_eq!(unwrap_custom_url(&url), None, "{url}");
+      }
    }
 
    #[test]
    fn rejects_non_https_or_malformed_badge_urls() {
-      let http = "http://example.com/a.png";
-      let hex = http.bytes().fold(String::new(), |mut hex, b| {
-         let _ = write!(hex, "{b:02x}");
-         hex
-      });
-      let wrapped = format!("https://cdn.discordapp.com/badge-icons/phx_u_{hex}.png");
-      assert_eq!(unwrap_badge_url(&wrapped), None);
+      let wrapped = format!(
+         "https://cdn.discordapp.com/badge-icons/phx_u_{}.png",
+         hex("http://example.com/a.png")
+      );
+      assert_eq!(unwrap_custom_url(&wrapped), None);
       assert_eq!(
-         unwrap_badge_url("https://cdn.discordapp.com/badge-icons/phx_u_zz.png"),
+         unwrap_custom_url("https://cdn.discordapp.com/badge-icons/phx_u_zz.png"),
          None
       );
       assert_eq!(
-         unwrap_badge_url("https://cdn.discordapp.com/badge-icons/normal.png"),
+         unwrap_custom_url("https://cdn.discordapp.com/badge-icons/normal.png"),
          None
       );
    }

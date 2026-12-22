@@ -194,6 +194,26 @@ pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
 }
 
+/// The image hash that draws the `https://` picture at `url` on Desktop.
+///
+/// Write it where Discord draws a badge icon, an avatar or a banner by its
+/// hash: a badge's `icon`, and `avatar` or `banner` on a user, a member or a
+/// profile, rewritten in a response or gateway event. Only the plugin's own
+/// screen changes. `None` for a link that is not `https://`.
+#[must_use]
+pub fn custom_picture(url: &str) -> Option<String> {
+   use core::fmt::Write;
+   if !url.starts_with("https://") {
+      return None;
+   }
+   let mut hash = String::with_capacity(6 + url.len() * 2);
+   hash.push_str("phx_u_");
+   for byte in url.bytes() {
+      let _ = write!(hash, "{byte:02x}");
+   }
+   Some(hash)
+}
+
 names! {
    /// API endpoints the host matches by name, for `discord.endpoint.named`.
    Api {
@@ -260,5 +280,17 @@ names! {
       ChannelEnd = "channel-end",
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   #[test]
+   fn custom_picture_spells_the_link() {
+      assert_eq!(
+         super::custom_picture("https://a.b/c").as_deref(),
+         Some("phx_u_68747470733a2f2f612e622f63")
+      );
+      assert_eq!(super::custom_picture("http://a.b/c"), None);
    }
 }
