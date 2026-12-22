@@ -148,6 +148,8 @@ interface entities {
       embeds: func() -> list<embed>;
       /// Drops the embeds at `indices` of `embeds`.
       remove-embeds: func(indices: list<u32>) -> result<_, edit-error>;
+      /// Adds `embeds`, Discord's embed JSON, after the message's own.
+      add-embeds: func(embeds: list<value>) -> result<_, edit-error>;
       sticker-items: func() -> list<sticker-item>;
       set-sticker-items: func(items: list<sticker-item>) -> result<_, edit-error>;
       attachments: func() -> list<attachment>;

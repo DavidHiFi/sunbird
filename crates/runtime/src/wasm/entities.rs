@@ -810,6 +810,16 @@ impl entities::HostMessage for Guest {
       })
    }
 
+   fn add_embeds(
+      &mut self,
+      message: Resource<Entity>,
+      embeds: Vec<Json>,
+   ) -> Result<(), EditError> {
+      self.edit_entity(&message, |message| {
+         message.edit(|object| append_embeds(object, embeds))
+      })
+   }
+
    fn sticker_items(&mut self, message: Resource<Entity>) -> Vec<StickerItem> {
       self
          .with_entity(&message, |message| {
@@ -999,6 +1009,18 @@ pub fn channels(root: &Entity, name: &str) -> Vec<Entity> {
    }
 }
 
+/// Appends `embeds` to a message object's `embeds`, making the list when the
+/// message has none, or when what it has is not a list.
+fn append_embeds(object: &mut Map<String, Json>, embeds: Vec<Json>) {
+   match object
+      .entry("embeds")
+      .or_insert_with(|| Json::Array(Vec::new()))
+   {
+      Json::Array(list) => list.extend(embeds),
+      other => *other = Json::Array(embeds),
+   }
+}
+
 /// A `sticker_items` entry, whose id Discord sends as a string.
 fn sticker_item(item: &Json) -> Option<StickerItem> {
    let format = match item.get("format_type")?.as_u64()? {
@@ -1020,6 +1042,31 @@ mod tests {
    use serde_json::json;
 
    use super::*;
+
+   #[test]
+   fn added_embeds_follow_the_messages_own() {
+      let mut message = json!({ "embeds": [{ "title": "first" }] })
+         .as_object()
+         .cloned()
+         .unwrap();
+      append_embeds(&mut message, vec![json!({ "title": "second" })]);
+      assert_eq!(
+         message["embeds"],
+         json!([{ "title": "first" }, { "title": "second" }])
+      );
+   }
+
+   #[test]
+   fn added_embeds_make_the_list_when_missing_or_wrong() {
+      let embed = json!({ "title": "only" });
+      let mut fresh = serde_json::Map::new();
+      append_embeds(&mut fresh, vec![embed.clone()]);
+      assert_eq!(fresh["embeds"], json!([{ "title": "only" }]));
+
+      let mut wrong = json!({ "embeds": null }).as_object().cloned().unwrap();
+      append_embeds(&mut wrong, vec![embed]);
+      assert_eq!(wrong["embeds"], json!([{ "title": "only" }]));
+   }
 
    #[test]
    fn user_flags_read_public_flags_then_flags() {
