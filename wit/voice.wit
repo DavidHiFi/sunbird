@@ -11,7 +11,7 @@ interface voice {
       not-on-this-platform,
       /// The account is in no voice channel or call.
       not-connected,
-      /// An argument is out of range, like a volume above 200.
+      /// An argument is out of range, like a volume above what the call takes.
       bad-argument,
       /// The voice engine refused or failed.
       failed,
@@ -67,9 +67,21 @@ interface voice {
    /// Who is in `channel`, or in the account's own channel when none.
    participants: async func(channel: option<snowflake>) -> result<list<participant>, voice-error>;
 
-   /// `user`'s volume on this device, in percent from 0 to 200.
+   /// The most a boost can be, in percent: 1000. Discord's own range stops at 200.
+   boost-most: func() -> u32;
+
+   /// `user`'s volume on this device, in percent from 0 to `boost-most`. Above 200 is
+   /// a boost.
    local-volume: async func(user: snowflake) -> result<u32, voice-error>;
+   /// Sets `user`'s volume in Discord's own range, 0 to 200.
    set-local-volume: async func(user: snowflake, percent: u32) -> result<_, voice-error>;
+   /// Sets `user`'s volume above Discord's 200 cap, in percent from 0 to `boost-most`.
+   /// The volume they had before this plugin's first boost of them is kept, and later
+   /// boosts of the same person keep that first one.
+   set-local-boost: async func(user: snowflake, percent: u32) -> result<_, voice-error>;
+   /// Puts back the volume `user` had before this plugin's first boost of them and
+   /// returns it. With no boost saved it changes nothing and returns their volume now.
+   clear-local-boost: async func(user: snowflake) -> result<u32, voice-error>;
    /// Whether `user` is muted on this device only.
    local-mute: async func(user: snowflake) -> result<bool, voice-error>;
    set-local-mute: async func(user: snowflake, muted: bool) -> result<_, voice-error>;

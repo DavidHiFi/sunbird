@@ -52,8 +52,11 @@ use crate::{
    },
 };
 
-/// The highest local volume, in percent, the voice engine takes.
+/// The highest local volume, in percent, Discord's own setting takes.
 const VOLUME_MOST: u32 = 200;
+/// The highest a boost may raise a local volume, in percent: Discord's cap
+/// times the 5x a volume booster offers.
+const BOOST_MOST: u32 = 1000;
 /// The most level callbacks a second one watch may ask for.
 const FPS_MOST: u32 = 30;
 /// How often the sampler looks while the account is in no call.
@@ -743,6 +746,54 @@ fn set_local_mute(engine: &impl Engine, user: u64, muted: bool) -> Result<(), Fa
       .map(drop)
 }
 
+fn local_volume(engine: &impl Engine, user: u64) -> Result<u32, Fault> {
+   percent(&engine.call("local_volume", json!({ "user_id": user.to_string() }))?)
+}
+
+fn set_volume(engine: &impl Engine, user: u64, percent: u32, most: u32) -> Result<(), Fault> {
+   let volume = volume(percent, most)?;
+   command(
+      engine,
+      "set_local_volume",
+      json!({ "user_id": user.to_string(), "volume": volume }),
+   )
+}
+
+/// What each plugin's boosts set, by plugin name and then user: the volume
+/// the person had before the plugin's first boost of them.
+static BOOSTED: LazyLock<Mutex<BTreeMap<String, BTreeMap<u64, u32>>>> =
+   LazyLock::new(Mutex::default);
+
+/// Runs `set-local-boost` for `plugin`.
+fn set_boost(engine: &impl Engine, plugin: &str, user: u64, percent: u32) -> Result<(), Fault> {
+   volume(percent, BOOST_MOST)?;
+   let before = local_volume(engine, user)?;
+   set_volume(engine, user, percent, BOOST_MOST)?;
+   lock(&BOOSTED)
+      .entry(plugin.to_owned())
+      .or_default()
+      .entry(user)
+      .or_insert(before);
+   Ok(())
+}
+
+/// Runs `clear-local-boost` for `plugin`.
+fn clear_boost(engine: &impl Engine, plugin: &str, user: u64) -> Result<u32, Fault> {
+   let saved = {
+      let mut boosts = lock(&BOOSTED);
+      let saved = boosts.get_mut(plugin).and_then(|users| users.remove(user));
+      if boosts.get(plugin).is_some_and(BTreeMap::is_empty) {
+         boosts.remove(plugin);
+      }
+      saved
+   };
+   let Some(saved) = saved else {
+      return local_volume(engine, user);
+   };
+   set_volume(engine, user, saved, BOOST_MOST)?;
+   Ok(saved)
+}
+
 fn current(engine: &impl Engine) -> Result<State, Fault> {
    let state = parse_state(&engine.call("voice_state", json!({}))?);
    if state.connected {
@@ -811,12 +862,12 @@ fn solo(engine: &impl Engine, plugin: &str, keep: Option<u64>) -> Result<Vec<u64
    }
 }
 
-/// A local volume in percent as the engine's number, or `BadArgument`.
-const fn volume(percent: u32) -> Result<f32, Fault> {
-   if percent > VOLUME_MOST {
+/// A volume in percent as the engine's number, or `BadArgument` past `most`.
+const fn volume(percent: u32, most: u32) -> Result<f32, Fault> {
+   if percent > most {
       return Err(Fault::BadArgument);
    }
-   #[expect(clippy::cast_precision_loss, reason = "at most 200")]
+   #[expect(clippy::cast_precision_loss, reason = "at most 1000")]
    let volume = percent as f32;
    Ok(volume)
 }
@@ -830,9 +881,9 @@ fn percent(value: &Json) -> Result<u32, Fault> {
    #[expect(
       clippy::cast_possible_truncation,
       clippy::cast_sign_loss,
-      reason = "clamped to 0..=200 first"
+      reason = "clamped to 0..=boost-most first"
    )]
-   let percent = volume.round().clamp(0.0, f64::from(VOLUME_MOST)) as u32;
+   let percent = volume.round().clamp(0.0, f64::from(BOOST_MOST)) as u32;
    Ok(percent)
 }
 
@@ -853,6 +904,10 @@ fn command(engine: &impl Engine, name: &str, args: Json) -> Result<(), Fault> {
 }
 
 impl voice::Host for Guest {
+   fn boost_most(&mut self) -> u32 {
+      BOOST_MOST
+   }
+
    fn watch_levels(
       &mut self,
       tag: u32,
@@ -915,10 +970,7 @@ impl<T: Send> voice::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       user: u64,
    ) -> Result<u32, voice::VoiceError> {
-      engine(owner(accessor), move |engine, _| {
-         percent(&engine.call("local_volume", json!({ "user_id": user.to_string() }))?)
-      })
-      .await
+      engine(owner(accessor), move |engine, _| local_volume(engine, user)).await
    }
 
    async fn set_local_volume(
@@ -926,13 +978,29 @@ impl<T: Send> voice::HostWithStore<T> for HasSelf<Guest> {
       user: u64,
       percent: u32,
    ) -> Result<(), voice::VoiceError> {
-      let volume = volume(percent).map_err(voice::VoiceError::from)?;
       engine(owner(accessor), move |engine, _| {
-         command(
-            engine,
-            "set_local_volume",
-            json!({ "user_id": user.to_string(), "volume": volume }),
-         )
+         set_volume(engine, user, percent, VOLUME_MOST)
+      })
+      .await
+   }
+
+   async fn set_local_boost(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      percent: u32,
+   ) -> Result<(), voice::VoiceError> {
+      engine(owner(accessor), move |engine, plugin| {
+         set_boost(engine, plugin, user, percent)
+      })
+      .await
+   }
+
+   async fn clear_local_boost(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+   ) -> Result<u32, voice::VoiceError> {
+      engine(owner(accessor), move |engine, plugin| {
+         clear_boost(engine, plugin, user)
       })
       .await
    }
@@ -1068,6 +1136,8 @@ mod tests {
    };
 
    use super::{
+      BOOST_MOST,
+      BOOSTED,
       Engine,
       Fault,
       Heard,
@@ -1076,10 +1146,12 @@ mod tests {
       SILENT_DB,
       Sampler,
       SoloPlan,
+      VOLUME_MOST,
       WATCHES,
       Watch,
       add_watch,
       build_levels,
+      clear_boost,
       every,
       join_args,
       lock,
@@ -1088,6 +1160,7 @@ mod tests {
       parse_participants,
       parse_state,
       percent,
+      set_boost,
       solo,
       solo_plan,
       subtitle_user,
@@ -1489,13 +1562,39 @@ mod tests {
 
    #[test]
    fn volumes_stay_in_range() {
-      assert_eq!(volume(0), Ok(0.0));
-      assert_eq!(volume(200), Ok(200.0));
-      assert_eq!(volume(201), Err(Fault::BadArgument));
+      assert_eq!(volume(0, VOLUME_MOST), Ok(0.0));
+      assert_eq!(volume(200, VOLUME_MOST), Ok(200.0));
+      assert_eq!(volume(201, VOLUME_MOST), Err(Fault::BadArgument));
+      assert_eq!(volume(1000, BOOST_MOST), Ok(1000.0));
+      assert_eq!(volume(1001, BOOST_MOST), Err(Fault::BadArgument));
       assert_eq!(percent(&json!(100.4)), Ok(100));
-      assert_eq!(percent(&json!(900)), Ok(200));
+      assert_eq!(percent(&json!(900)), Ok(900));
+      assert_eq!(percent(&json!(5000)), Ok(BOOST_MOST));
       assert_eq!(percent(&json!(-3)), Ok(0));
       assert_eq!(percent(&json!("loud")), Err(Fault::Failed));
+   }
+
+   #[test]
+   fn boosts_remember_the_first_volume_and_put_it_back() {
+      let engine = Fake::default();
+      engine.reply("local_volume", json!(150));
+      let plugin = "boost-test";
+      assert_eq!(set_boost(&engine, plugin, ANN, 300), Ok(()));
+      assert_eq!(set_boost(&engine, plugin, ANN, 500), Ok(()));
+      assert_eq!(engine.called("set_local_volume"), vec![
+         json!({ "user_id": ANN.to_string(), "volume": 300.0 }),
+         json!({ "user_id": ANN.to_string(), "volume": 500.0 }),
+      ]);
+      assert_eq!(set_boost(&engine, plugin, ANN, 1001), Err(Fault::BadArgument));
+      engine.reply("local_volume", json!(500));
+      assert_eq!(clear_boost(&engine, plugin, ANN), Ok(150));
+      assert_eq!(
+         engine.called("set_local_volume").last(),
+         Some(&json!({ "user_id": ANN.to_string(), "volume": 150.0 }))
+      );
+      assert_eq!(clear_boost(&engine, plugin, ANN), Ok(500));
+      assert_eq!(engine.called("set_local_volume").len(), 3);
+      assert!(!lock(&BOOSTED).contains_key(plugin));
    }
 
    #[test]
