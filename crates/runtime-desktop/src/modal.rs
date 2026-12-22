@@ -79,6 +79,7 @@ use phoenix_sigs::{
          Dismiss,
          ModalLayout,
       },
+      render_effects,
       scale_fade::ScaleFadeLayout,
       settings,
    },
@@ -644,6 +645,26 @@ type SettingsLayerFn = unsafe extern "C" fn(
    *mut c_void,
 ) -> *mut RawAnyElement;
 static ORIG_SETTINGS_LAYER: OnceLock<SettingsLayerFn> = OnceLock::new();
+
+/// `mana_gpui::components::render_effects::BackdropBlurred`, as
+/// `BackdropBlurred::new` lays it out: the child, corner radii, the blur's
+/// sigma, and two scales it sets to `1.0`.
+#[repr(C, align(8))]
+struct RawBackdropBlurred {
+   child:   RawAnyElement,
+   corners: [f32; 4],
+   sigma:   f32,
+   scale:   [f32; 2],
+   pad:     u32,
+}
+const _: () = assert!(size_of::<RawBackdropBlurred>() == render_effects::BACKDROP_BLURRED);
+type BackdropBlurIntoAnyFn =
+   unsafe extern "C" fn(*mut RawAnyElement, *mut RawBackdropBlurred) -> *mut RawAnyElement;
+/// Discord's own backdrop blur, which blurs what the window already drew under
+/// its child. Settings is laid on it so the chat behind shows through as glass.
+static BACKDROP_BLUR: OnceLock<BackdropBlurIntoAnyFn> = OnceLock::new();
+/// How far the glass under Settings blurs, in logical px.
+const SETTINGS_BLUR_SIGMA: f32 = 24.0;
 /// Whether the open modal is drawn inside the Settings layer, from Settings'
 /// first render while it is open until it closes. GPUI renders `Workspace` and
 /// Settings independently (each re-renders only when notified, and replays its
@@ -2386,6 +2407,47 @@ fn install_settings_layer(image: &Image<'static>, ix: &LazyIndex<'_>) {
       let _ = ORIG_SETTINGS_LAYER.set(orig);
       log::info!("desktop modal: hooked Settings layer @ {func:#x}");
    }
+   let blur = crate::located::get("render_effects::backdrop_blur", || {
+      render_effects::backdrop_blur(ix)
+   });
+   match blur.map_err(|err| err.to_string()).and_then(|blur| {
+      sret_wrap(blur.into_any).map_err(str::to_owned).map(|addr| (blur.into_any, addr))
+   }) {
+      Ok((at, addr)) => {
+         // SAFETY: `BackdropBlurred::into_any_element(sret, &BackdropBlurred)`,
+         // its 0x40-byte layout checked against `BackdropBlurred::new` by `sigs`.
+         let _ = BACKDROP_BLUR
+            .set(unsafe { std::mem::transmute::<usize, BackdropBlurIntoAnyFn>(addr) });
+         log::info!("desktop modal: resolved BackdropBlurred @ {at:#x}");
+      },
+      Err(err) => log::info!("desktop modal: backdrop blur unavailable ({err}), Settings stays on solid"),
+   }
+}
+
+/// A full-window `tint` over Discord's backdrop blur, or `None` when the blur
+/// is not resolved.
+fn settings_glass(tint: u32) -> Option<RawAnyElement> {
+   let into_any = BACKDROP_BLUR.get().copied()?;
+   let mut pane = gpui::raw_div()?;
+   gpui::style_div(&mut pane, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&s.at.inset, gpui_px(0.0));
+      s.lengths(&s.at.size, W_FULL);
+      s.solid_background(gpui::argb_to_hsla(tint));
+   });
+   let mut blurred = RawBackdropBlurred {
+      child:   gpui::div_any(pane)?,
+      corners: [0.0; 4],
+      sigma:   SETTINGS_BLUR_SIGMA,
+      scale:   [1.0, 1.0],
+      pad:     0,
+   };
+   let mut any = std::mem::MaybeUninit::<RawAnyElement>::uninit();
+   // SAFETY: resolved `into_any_element`, which moves `blurred` (and its child)
+   // into the frame's element arena and writes the erased element to `any`.
+   unsafe { into_any(any.as_mut_ptr(), &mut blurred) };
+   // SAFETY: written by `into_any` above.
+   Some(unsafe { any.assume_init() })
 }
 
 fn install_transitions(ix: &LazyIndex<'_>) {
@@ -2958,8 +3020,12 @@ unsafe extern "C" fn settings_layer_detour(
          (scrim, notices)
       });
       // With the main surface see-through, Settings would show the chat's
-      // text through it, so it is laid on the theme's own base made solid.
+      // text through it, so it is laid on frosted glass of the theme's own
+      // base, or on that base made solid when Discord's blur is not found.
       let backing = crate::mana_theme::settings_backing();
+      let mut glass = backing
+         .map(crate::mana_theme::settings_glass_tint)
+         .and_then(settings_glass);
       if scrim.is_none() && notices.is_empty() && backing.is_none() {
          return;
       }
@@ -2973,10 +3039,15 @@ unsafe extern "C" fn settings_layer_detour(
          s.set(s.at.position, POSITION_ABSOLUTE);
          s.lengths(&s.at.inset, gpui_px(0.0));
          s.lengths(&s.at.size, W_FULL);
-         if let Some(argb) = backing {
+         if let Some(argb) = backing.filter(|_| glass.is_none()) {
             s.solid_background(gpui::argb_to_hsla(argb));
          }
       });
+      if let Some(glass) = glass.as_mut()
+         && !gpui::push_any(&mut over, glass)
+      {
+         return;
+      }
       // SAFETY: takes the rendered Settings `AnyElement` out of `sret`; a
       // replacement is written back below either way.
       let mut settings = unsafe { ptr::read(sret) };

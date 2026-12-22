@@ -102,15 +102,28 @@ static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 
 /// The solid `0xAARRGGBB` colour Settings is laid on while the window's main
 /// surface draws see-through (glass, or a shader theme), `0` while it is
-/// solid. Settings draws over the chat inside the same window, so no blur can
-/// reach behind it: a see-through main surface would leave the chat's text
-/// readable through every Settings page.
+/// solid. Settings draws over the chat inside the same window, so the window's
+/// own glass cannot blur the chat: a see-through main surface would leave its
+/// text readable through every Settings page. The Settings layer frosts it
+/// with Discord's backdrop blur under [`settings_glass_tint`] instead, and
+/// falls back to this colour where that blur is not found.
 static SETTINGS_BACKING: AtomicU32 = AtomicU32::new(0);
 
 /// What Settings is laid on, see [`SETTINGS_BACKING`].
 #[must_use]
 pub fn settings_backing() -> Option<u32> {
    Some(SETTINGS_BACKING.load(Ordering::Acquire)).filter(|&argb| argb != 0)
+}
+
+/// How much of the theme's base tints the glass under Settings: enough to
+/// keep its text readable over the blurred chat, little enough that the blur
+/// still shows.
+const SETTINGS_GLASS_ALPHA: u32 = 0x99;
+
+/// [`settings_backing`]'s colour at [`SETTINGS_GLASS_ALPHA`].
+#[must_use]
+pub fn settings_glass_tint(backing: u32) -> u32 {
+   (SETTINGS_GLASS_ALPHA << 24) | (backing & 0x00FF_FFFF)
 }
 
 /// The main surface's colour made solid, or `0` when it already is.
@@ -2121,6 +2134,14 @@ mod tests {
       assert_eq!(backing_for(None), 0);
       assert_eq!(backing_for(Some(mocha.with_alpha(0))), 0xFF1E_1E2E);
       assert_eq!(backing_for(Some(mocha.with_alpha(128))), 0xFF1E_1E2E);
+   }
+
+   #[test]
+   fn settings_glass_keeps_the_base_and_lets_the_blur_show() {
+      let tint = settings_glass_tint(0xFF1E_1E2E);
+      assert_eq!(tint & 0x00FF_FFFF, 0x1E_1E2E);
+      let alpha = tint >> 24;
+      assert!((0x66..=0xCC).contains(&alpha), "tint alpha {alpha:#x}");
    }
 
    #[test]

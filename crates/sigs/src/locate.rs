@@ -81,6 +81,8 @@ pub mod profile_roles;
 #[cfg(desktop_locators)]
 pub mod rail;
 #[cfg(desktop_locators)]
+pub mod render_effects;
+#[cfg(desktop_locators)]
 pub mod reactions;
 #[cfg(desktop_locators)]
 pub mod ready;
@@ -1507,6 +1509,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "settings layer",
       families: DESKTOP,
       run:      |ix| settings::settings_layer(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "backdrop blur",
+      families: DESKTOP,
+      run:      |ix| render_effects::backdrop_blur(ix).map(|blur| format!("{:#x}", blur.into_any)),
    },
    #[cfg(desktop_locators)]
    Locator {
