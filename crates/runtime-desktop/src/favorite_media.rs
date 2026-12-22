@@ -36,6 +36,7 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::favorite_media::{
    FavoriteMedia,
    GIF_CAP,
+   GifExtra,
    GifLayout,
    POSTER_CONTEXT_CAP,
    POSTER_ELEMENT_CAP,
@@ -347,9 +348,12 @@ impl<'a> Favorite<'a> {
       out.put(layout.width, self.width);
       out.put(layout.height, self.height);
       out.put(layout.video, u8::from(self.video));
-      if let Some(extra) = layout.extra {
+      if let Some(extra) = layout.extra
+         && extra != GifExtra::StringRef(extra.offset())
+      {
          out.put(extra.offset(), extra.empty());
       }
+      fix_string_ref(&mut out, layout);
       out
    }
 
@@ -374,11 +378,29 @@ impl<'a> Favorite<'a> {
             .write_unaligned(self.height);
          at.add(layout.video).write(u8::from(self.video));
          if let Some(extra) = layout.extra {
-            at.add(extra.offset())
-               .cast::<[usize; 3]>()
-               .write_unaligned(extra.empty());
+            match extra {
+               GifExtra::StringRef(_) => {
+                  at.add(extra.offset())
+                     .cast::<usize>()
+                     .write_unaligned(at as usize + layout.src);
+               },
+               _ => {
+                  at.add(extra.offset())
+                     .cast::<[usize; 3]>()
+                     .write_unaligned(extra.empty());
+               },
+            }
          }
       }
+   }
+}
+
+/// Points a borrowed favorite's `&String` field at its own `src` String.
+/// `borrowed` writes a provisional value; callers fix it again for the
+/// returned buffer's final address, after any move.
+fn fix_string_ref(scratch: &mut Scratch<GIF_CAP>, layout: &GifLayout) {
+   if let Some(GifExtra::StringRef(at)) = layout.extra {
+      scratch.put(at, scratch.as_ptr() as usize + layout.src);
    }
 }
 
@@ -787,7 +809,8 @@ unsafe fn add_video_star(root: *mut u8, component: *const u8, app: usize, found:
                .read_unaligned()
          })
       });
-      let metadata = Favorite::of_src(src, width, height, true).borrowed(&found.gif);
+      let mut metadata = Favorite::of_src(src, width, height, true).borrowed(&found.gif);
+      fix_string_ref(&mut metadata, &found.gif);
       // SAFETY: as below, with metadata borrowing `src`.
       unsafe { star_layer(context, metadata.as_ptr(), id, app, found) }
    } else {
@@ -937,7 +960,8 @@ unsafe extern "C" fn call_star(
    let element = if ENABLED.load(Ordering::Acquire)
       && let Some(found) = FOUND.get()
    {
-      let metadata = star.favorite.borrowed(&found.gif);
+      let mut metadata = star.favorite.borrowed(&found.gif);
+      fix_string_ref(&mut metadata, &found.gif);
       // SAFETY: the Star's own context and Strings, and the rendering App.
       unsafe {
          star_layer(
@@ -968,6 +992,7 @@ mod tests {
 
    use super::{
       Favorite,
+      fix_string_ref,
       still_image,
    };
 
@@ -1049,6 +1074,38 @@ mod tests {
          let read = unsafe { built.as_ptr().add(0x30).cast::<[usize; 3]>().read_unaligned() };
          assert_eq!(read, words);
       }
+   }
+
+   #[test]
+   fn a_string_ref_points_at_its_src() {
+      let layout = GifLayout {
+         url:    0,
+         src:    0x18,
+         width:  0x48,
+         height: 0x4c,
+         video:  0x50,
+         size:   0x58,
+         extra:  Some(GifExtra::StringRef(0x30)),
+      };
+      let favorite = Favorite::of_src(b"https://cdn.discordapp.com/attachments/1/2/a.png", 1, 1, false);
+      let mut borrowed = favorite.borrowed(&layout);
+      fix_string_ref(&mut borrowed, &layout);
+      // SAFETY: `borrowed` holds `layout.size` bytes.
+      let pointed = unsafe { borrowed.as_ptr().add(0x30).cast::<usize>().read_unaligned() };
+      assert_eq!(pointed, borrowed.as_ptr() as usize + 0x18);
+      // SAFETY: `pointed` is `borrowed`'s src String slot.
+      let words = unsafe { (pointed as *const u8).cast::<[usize; 3]>().read_unaligned() };
+      assert_eq!(
+         words,
+         [favorite.src.len(), favorite.src.as_ptr() as usize, favorite.src.len()]
+      );
+      let mut built = [0xaa_u8; 0x58];
+      // SAFETY: `built` holds `layout.size` writable bytes; the stand-in
+      // clone writes an empty String.
+      unsafe { favorite.write(built.as_mut_ptr(), &layout, empty_string) };
+      // SAFETY: `built` holds the written favorite.
+      let pointed = unsafe { built.as_ptr().add(0x30).cast::<usize>().read_unaligned() };
+      assert_eq!(pointed, built.as_ptr() as usize + 0x18);
    }
 
    unsafe extern "C" fn empty_string(out: *mut u8, _: *const u8, _: usize) -> *mut u8 {

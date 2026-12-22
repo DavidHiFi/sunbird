@@ -75,37 +75,53 @@ pub struct GifLayout {
    pub height: usize,
    pub video:  usize,
    pub size:   usize,
-   /// A field past the five the star knows (`gif_src` on 2.0.101368), which
-   /// a favorite the runtime builds must still hold a valid value in.
+   /// A field past the five the star knows (`gif_src`: owned on 2.0.101368,
+   /// a `&String` on 2.0.101321), which a favorite the runtime builds must
+   /// still hold a valid value in.
    #[serde(default)]
    pub extra:  Option<GifExtra>,
 }
 
-/// A later `GifFavorite` field and the empty value the runtime writes there.
+/// A later `GifFavorite` field and the value the runtime writes there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GifExtra {
    /// A `String`, written as `String::new()`.
    String(usize),
    /// An `Option<String>`, written as `None`.
    OptionString(usize),
+   /// A `&String` (2.0.101321's `gif_src`), written as a pointer to a
+   /// `String`; [`Self::empty`] does not apply to it.
+   StringRef(usize),
 }
 
 impl GifExtra {
    #[must_use]
    pub const fn offset(self) -> usize {
       match self {
-         Self::String(at) | Self::OptionString(at) => at,
+         Self::String(at) | Self::OptionString(at) | Self::StringRef(at) => at,
       }
    }
 
-   /// The field's three words, capacity first as the runtime lays Strings
-   /// out: an empty `String` or `None`, whose niche is the capacity
-   /// `isize::MIN`.
+   /// The field's width in bytes: a pointer for `StringRef`, three words
+   /// for the owned forms.
+   #[must_use]
+   pub const fn bytes(self) -> usize {
+      match self {
+         Self::String(_) | Self::OptionString(_) => 24,
+         Self::StringRef(_) => 8,
+      }
+   }
+
+   /// The owned forms' three words, capacity first as the runtime lays
+   /// Strings out: an empty `String` or `None`, whose niche is the capacity
+   /// `isize::MIN`. A `StringRef` holds a pointer instead, so its words are
+   /// never written.
    #[must_use]
    pub const fn empty(self) -> [usize; 3] {
       match self {
          Self::String(_) => [0, 1, 0],
          Self::OptionString(_) => [1 << (usize::BITS - 1), 0, 0],
+         Self::StringRef(_) => [0, 0, 0],
       }
    }
 }
@@ -123,7 +139,7 @@ impl GifLayout {
       extra: Option<GifExtra>,
    ) -> Found<Self> {
       let mut fields = vec![(url, 24), (src, 24), (width, 4), (height, 4), (video, 1)];
-      fields.extend(extra.map(|extra| (extra.offset(), 24)));
+      fields.extend(extra.map(|extra| (extra.offset(), extra.bytes())));
       let size = fields
          .iter()
          .map(|&(at, len)| at + len)
@@ -275,7 +291,11 @@ fn debug_item_layout(ix: &Index<'_>) -> Found<ItemLayout> {
       *offset = gif_fields.offset(name)?;
    }
    let string = item.vtable("url")?;
-   if gif_fields.vtable("url")? != string || gif_fields.vtable("src")? != string {
+   // Duplicated Debug vtables sit at different addresses per codegen
+   // unit (2.0.101321), so compare the vtables' type, not their address.
+   if !debug::vtable_same(ix, gif_fields.vtable("url")?, string)
+      || !debug::vtable_same(ix, gif_fields.vtable("src")?, string)
+   {
       return Err("MediaItem and GifFavorite URLs are not one String layout".to_owned());
    }
    let gif = GifLayout::with_extra(offsets, gif_extra(ix, &gif_fields, &names, string)?)?;
@@ -309,13 +329,16 @@ fn gif_extra(
    if let Some(more) = extra.next() {
       return Err(format!("GifFavorite has fields {} and {} past the five the star knows", field.name, more.name));
    }
-   if field.vtable == string {
+   if debug::vtable_same(ix, field.vtable, string) {
       return Ok(Some(GifExtra::String(field.offset)));
    }
    if debug::none_is_min_cap(ix, debug::vtable_fmt(ix, field.vtable)?) {
       return Ok(Some(GifExtra::OptionString(field.offset)));
    }
-   Err(format!("GifFavorite.{} is neither a String nor an Option<String>", field.name))
+   if debug::string_ref(ix, field.vtable, string) {
+      return Ok(Some(GifExtra::StringRef(field.offset)));
+   }
+   Err(format!("GifFavorite.{} is neither a String, an Option<String> nor a &String", field.name))
 }
 
 /// `MediaKind`'s discriminant for `name`, from the `Debug` `fmt` `MediaItem`
@@ -365,8 +388,8 @@ fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Fo
       .into_iter()
       .filter_map(|site| Some((ix.function(site)?.start, site)))
       .filter(|&(start, _)| start != animated)
-      .collect();
-   let (render, select) = only(sites, "video accessory callers")?;
+      .collect::<Vec<_>>();
+   let (render, select) = video_caller(ix, abi, accessory, animated, sites)?;
    let body = Body::at(ix, abi, render).ok_or("video render is unreadable")?;
    let flow = body.flow(ix);
    let call = flow
@@ -380,13 +403,29 @@ fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Fo
          _ => None,
       }
    };
-   let context = field_addr(1).ok_or("video accessory has no context")?;
    let favorite = field_addr(2).ok_or("video accessory has no metadata")?;
    let Some(Val::Frame(out)) = call.int(0) else {
       return Err("video accessory has no slot".to_owned());
    };
    let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
       return Err("video accessory id is not a field".to_owned());
+   };
+   // On 2.0.101321 the render passes a computed pointer as the second
+   // argument instead of the context field's address. The context field is
+   // still the first field it tests against the no-accessory tag (2) at the
+   // top of the render, as on 2.0.100825; take that field.
+   let context = match field_addr(1) {
+      Some(at) => at,
+      None => flow
+         .compares
+         .iter()
+         .find_map(|compare| match (compare.value, compare.imm) {
+            (Some(Val::Field(COMPONENT, at)), Some(2)) if at != favorite && at != id => {
+               Some(at)
+            },
+            _ => None,
+         })
+         .ok_or("video accessory has no context")?,
    };
    let no_accessory = flow
       .compares
@@ -408,6 +447,74 @@ fn video_star(ix: &Index<'_>, abi: Abi, accessory: usize, animated: usize) -> Fo
       src,
       size,
    })
+}
+
+/// The video render and its selector call site.
+///
+/// On 2.0.101321 the selector's only direct caller is an 80-byte wrapper
+/// in a function-pointer table, which forwards all eight arguments; the
+/// renders load it from a component field at +0x70 and call it through a
+/// dispatch stub, so no direct call site names it. When the sole remaining
+/// caller is such a wrapper (one call, to the selector), search functions
+/// loading a `[reg + 0x70]` function pointer for exactly one indirect call
+/// passing the frame/metadata/id shape `video_star` checks with the GIF
+/// format (2) as its first stack argument. The animated render is excluded
+/// by address; its first stack argument there is a loaded field, not 2.
+fn video_caller(
+   ix: &Index<'_>,
+   abi: Abi,
+   accessory: usize,
+   animated: usize,
+   sites: Vec<(usize, usize)>,
+) -> Found<(usize, usize)> {
+   if sites.len() == 1 {
+      let (wrapper_start, _) = sites[0];
+      if let Some(wrapper) = ix.function(wrapper_start)
+         && wrapper.size() <= 128
+         && wrapper.calls() == [accessory]
+      {
+         let mut expanded = Vec::new();
+         let mut seen = Vec::new();
+         for pattern in [
+            phoenix_hook::pattern::Pattern::new("48 8B ?? 70"),
+            phoenix_hook::pattern::Pattern::new("49 8B ?? 70"),
+            phoenix_hook::pattern::Pattern::new("4C 8B ?? 70"),
+            phoenix_hook::pattern::Pattern::new("4D 8B ?? 70"),
+         ] {
+            for hit in ix.image.scan(pattern) {
+               let Some(func) = ix.function(hit) else {
+                  continue;
+               };
+               if func.start == animated
+                  || func.start == wrapper_start
+                  || seen.contains(&func.start)
+               {
+                  continue;
+               }
+               seen.push(func.start);
+               let Some(body) = Body::at(ix, abi, func.start) else {
+                  continue;
+               };
+               for call in &body.flow(ix).calls {
+                  if matches!(call.int(0), Some(Val::Frame(_)))
+                     && matches!(call.int(2), Some(Val::FieldAddr(COMPONENT, _)))
+                     && matches!(call.int(3), Some(Val::Field(COMPONENT, _)))
+                     && call.int(4) == Some(Val::Imm(2))
+                     && let Ok(ip) = at_usize(body.code[call.index].ip())
+                  {
+                     expanded.push((func.start, ip));
+                  }
+               }
+            }
+         }
+         expanded.sort_unstable();
+         expanded.dedup();
+         if let Ok(pair) = only(expanded, "video accessory callers") {
+            return Ok(pair);
+         }
+      }
+   }
+   only(sites, "video accessory callers")
 }
 
 fn at_usize(value: u64) -> Found<usize> {
@@ -555,8 +662,32 @@ fn accessory_selector(ix: &Index<'_>, abi: Abi) -> Found<(usize, u8, usize)> {
       .calls()
       .into_iter()
       .filter_map(|target| Some((target, accessory_format(ix, abi, ix.function(target)?)?)))
-      .collect();
-   let (target, format) = only(selectors, "GIF accessory selectors")?;
+      .collect::<Vec<_>>();
+   if !selectors.is_empty() {
+      let (target, format) = only(selectors, "GIF accessory selectors")?;
+      return Ok((target, format, render.start));
+   }
+   // On 2.0.101321 the render reaches the selector only through an
+   // 80-byte wrapper in a function-pointer table, so no direct callee
+   // matches. Fall back to the selector's own shape wherever it is:
+   // functions comparing a stack byte argument (`cmp byte [rsp+disp],
+   // imm8`) that pass the full selector check, exactly one allowed.
+   let mut found = Vec::new();
+   for pattern in [
+      phoenix_hook::pattern::Pattern::new("80 BC 24 ?? ?? ?? ?? ??"),
+      phoenix_hook::pattern::Pattern::new("80 7C 24 ?? ??"),
+   ] {
+      for hit in ix.image.scan(pattern) {
+         if let Some(func) = ix.function(hit)
+            && let Some(format) = accessory_format(ix, abi, func)
+         {
+            found.push((func.start, format));
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   let (target, format) = only(found, "GIF accessory selectors")?;
    Ok((target, format, render.start))
 }
 
@@ -1390,5 +1521,12 @@ mod tests {
       assert_eq!(GifLayout::with_extra([0, 0x18, 0x48, 0x4c, 0x50], extra).unwrap().size, 0x58);
       assert_eq!(GifLayout::with_extra([0, 24, 48, 52, 56], Some(GifExtra::String(64))).unwrap().size, 88);
       assert!(GifLayout::with_extra([0, 0x18, 0x48, 0x4c, 0x50], Some(GifExtra::String(0x40))).is_err());
+      // 2.0.101321: gif_src is a &String at 0x30, one pointer wide.
+      let reference = GifExtra::StringRef(0x30);
+      assert_eq!(
+         GifLayout::with_extra([0, 0x18, 0x48, 0x4c, 0x50], Some(reference)).unwrap().size,
+         0x58
+      );
+      assert_eq!(reference.bytes(), 8);
    }
 }

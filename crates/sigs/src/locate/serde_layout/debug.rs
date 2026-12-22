@@ -206,8 +206,13 @@ fn words(names: &[u8]) -> Vec<(usize, &[u8])> {
    out
 }
 
-/// `name`'s fields as each of its compact `Debug` impls lays them out. The
-/// copies must agree.
+/// `name`'s fields as each of its compact `Debug` impls lays them out.
+///
+/// The copies must agree on names, offsets and each field vtable's size and
+/// alignment: on 2.0.101321 the same impl is duplicated per codegen unit,
+/// so its vtables (and duplicated drop/`fmt` functions) sit at different
+/// addresses in every copy while those agree. The first copy stands for
+/// all; its vtables are the ones downstream checks read.
 pub fn struct_fields(ix: &Index<'_>, name: &[u8]) -> Found<DebugStruct> {
    let mut needle = name.to_vec();
    needle.push(b' ');
@@ -223,7 +228,11 @@ pub fn struct_fields(ix: &Index<'_>, name: &[u8]) -> Found<DebugStruct> {
       }
    }
    match found.as_slice() {
-      [first, rest @ ..] if rest.iter().all(|layout| layout == first) => Ok(first.clone()),
+      [first, rest @ ..]
+         if rest.iter().all(|layout| same_layout(ix, layout, first)) =>
+      {
+         Ok(first.clone())
+      },
       [] => {
          Err(format!(
             "no {} Debug impl",
@@ -238,6 +247,85 @@ pub fn struct_fields(ix: &Index<'_>, name: &[u8]) -> Found<DebugStruct> {
          ))
       },
    }
+}
+
+/// A `Debug` vtable's size and alignment words, the second and third
+/// pointers a `Debug` vtable (`drop`, size, align, `fmt`) carries.
+fn vtable_shape(ix: &Index<'_>, vtable: usize) -> Option<(usize, usize)> {
+   let width = ix.image.pointer_width;
+   Some((
+      ix.image.read_usize(vtable + width)?,
+      ix.image.read_usize(vtable + 2 * width)?,
+   ))
+}
+
+/// Whether two decoded layouts are the same layout: same field names at
+/// the same offsets, with vtables of the same size and alignment (an
+/// unreadable vtable must match by address instead). Duplicated impls
+/// pass this even though every vtable address differs.
+fn same_layout(ix: &Index<'_>, a: &DebugStruct, b: &DebugStruct) -> bool {
+   a.fields.len() == b.fields.len()
+      && a.fields.iter().zip(&b.fields).all(|(x, y)| {
+         x.name == y.name
+            && x.offset == y.offset
+            && match (vtable_shape(ix, x.vtable), vtable_shape(ix, y.vtable)) {
+               (Some(shape_x), Some(shape_y)) => shape_x == shape_y,
+               _ => x.vtable == y.vtable,
+            }
+      })
+}
+
+/// Whether two `Debug` vtables are one type's.
+///
+/// Duplicated vtables sit at different addresses with duplicated `fmt`
+/// functions for local types, so this compares size and alignment and,
+/// where the `fmt` is shared, the `fmt` itself. Equal addresses match.
+pub fn vtable_same(ix: &Index<'_>, a: usize, b: usize) -> bool {
+   a == b
+      || (vtable_shape(ix, a).is_some_and(|shape| Some(shape) == vtable_shape(ix, b))
+         && vtable_fmt(ix, a).is_ok_and(|fmt| Some(fmt) == vtable_fmt(ix, b).ok()))
+}
+
+/// Whether `vtable` is a `&String`'s `Debug` vtable.
+///
+/// As `GifFavorite.gif_src` is on 2.0.101321: one pointer wide with no
+/// drop, whose `fmt` dereferences the pointer and prints the pointee
+/// `String`'s bytes, tail-jumping to the same writer `string_vtable`'s
+/// `fmt` tail-jumps to.
+pub fn string_ref(ix: &Index<'_>, vtable: usize, string_vtable: usize) -> bool {
+   let width = ix.image.pointer_width;
+   vtable_shape(ix, vtable) == Some((width, width))
+      && ix.image.read_usize(vtable) == Some(0)
+      && vtable_fmt(ix, string_vtable).is_ok_and(|string_fmt| {
+         let write = head_at(ix, string_fmt, 8)
+            .iter()
+            .find_map(|step| if let Op::Jump(target) = step.op { Some(target) } else { None });
+         let Some(write) = write else {
+            return false;
+         };
+         let Ok(fmt) = vtable_fmt(ix, vtable) else {
+            return false;
+         };
+         let steps = head_at(ix, fmt, 8);
+         let mut loads = steps.iter().filter_map(|step| match step.op {
+            Op::Load { reg, base, offset, size } => Some((reg, base, offset, size)),
+            _ => None,
+         });
+         let next = loads.by_ref();
+         matches!(
+            (next.next(), next.next(), next.next()),
+            (
+               Some((pointed, base, 0, size)),
+               Some((_, at_ptr, ptr_at, _)),
+               Some((_, at_len, len_at, _)),
+            ) if Some(base) == ix.isa.arg(0)
+               && at_ptr == pointed
+               && at_len == pointed
+               && size == u8::try_from(width).unwrap_or(0)
+               && ptr_at == isize::try_from(width).unwrap_or(-1)
+               && len_at == isize::try_from(2 * width).unwrap_or(-1)
+         ) && steps.iter().any(|step| step.op == Op::Jump(write))
+      })
 }
 
 fn decode_struct(ix: &Index<'_>, steps: &[Step], names_at: usize) -> Option<DebugStruct> {
