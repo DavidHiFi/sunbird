@@ -330,6 +330,22 @@ pub struct WasmDecorator {
    pub title:      String,
 }
 
+/// One section a wasm plugin puts at the top of the DM list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmSection {
+   /// The tag a press on the header reaches the plugin's `ui-handler.on-event` as.
+   pub tag:         u32,
+   pub id:          String,
+   pub title:       String,
+   /// `0xAARRGGBB` for the title and chevron.
+   pub color:       Option<u32>,
+   pub collapsed:   bool,
+   pub badge:       Option<String>,
+   pub channel_ids: Vec<u64>,
+   pub shown_ids:   Vec<u64>,
+   pub rest:        bool,
+}
+
 /// A GPUI key name held with Ctrl or Alt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSpec {
@@ -949,6 +965,11 @@ pub trait Platform: Sync {
    fn set_folder_icon(&self, _id: u64, _folder: u64, _url: &str) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
+
+   /// Replaces plugin `plugin`'s sections at the top of the DM list; an empty
+   /// list puts Discord's order back. A header press reaches
+   /// [`crate::wasm_dm_section_pressed`] with its section's id.
+   fn set_dm_list_sections(&self, _plugin: &str, _sections: &[DmSection]) {}
 
    /// Takes `shortcut` from Discord as wasm shortcut `id`. A press reaches
    /// [`crate::wasm_button_pressed`].

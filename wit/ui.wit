@@ -339,6 +339,28 @@ interface ui {
       buttons: list<panel-button>,
    }
 
+   /// A section at the top of the DM list.
+   record dm-section {
+      /// The tag a press on the section's header reaches `ui-handler.on-event` as.
+      tag: u32,
+      /// The id the section is known by.
+      id: string,
+      title: string,
+      /// 0xAARRGGBB for the title and chevron; Discord's muted header color when none.
+      color: option<u32>,
+      /// Which way the chevron points.
+      collapsed: bool,
+      /// Short text at the header's end, like an unread count.
+      badge: option<string>,
+      /// Every DM and group DM in the section, all taken out of Discord's list.
+      channel-ids: list<snowflake>,
+      /// The rows drawn under the header, in this order.
+      shown-ids: list<snowflake>,
+      /// Marks the catch-all: every DM no other section claims, in Discord's own order. Only the
+      /// last section's is honored.
+      rest: bool,
+   }
+
    /// A panel above the account row at the foot of the channel list. Dropping it takes it down.
    resource user-panel {
       /// Draws it anew, or hides it until the next `update` with `none`.
@@ -440,6 +462,10 @@ interface ui {
    /// id from the user's `guild_folders` settings. The latest picture set for a folder shows, and
    /// until it loads the folder keeps what it drew last. Desktop only.
    set-folder-icon: func(folder: u64, url: string) -> result<mounted, ui-error>;
+   /// Replaces this plugin's collapsible sections at the top of the DM list. One registration is
+   /// active, the latest; an empty list puts Discord's list back, and so does unloading the
+   /// plugin. A press on a section's header sends `press` to its tag. Desktop only.
+   set-dm-list-sections: func(sections: list<dm-section>);
    toast: func(text: string);
    /// A banner inside Discord naming the plugin, or a system notification where Discord shows
    /// none. It closes after a few seconds unless `sticky`.

@@ -1076,6 +1076,10 @@ impl Plugin {
          session.close();
       }
       crate::native::unload(&self.shared.name);
+      crate::wasm::imports::forget_dm_sections(&self.shared.name);
+      if let Some(platform) = crate::platform() {
+         platform.set_dm_list_sections(&self.shared.name, &[]);
+      }
    }
 
    /// Marks a start under `token` failed, unless something overtook it.

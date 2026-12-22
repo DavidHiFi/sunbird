@@ -283,6 +283,37 @@ pub fn set(sections: Vec<Section>) {
    accessories::invalidate_discord_windows();
 }
 
+/// The plugin whose sections are showing, so another plugin's unload clears
+/// nothing.
+static WASM_OWNER: Mutex<Option<String>> = Mutex::new(None);
+
+/// Replaces the sections with those wasm plugin `plugin` set, in the engine's
+/// own terms. An empty list puts Discord's order back, unless another plugin
+/// has since registered sections.
+pub fn set_wasm(plugin: &str, sections: &[phoenix_runtime::DmSection]) {
+   let mut owner = WASM_OWNER.lock().unwrap_or_else(PoisonError::into_inner);
+   if sections.is_empty() && owner.as_deref().is_some_and(|held| held != plugin) {
+      return;
+   }
+   *owner = (!sections.is_empty()).then(|| plugin.to_owned());
+   drop(owner);
+   set(
+      sections
+         .iter()
+         .map(|section| Section {
+            id:          section.id.clone(),
+            title:       section.title.clone(),
+            color:       section.color,
+            collapsed:   section.collapsed,
+            badge:       section.badge.clone(),
+            channel_ids: section.channel_ids.clone(),
+            shown_ids:   section.shown_ids.clone(),
+            rest:        section.rest,
+         })
+         .collect(),
+   );
+}
+
 /// The id of the section whose header carries `token`.
 pub fn section_id(token: u64) -> Option<String> {
    WANTED
@@ -657,7 +688,13 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
       .name("sunbird-dm-sections".to_owned())
       .spawn(move || {
          while let Ok(token) = rx.recv() {
-            if let (Some(id), Some(engine)) = (section_id(token), phoenix_runtime::engine()) {
+            let Some(id) = section_id(token) else {
+               continue;
+            };
+            // A wasm plugin's section first; the JS handle otherwise.
+            if !phoenix_runtime::wasm_dm_section_pressed(&id)
+               && let Some(engine) = phoenix_runtime::engine()
+            {
                js::ui::toggle_dm_section(&engine, &id);
             }
          }

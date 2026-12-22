@@ -84,6 +84,7 @@ pub use platform::{
    Decoration,
    DialogSize,
    DialogSpec,
+   DmSection,
    Face,
    Gesture,
    Glyph,
@@ -725,6 +726,12 @@ pub fn wasm_tab_opened(tab: u64, user: u64) {
 /// Sends a press to the wasm button or shortcut the platform holds as `id`.
 pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
+}
+
+/// A press on the DM list header of section `id`: true when a wasm plugin set
+/// that section, which got the press.
+pub fn wasm_dm_section_pressed(id: &str) -> bool {
+   wasm::imports::dm_section_pressed(id)
 }
 
 /// Runs wasm action `action` on `message`, or its submenu row `child`.

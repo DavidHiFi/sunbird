@@ -51,6 +51,7 @@ use crate::{
    Chosen,
    Control,
    Decoration,
+   DmSection,
    Holding,
    IconSpec,
    MenuEntry,
@@ -2382,6 +2383,50 @@ impl Drop for Mounted {
    }
 }
 
+/// The DM list sections wasm plugins set: each section id's plugin, its
+/// session and the tag its header press goes to. The latest registration is
+/// the active one, like the JS handle.
+static DM_SECTIONS: Mutex<BTreeMap<String, (String, Weak<Session>, u32)>> =
+   Mutex::new(BTreeMap::new());
+
+/// Replaces `plugin`'s held DM sections with `sections`'.
+fn hold_dm_sections(plugin: &str, session: &Weak<Session>, sections: &[DmSection]) {
+   let mut held = lock(&DM_SECTIONS);
+   held.retain(|_, (owner, ..)| owner != plugin);
+   for section in sections {
+      held.insert(
+         section.id.clone(),
+         (plugin.to_owned(), session.clone(), section.tag),
+      );
+   }
+}
+
+/// Forgets plugin `plugin`'s DM sections, so their headers reach nothing.
+pub fn forget_dm_sections(plugin: &str) {
+   lock(&DM_SECTIONS).retain(|_, (owner, ..)| owner != plugin);
+}
+
+/// A press on the header of DM section `id`: true when a wasm plugin set it,
+/// whose `ui-handler.on-event` got the press.
+pub fn dm_section_pressed(id: &str) -> bool {
+   let Some((_, session, tag)) = lock(&DM_SECTIONS).get(id).cloned() else {
+      return false;
+   };
+   let Some(session) = session.upgrade() else {
+      return false;
+   };
+   let place = place_here();
+   session.run(Box::new(move |accessor, exports| {
+      Box::pin(async move {
+         match exports.ui.as_ref() {
+            Some(handler) => handler.call_on_event(accessor, tag, UiEvent::Press, place).await,
+            None => Ok(()),
+         }
+      })
+   }));
+   true
+}
+
 /// A `tweaks` switch or hidden view a plugin holds.
 pub struct Held(Holding);
 
@@ -2742,6 +2787,21 @@ fn update_mounted(tree: &Arc<Mutex<NodeData>>) {
          return;
       }
       at = data.parent.upgrade();
+   }
+}
+
+/// A wasm DM list section as the platform sees it.
+fn dm_section(section: ui::DmSection) -> DmSection {
+   DmSection {
+      tag:         section.tag,
+      id:          section.id,
+      title:       section.title,
+      color:       section.color,
+      collapsed:   section.collapsed,
+      badge:       section.badge,
+      channel_ids: section.channel_ids,
+      shown_ids:   section.shown_ids,
+      rest:        section.rest,
    }
 }
 
@@ -3131,6 +3191,15 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::FolderIcon(id))
          .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn set_dm_list_sections(&mut self, sections: Vec<ui::DmSection>) {
+      let Some(platform) = crate::platform() else {
+         return;
+      };
+      let sections = sections.into_iter().map(dm_section).collect::<Vec<_>>();
+      hold_dm_sections(&self.plugin.name, &self.session, &sections);
+      platform.set_dm_list_sections(&self.plugin.name, &sections);
    }
 
    fn open_page(

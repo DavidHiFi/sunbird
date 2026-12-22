@@ -151,6 +151,7 @@ use phoenix_runtime::{
    ButtonStyle,
    ChoiceSpec,
    Decoration,
+   DmSection,
    Error,
    Here,
    Holding,
@@ -991,6 +992,10 @@ impl Platform for Desktop {
       } else {
          Err(UiRefusal::NotFoundInThisBuild)
       }
+   }
+
+   fn set_dm_list_sections(&self, plugin: &str, sections: &[DmSection]) {
+      dm_sections::set_wasm(plugin, sections);
    }
 
    fn add_shortcut(&self, id: u64, mut shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
