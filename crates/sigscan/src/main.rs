@@ -48,6 +48,7 @@ use phoenix_sigs::{
    index::{
       Index,
       Isa,
+      Op,
    },
    ios,
    locate::{
@@ -158,6 +159,11 @@ fn main() -> misstep::Result<()> {
          }
          Ok(())
       },
+      Some("probe-commands") => {
+         let ix = Index::new(image, isa_of(image, parsed.machine()));
+         probe_commands(&ix);
+         Ok(())
+      },
       Some("explain") => {
          let ix = Index::new(image, isa_of(image, parsed.machine()));
          explain(&ix, addr(2)?, base);
@@ -185,6 +191,200 @@ fn main() -> misstep::Result<()> {
       },
       Some(_) => Err(misstep::Report::msg(USAGE)),
    }
+}
+
+/// TEMPORARY probe (stable-commands r5, not shipped): prints every step of
+/// the `commands` locator chain for every location file whose path names a
+/// command/dispatch/executor, plus the `get_pending_reply` entry chain.
+fn probe_commands(ix: &Index<'_>) {
+   println!("=== location files containing command/dispatch/executor ===");
+   let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+   let mut slot_path: HashMap<usize, String> = HashMap::new();
+   let mut path_ptr: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+   for loc in ix.locations() {
+      let path = ix.str_of(loc.file).to_owned();
+      slot_path.insert(loc.file.slot, path.clone());
+      path_ptr.insert(path.clone(), loc.file.ptr);
+      let lower = path.to_ascii_lowercase();
+      if lower.contains("command") || lower.contains("dispatch") || lower.contains("executor") {
+         *counts.entry(path).or_default() += 1;
+      }
+   }
+   for (path, count) in &counts {
+      println!("LOC {count} {path}");
+   }
+   println!("location slots total {}", slot_path.len());
+   let loaded_paths = |start: usize| -> Vec<String> {
+      let Some(func) = ix.function(start) else {
+         return Vec::new();
+      };
+      let mut paths: Vec<String> = func
+         .loads()
+         .into_iter()
+         .filter_map(|at| slot_path.get(&at).cloned())
+         .collect();
+      paths.sort();
+      paths.dedup();
+      paths
+   };
+   let mut suffixes: Vec<String> = vec![
+      "client/src/command.rs".to_owned(),
+      "client/src/rpc/commands.rs".to_owned(),
+   ];
+   for path in counts.keys() {
+      let norm = path.replace('\\', "/");
+      if let Some(at) = norm.find("src/") {
+         suffixes.push(norm[at..].to_owned());
+      }
+   }
+   suffixes.sort();
+   suffixes.dedup();
+   let chain = |start: usize| {
+      for slot in ix.image.pointers_to(start) {
+         let Some(vtable) = slot.checked_sub(0x18) else {
+            continue;
+         };
+         let align = ix.image.read_usize(vtable + 0x10);
+         let align_ok = align.is_some_and(|align| align.is_power_of_two() && align <= 64);
+         let loaders: Vec<usize> = ix.loaders(vtable..vtable + 1).into_iter().map(|func| func.start).collect();
+         println!(
+            "  VT slot={slot:#x} vtable={vtable:#x} align={align:?} align_ok={align_ok} loaders={loaders:x?}"
+         );
+         for loader in &loaders {
+            let by: Vec<usize> = ix.loaders(*loader..*loader + 1).into_iter().map(|func| func.start).collect();
+            println!("    LOADER {loader:#x} loaded_by={by:x?} main_filter={}", !by.is_empty());
+         }
+      }
+   };
+   for suffix in &suffixes {
+      let polls: Vec<(usize, usize, Vec<usize>, usize)> = ix
+         .source(suffix)
+         .into_iter()
+         .map(|func| (func.start, func.size(), func.calls(), func.callers().len()))
+         .collect();
+      println!("=== SRC {suffix} polls={} ===", polls.len());
+      for (start, size, calls, callers) in &polls {
+         println!(
+            "POLL {start:#x} size={size} callers={callers} loaded_paths={:?}",
+            loaded_paths(*start)
+         );
+         println!("  calls {calls:x?}");
+         chain(*start);
+      }
+   }
+   println!("=== functions loading a command path string itself ===");
+   for (path, ptr) in &path_ptr {
+      if !path.to_ascii_lowercase().contains("command") {
+         continue;
+      }
+      let funcs: Vec<(usize, usize, usize)> = ix
+         .loaders(*ptr..*ptr + 1)
+         .into_iter()
+         .map(|func| (func.start, func.size(), func.callers().len()))
+         .collect();
+      println!("STRLOAD path={path} ptr={ptr:#x} funcs={}", funcs.len());
+      for (start, size, callers) in &funcs {
+         println!("  SLOTFUNC {start:#x} size={size} callers={callers}");
+         chain(*start);
+      }
+   }
+   println!("=== get_pending_reply entries ===");
+   let name = b"get_pending_reply";
+   let mut rows: Vec<usize> = Vec::new();
+   for at in ix.image.find_data(name) {
+      for row in ix.image.pointers_to(at) {
+         if ix.image.read_usize(row + 8) == Some(name.len()) {
+            if let Some(entry) = ix.image.read_usize(row + 16) {
+               if ix.function(entry).is_some_and(|func| func.start == entry) {
+                  rows.push(entry);
+               }
+            }
+         }
+      }
+   }
+   rows.sort_unstable();
+   rows.dedup();
+   println!("entries {rows:x?}");
+   for entry in &rows {
+      let Some(func) = ix.function(*entry) else {
+         continue;
+      };
+      let vtable = func.flat_steps().iter().rev().find_map(|step| match step.op {
+         Op::Addr { target, .. } => Some(target),
+         _ => None,
+      });
+      println!(
+         "ENTRY {entry:#x} size={} vtable={vtable:#x?} loaded_paths={:?}",
+         func.size(),
+         loaded_paths(*entry)
+      );
+      if let Some(vtable) = vtable {
+         let poll = ix.image.read_usize(vtable + 0x18);
+         println!("  poll={poll:#x?}");
+         if let Some(poll) = poll {
+            if let Some(poll_func) = ix.function(poll) {
+               println!(
+                  "  POLLFUNC {poll:#x} size={} callers={} loaded_paths={:?} calls={:x?}",
+                  poll_func.size(),
+                  poll_func.callers().len(),
+                  loaded_paths(poll),
+                  poll_func.calls()
+               );
+            }
+            for slot in ix.image.pointers_to(poll) {
+               let Some(vt) = slot.checked_sub(0x18) else {
+                  continue;
+               };
+               let loaders: Vec<usize> = ix.loaders(vt..vt + 1).into_iter().map(|func| func.start).collect();
+               println!("  POLLVT slot={slot:#x} vtable={vt:#x} loaders={loaders:x?}");
+            }
+         }
+      }
+   }
+   println!("=== broad constructor scan (small fn, no callers, loads one vtable, address-loaded once) ===");
+   let mut shown = 0usize;
+   for (start, end) in ix.image.functions() {
+      let size = end - start;
+      if size == 0 || size > 0x200 {
+         continue;
+      }
+      let Some(func) = ix.function(start) else {
+         continue;
+      };
+      if func.callers().len() != 0 {
+         continue;
+      }
+      let mut vtables: Vec<usize> = Vec::new();
+      for target in func.loads() {
+         let is_vtable = ix
+            .image
+            .read_usize(target + 0x10)
+            .is_some_and(|align| align.is_power_of_two() && align <= 64)
+            && ix
+               .image
+               .read_usize(target + 0x18)
+               .is_some_and(|at| ix.function(at).is_some_and(|func| func.start == at));
+         if is_vtable {
+            vtables.push(target);
+         }
+      }
+      if vtables.len() != 1 {
+         continue;
+      }
+      let loaders: Vec<usize> = ix.loaders(start..start + 1).into_iter().map(|func| func.start).collect();
+      if loaders.len() != 1 {
+         continue;
+      }
+      let vtable = vtables[0];
+      let poll = ix.image.read_usize(vtable + 0x18).unwrap_or(0);
+      let poll_size = ix.function(poll).map(|poll| poll.size()).unwrap_or(0);
+      shown += 1;
+      println!(
+         "CAND ctor={start:#x} size={size} vtable={vtable:#x} poll={poll:#x} poll_size={poll_size} loaded_by={loaders:x?} poll_paths={:?}",
+         loaded_paths(poll)
+      );
+   }
+   println!("broad candidates shown={shown}");
 }
 
 const fn isa_of(image: &Image<'_>, machine: Machine) -> Isa {

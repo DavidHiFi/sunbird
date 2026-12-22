@@ -32,14 +32,15 @@ pub struct Commands {
    pub pending_get: Option<usize>,
 }
 
-/// The runner's future polls in `client/src/command.rs`.
-const RUNNER_SOURCE: &str = "client/src/command.rs";
+/// The runner's future polls: `client/src/command.rs` before 2.0.101321,
+/// `client/src/rpc/commands.rs` from 2.0.101321 on.
+const RUNNER_SOURCES: [&str; 2] = ["client/src/command.rs", "client/src/rpc/commands.rs"];
 /// `Box<dyn Future>` vtables: drop, size, align, then `poll`.
 const POLL: usize = 0x18;
 const ALIGN: usize = 0x10;
 
-/// The runner loads the vtable of a future whose poll sits in
-/// `client/src/command.rs`, and `main` loads the runner's own address.
+/// The runner loads the vtable of a future whose poll sits in one of
+/// [`RUNNER_SOURCES`], and `main` loads the runner's own address.
 ///
 /// The getter is the store function the `get_pending_reply` command calls
 /// with the command's client, which every command entry stores just past the
@@ -51,10 +52,14 @@ const ALIGN: usize = 0x10;
 /// poll:  mov rsi, [state + args]; ..; mov rcx, rsi; call store function
 /// ```
 pub fn commands(ix: &Index<'_>) -> Found<Commands> {
-   let runners = ix
-      .source(RUNNER_SOURCE)
+   let runners = RUNNER_SOURCES
       .iter()
-      .flat_map(|poll| future_vtables(ix, poll.start))
+      .flat_map(|source| {
+         ix.source(source)
+            .iter()
+            .flat_map(|poll| future_vtables(ix, poll.start))
+            .collect::<Vec<_>>()
+      })
       .flat_map(|vtable| {
          ix.loaders(vtable..vtable + 1)
             .iter()
