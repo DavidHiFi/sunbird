@@ -121,6 +121,8 @@ pub mod video;
 #[cfg(desktop_locators)]
 pub mod viewer_wheel;
 #[cfg(desktop_locators)]
+pub mod voice_panel;
+#[cfg(desktop_locators)]
 pub mod views;
 #[cfg(desktop_locators)]
 pub mod titlebar;
@@ -1638,6 +1640,19 @@ pub const LOCATORS: &[Locator] = &[
                found.wrap, found.wrapper
             )
          })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice panel",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("arm64 not supported yet".to_owned());
+         }
+         let found = voice_panel::voice_panel(ix)?;
+         hookable(ix, found.render)
+            .map(|render| format!("render {render}, Div::id::<ElementId> {:#x}", found.element_id))
       },
    },
    #[cfg(desktop_locators)]

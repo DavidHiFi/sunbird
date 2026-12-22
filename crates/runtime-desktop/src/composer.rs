@@ -491,10 +491,11 @@ pub mod buttons {
          // SAFETY: `out` holds the div `Div::id` just returned.
          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
       }
+      #[cfg(x86_desktop)]
+      crate::voice_panel::note(id, out);
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
-      if in_panel
-         && CHEVRONS_HIDDEN.load(Ordering::Acquire)
+      if CHEVRONS_HIDDEN.load(Ordering::Acquire)
          && (id == b"account-input-menu" || id == b"account-output-menu")
       {
          // SAFETY: `out` holds the div `Div::id` just returned.
