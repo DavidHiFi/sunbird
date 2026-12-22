@@ -702,6 +702,27 @@ pub fn wasm_composer_changed(composer: &ComposerText, channel: Option<u64>) {
    wasm::composer::changed(composer, channel);
 }
 
+/// Whether a wasm plugin takes dropped or pasted files.
+#[must_use]
+pub fn wasm_hooks_files() -> bool {
+   wasm::files::hooked()
+}
+
+/// The wasm hook taking each of `files` (its name and size, or `None` for one
+/// that is no file), or `None` where Discord keeps it. `pasted` when they came
+/// by Ctrl+V rather than a drop.
+#[must_use]
+pub fn wasm_file_takers(files: &[Option<(String, u64)>], pasted: bool) -> Vec<Option<u64>> {
+   wasm::files::takers(files, pasted)
+}
+
+/// Gives `taken`, each a hook from [`wasm_file_takers`] and the file's path,
+/// to the plugins that took them. Reads the files on its own thread and
+/// returns at once.
+pub fn wasm_files_taken(taken: Vec<(u64, PathBuf)>, channel: Option<u64>) {
+   wasm::files::taken(taken, channel);
+}
+
 /// What the wasm plugins asking about double taps start on `message`, the
 /// message's JSON. `None` modifiers means a touch gesture. Blocks on each
 /// plugin in turn.

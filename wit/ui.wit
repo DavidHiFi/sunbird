@@ -2,7 +2,7 @@ package sunbird:plugin@0.1.0;
 
 /// Handlers name the node, list or decorator that fired by the `tag` it was created with.
 interface ui {
-   use types.{icon, rgb, snowflake, place, composer-text};
+   use types.{icon, rgb, snowflake, place, composer-text, file-data};
 
    enum space { none, xs, sm, md, lg, xl }
    enum align { start, center, end, stretch }
@@ -393,6 +393,14 @@ interface ui {
    /// and writes them there. False when the user cancels. `name` loses any folders and
    /// characters Windows refuses, and must keep at least one. Desktop on Windows only.
    save-file: async func(name: string, bytes: list<u8>) -> result<bool, ui-error>;
+   /// Asks for files with Windows' Open dialog titled `title`, offering `extensions` (no dots)
+   /// first when given, and reads them. One file unless `multiple`. An empty list when the user
+   /// cancels. `invalid` when the files hold over 256 MiB together. Desktop on Windows only.
+   pick-files: async func(title: string, extensions: list<string>, multiple: bool) -> result<list<file-data>, ui-error>;
+   /// Adds `files` (1 to 10, at most 256 MiB together) to the open channel's upload list, as
+   /// dropping them on Discord does, so the user sees them and sends them with the message.
+   /// Names lose any folders and characters Windows refuses. Desktop on Windows only.
+   attach-files: func(files: list<file-data>) -> result<_, ui-error>;
 
    /// The channel open on screen, which composer and header buttons act on.
    current-place: func() -> place;

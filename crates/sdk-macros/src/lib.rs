@@ -897,7 +897,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
       Handler {
          export:  "composer-handler",
          grant:   Some(("messages", messages)),
-         methods: &["pasted", "composer_changed"],
+         methods: &["pasted", "composer_changed", "files_taken"],
          items:   quote! {
             /// Text to paste in place of `text`, from a
             /// `messages::hook_pastes` with `tag`, or `None` to let Discord
@@ -911,6 +911,15 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
             async fn composer_changed(
                _tag: Tag,
                _composer: #imports::types::ComposerText,
+               _place: #imports::types::Place,
+            ) {
+            }
+
+            /// The files a `messages::hook_files` with `tag` took from one
+            /// drop or paste. Discord never sees them.
+            async fn files_taken(
+               _tag: Tag,
+               _files: Vec<#imports::types::FileData>,
                _place: #imports::types::Place,
             ) {
             }
@@ -934,6 +943,17 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                      return;
                   };
                   <#ty as Plugin>::composer_changed(tag, composer, place).await;
+               }
+
+               async fn on_files(
+                  tag: u32,
+                  files: Vec<#imports::types::FileData>,
+                  place: #imports::types::Place,
+               ) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::files_taken(tag, files, place).await;
                }
             }
          },
