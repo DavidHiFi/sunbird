@@ -61,6 +61,8 @@ pub struct Desktop<'js> {
    /// `phoenix.ui.addSettingsPageDecoration` callbacks, once Desktop offers
    /// them.
    pub settings:         RefCell<Vec<DesktopMember<'js>>>,
+   /// `phoenix.ui.addProfileRoleDecoration` callbacks.
+   pub profile:          RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` callbacks.
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
@@ -98,6 +100,7 @@ impl<'js> Desktop<'js> {
          Place::Headers => &self.headers,
          Place::Channels => &self.channels,
          Place::Settings => &self.settings,
+         Place::Profile => &self.profile,
       }
    }
 }

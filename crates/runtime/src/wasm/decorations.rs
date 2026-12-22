@@ -22,7 +22,10 @@ use crate::{
    WasmDecorator,
    wasm::{
       Guest,
-      bindings::sunbird::plugin::ui,
+      bindings::{
+         exports::sunbird::plugin::ui_handler,
+         sunbird::plugin::ui,
+      },
       lock,
       session::Session,
    },
@@ -37,7 +40,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
+static COUNTS: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -52,6 +55,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::MessageContentMarkup => 8,
       Decoration::MessageText => 9,
       Decoration::SettingsPage => 10,
+      Decoration::ProfileRole => 11,
    }
 }
 
@@ -70,6 +74,7 @@ pub fn named(name: &str) -> Option<Decoration> {
       "channel-end" => Decoration::ChannelEnd,
       "server-tooltip" => Decoration::ServerTooltip,
       "settings-page" => Decoration::SettingsPage,
+      "profile-role" => Decoration::ProfileRole,
       _ => return None,
    })
 }
@@ -198,7 +203,34 @@ pub fn render_one(decorator: u64, id: u64) -> Option<Rendered> {
       priority,
       pieces,
       tint: rendered.tint,
+      decorator: Some(decorator),
    })
+}
+
+/// Sends `press` to decorator `decorator`'s plugin, from a button it drew in a
+/// place that presses rows back (`profile-role`). Does nothing once its plugin
+/// is gone.
+pub fn press(decorator: u64) {
+   let (session, tag) = lock(&REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.decorator.id == decorator)
+      .map_or((None, 0), |registration| (registration.session.upgrade(), registration.tag));
+   let Some(session) = session else {
+      return;
+   };
+   let place = crate::wasm::imports::place_here();
+   session.run(Box::new(move |accessor, exports| {
+      Box::pin(async move {
+         match exports.ui.as_ref() {
+            Some(handler) => {
+               handler
+                  .call_on_event(accessor, tag, ui_handler::Event::Press, place)
+                  .await
+            },
+            None => Ok(()),
+         }
+      })
+   }));
 }
 
 impl From<ui::Glyph> for Glyph {
@@ -244,6 +276,7 @@ mod tests {
          Decoration::MessageContentMarkup,
          Decoration::MessageText,
          Decoration::SettingsPage,
+         Decoration::ProfileRole,
       ];
       let mut slots = places.map(slot).to_vec();
       slots.sort_unstable();

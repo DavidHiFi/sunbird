@@ -79,6 +79,8 @@ pub enum Place {
    Channels,
    /// At the top of Discord's settings pages, keyed by page number.
    Settings,
+   /// In the profile popout, keyed by the profile's user id.
+   Profile,
 }
 
 impl Place {
@@ -93,6 +95,7 @@ impl Place {
          Self::Headers => crate::accessories::redraw(),
          Self::Channels => crate::channels::redraw_soon(),
          Self::Settings => crate::settings::refresh(),
+         Self::Profile => crate::accessories::invalidate_discord_windows(),
       }
    }
 
@@ -105,6 +108,7 @@ impl Place {
             &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
          },
          Self::Settings => &[(Decoration::SettingsPage, Side::Start)],
+         Self::Profile => &[(Decoration::ProfileRole, Side::Start)],
       }
    }
 
@@ -115,6 +119,7 @@ impl Place {
          Decoration::AuthorName => Some(Self::Headers),
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
          Decoration::SettingsPage => Some(Self::Settings),
+         Decoration::ProfileRole => Some(Self::Profile),
          Decoration::MessageContent
          | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
@@ -130,6 +135,7 @@ impl Place {
          Self::Headers => &HEADERS,
          Self::Channels => &CHANNELS,
          Self::Settings => &SETTINGS,
+         Self::Profile => &PROFILE,
       }
    }
 }
@@ -149,6 +155,7 @@ pub static MEMBERS: Decorations = Decorations::new(Place::Members);
 pub static HEADERS: Decorations = Decorations::new(Place::Headers);
 pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
 pub static SETTINGS: Decorations = Decorations::new(Place::Settings);
+pub static PROFILE: Decorations = Decorations::new(Place::Profile);
 
 impl Decorations {
    const fn new(place: Place) -> Self {
@@ -240,6 +247,7 @@ impl Decorations {
             Place::Headers => "sunbird-headers",
             Place::Channels => "sunbird-channels",
             Place::Settings => "sunbird-settings",
+            Place::Profile => "sunbird-profile",
          };
          let _ = std::thread::Builder::new()
             .name(name.to_owned())

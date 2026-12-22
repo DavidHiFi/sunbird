@@ -119,6 +119,8 @@ pub struct RenderedAccessory {
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
+   /// The wasm decorator that drew it, for places that press its rows.
+   pub decorator:  Option<u64>,
 }
 
 /// Where a channel decoration draws in its row.
@@ -147,6 +149,7 @@ impl RenderedAccessory {
          side,
          header: false,
          markup: None,
+         decorator: rendered.decorator,
       }
    }
 

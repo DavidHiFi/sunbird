@@ -17,6 +17,7 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
+         AtomicU8,
          AtomicU64,
          AtomicUsize,
          Ordering,
@@ -179,6 +180,9 @@ fn invalidate(entries: &[usize]) {
 /// list if plugins hit it.
 static SLOTS: [(AtomicUsize, AtomicUsize); DETOURS.len()] =
    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; DETOURS.len()];
+/// What each slot does after the original wrote its element: 0 draws the
+/// plugins' patches, 1 draws the profile's role rows.
+static KINDS: [AtomicU8; DETOURS.len()] = [const { AtomicU8::new(0) }; DETOURS.len()];
 static HOOKING: Mutex<()> = Mutex::new(());
 
 macro_rules! detours {
@@ -188,15 +192,16 @@ macro_rules! detours {
 }
 detours!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
 
-/// Hooks render entry `entry`, once. A hook goes in while Discord runs, as
-/// `phoenix.native.hook` does.
-fn hook(entry: usize) -> Result<(), String> {
+/// Hooks render entry `entry`, once, and returns its slot. A hook goes in
+/// while Discord runs, as `phoenix.native.hook` does.
+fn hook(entry: usize) -> Result<usize, String> {
    let _held = HOOKING.lock().unwrap_or_else(PoisonError::into_inner);
-   if SLOTS
+   if let Some((slot, _)) = SLOTS
       .iter()
-      .any(|(hooked, _)| hooked.load(Ordering::Acquire) == entry)
+      .enumerate()
+      .find(|(_, (hooked, _))| hooked.load(Ordering::Acquire) == entry)
    {
-      return Ok(());
+      return Ok(slot);
    }
    let slot = SLOTS
       .iter()
@@ -211,6 +216,16 @@ fn hook(entry: usize) -> Result<(), String> {
       .map_err(|err| format!("hooking {entry:#x}: {err}"))?;
    SLOTS[slot].1.store(orig, Ordering::Release);
    SLOTS[slot].0.store(entry, Ordering::Release);
+   Ok(slot)
+}
+
+/// Hooks the render entries of the view `name` and draws the profile's role
+/// rows into each element they write.
+pub fn add_wrapper(name: &str) -> Result<(), String> {
+   for entry in entries(name)? {
+      let slot = hook(entry)?;
+      KINDS[slot].store(1, Ordering::Release);
+   }
    Ok(())
 }
 
@@ -237,7 +252,10 @@ unsafe extern "C" fn detour<const SLOT: usize>(
          );
       }
    }
-   let _ = panic::catch_unwind(AssertUnwindSafe(|| wrap(entry, out)));
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| match KINDS[SLOT].load(Ordering::Acquire) {
+      1 => crate::profile::wrap_element(out),
+      _ => wrap(entry, out),
+   }));
    ret
 }
 

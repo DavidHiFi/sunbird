@@ -292,5 +292,8 @@ names! {
       /// At the top of Discord's settings page, on Desktop. The id is the page's
       /// number, which `platform::settings_page_name` names.
       SettingsPage = "settings-page",
+      /// In the profile popout, on Desktop, one row per decorator: each piece is a button
+      /// that sends `press` to its decorator's tag. The id is the profile's user.
+      ProfileRole = "profile-role",
    }
 }

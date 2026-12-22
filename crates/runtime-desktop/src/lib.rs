@@ -82,6 +82,7 @@ mod observers;
 mod onboarding;
 mod os;
 mod pending_delete;
+mod profile;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod place_watch;
 mod reactions;
@@ -536,6 +537,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    composer::buttons::read_layout(home);
    if X86_CODE {
       views::install(&ix);
+      feature("profile_roles", profile::install);
    }
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
@@ -1253,6 +1255,11 @@ impl Platform for Desktop {
       settings::page_name(page)
    }
 
+   fn profile_user(&self) -> Option<u64> {
+      let user = profile::viewed_user();
+      (user >= members::MIN_SNOWFLAKE).then_some(user)
+   }
+
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       double_click::set_wasm_active(on);
       Ok(())
@@ -1911,7 +1918,8 @@ fn redecorate(decoration: Decoration, id: Option<u64>) {
       | Decoration::AuthorName
       | Decoration::ChannelStart
       | Decoration::ChannelEnd
-      | Decoration::SettingsPage => {
+      | Decoration::SettingsPage
+      | Decoration::ProfileRole => {
          if let Some(place) = members::Place::of(decoration) {
             place.decorations().redecorate(id);
          }

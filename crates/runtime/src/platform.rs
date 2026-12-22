@@ -272,6 +272,9 @@ pub enum Decoration {
    /// At the top of Discord's settings page, by page number, which
    /// [`crate::platform::Platform::settings_page_name`] names. Desktop only.
    SettingsPage,
+   /// In the profile popout, by user id. Desktop only: each decorator's pieces
+   /// draw as buttons that press its tag.
+   ProfileRole,
 }
 
 /// An icon a decoration draws, filled with `color` (32-bit ARGB). Phones show
@@ -296,9 +299,11 @@ pub struct Piece {
 /// What one wasm decorator drew for one item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
-   pub priority: i32,
-   pub pieces:   Vec<Piece>,
-   pub tint:     Option<u32>,
+   pub priority:  i32,
+   pub pieces:    Vec<Piece>,
+   pub tint:      Option<u32>,
+   /// The decorator that drew it, for places that press its rows back to it.
+   pub decorator: Option<u64>,
 }
 
 impl Rendered {
@@ -1003,6 +1008,11 @@ pub trait Platform: Sync {
 
    /// The name Discord shows for settings page `page`, once that page drew.
    fn settings_page_name(&self, _page: u8) -> Option<String> {
+      None
+   }
+
+   /// The user whose profile popout is open, once one opened.
+   fn profile_user(&self) -> Option<u64> {
       None
    }
 

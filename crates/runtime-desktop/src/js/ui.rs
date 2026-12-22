@@ -216,6 +216,7 @@ fn parse_rendered(
          side: Side::Start,
          header: false,
          markup: None,
+         decorator: None,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -256,6 +257,7 @@ fn parse_rendered(
          side: Side::Start,
          header: false,
          markup,
+         decorator: None,
       });
    }
    None
@@ -436,6 +438,7 @@ const fn api_name(place: Place) -> &'static str {
       Place::Headers => "addMessageHeaderDecoration",
       Place::Channels => "addChannelDecoration",
       Place::Settings => "addSettingsPageDecoration",
+      Place::Profile => "addProfileRoleDecoration",
    }
 }
 
@@ -3170,3 +3173,4 @@ pub fn on_send<'js>(
       }
    })
 }
+

@@ -399,6 +399,8 @@ interface ui {
    /// The name Discord shows for settings page `page`, like "Permissions", on
    /// Desktop, or none before that page first drew.
    settings-page-name: func(page: u8) -> option<string>;
+   /// The user whose profile popout is open on Desktop, or none before one opened.
+   profile-user: func() -> option<snowflake>;
    /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
    /// on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;

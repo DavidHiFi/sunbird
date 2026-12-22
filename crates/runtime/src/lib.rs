@@ -727,6 +727,12 @@ pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }
 
+/// Sends a press to wasm decorator `decorator`'s plugin, from a row it drew
+/// in a place that presses rows back.
+pub fn wasm_decorator_pressed(decorator: u64) {
+   wasm::decorations::press(decorator);
+}
+
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
 pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
    wasm::actions::press(action, child, message);
