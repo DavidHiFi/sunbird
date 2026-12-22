@@ -113,8 +113,9 @@ fn glass_rows(b: &Builder, config: &WindowConfig) -> Vec<RawDiv> {
          "sunbird-window-shade",
          "Panel shade",
          &format!(
-            "How much of their own colour Discord's panels keep over the glass, 0 to {MAX_SHADE} \
-             percent. 0 makes the titlebar and the window one sheet."
+            "How much of their own colour Discord's panels (side bars, lists, cards) keep over \
+             the glass, 0 to {MAX_SHADE} percent. The window behind the titlebar stays clear at \
+             every value; 0 makes the panels one sheet too."
          ),
          &format!("{}%", config.shade),
          BtnVariant::Secondary,
@@ -276,22 +277,38 @@ pub(super) fn run(step: WindowStep) {
       WindowStep::Icon(Icon::Custom) if window::load().icon_path.is_empty() => pick_icon(),
       WindowStep::Icon(icon) => window::update(|config| config.icon = icon),
       WindowStep::PickIcon => pick_icon(),
-      WindowStep::Tint => prompt("Glass tint, as #rrggbb (default #11111b)", |text| {
-         let color = phoenix_themes::parse_css_color(text.trim())
-            .ok_or("That is not a colour. Try one like #11111b.")?;
-         window::update(|config| config.tint = color.with_alpha(u8::MAX));
-         Ok(())
-      }),
-      WindowStep::Strength => prompt("Tint strength, 0 to 100 (default 55)", |text| {
-         let value = percent(text, 100)?;
-         window::update(|config| config.strength = value);
-         Ok(())
-      }),
-      WindowStep::Shade => prompt("Panel shade, 0 to 65 (default 0)", |text| {
-         let value = percent(text, MAX_SHADE)?;
-         window::update(|config| config.shade = value);
-         Ok(())
-      }),
+      WindowStep::Tint => {
+         let defaults = WindowConfig::default();
+         let title = format!(
+            "Glass tint, as #rrggbb (default {})",
+            window::hex(defaults.tint)
+         );
+         prompt(&title, |text| {
+            let color = phoenix_themes::parse_css_color(text.trim())
+               .ok_or("That is not a colour. Try one like #1e1e2e.")?;
+            window::update(|config| config.tint = color.with_alpha(u8::MAX));
+            Ok(())
+         });
+      },
+      WindowStep::Strength => {
+         let defaults = WindowConfig::default();
+         prompt(&format!("Tint strength, 0 to 100 (default {})", defaults.strength), |text| {
+            let value = percent(text, 100)?;
+            window::update(|config| config.strength = value);
+            Ok(())
+         });
+      },
+      WindowStep::Shade => {
+         let defaults = WindowConfig::default();
+         prompt(
+            &format!("Panel shade, 0 to {MAX_SHADE} (default {})", defaults.shade),
+            |text| {
+               let value = percent(text, MAX_SHADE)?;
+               window::update(|config| config.shade = value);
+               Ok(())
+            },
+         );
+      },
       WindowStep::Reset => {
          window::reset();
          phoenix_ui_desktop::toast("Window settings are back to their defaults.");

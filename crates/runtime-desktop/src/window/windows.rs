@@ -425,7 +425,10 @@ unsafe extern "C" fn strip(
    let original = *STRIP.wait();
    // SAFETY: forwards Discord's own call.
    let ret = unsafe { original(out, a, b, c) };
-   if FRAMED.load(Ordering::Acquire) {
+   // The setting, not the window's frame state: a strip rendered before the
+   // first window is dressed is cached by its view, so checking `FRAMED`
+   // would leave it drawn under the caption for good.
+   if NATIVE.load(Ordering::Acquire) {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: the builder wrote a whole `AnyElement` to `out`, which
          // moves into the hidden holder and comes back as its element.

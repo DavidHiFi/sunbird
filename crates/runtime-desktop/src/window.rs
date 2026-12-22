@@ -85,7 +85,8 @@ pub struct WindowConfig {
    /// How strongly the tint covers the blur, 0 to 100 percent.
    pub strength:        u8,
    /// How much of their own colour panels keep over the glass, 0 to
-   /// [`MAX_SHADE`] percent. Zero makes the titlebar and body one sheet.
+   /// [`MAX_SHADE`] percent. The window's main surface stays clear at every
+   /// value, so the titlebar joins it; zero makes the panels one sheet too.
    pub shade:           u8,
    pub unfocused:       Unfocused,
    /// Keeps the glass on battery saver, which otherwise turns it solid.
@@ -105,17 +106,20 @@ pub struct WindowConfig {
 /// The most panel shade the setting allows, past which glass reads flat.
 pub const MAX_SHADE: u8 = 65;
 
-/// Catppuccin Mocha's crust, the house glass tint.
-const CRUST: Color = Color::rgb(0x11, 0x11, 0x1b);
+/// Catppuccin Mocha's base, the house glass tint. The same colour as the
+/// theme's main surface, so the tinted titlebar meets it without a step.
+const MOCHA: Color = Color::rgb(0x1e, 0x1e, 0x2e);
 
 impl Default for WindowConfig {
    fn default() -> Self {
       Self {
          native_titlebar: true,
          glass:           Glass::Frosted,
-         tint:            CRUST,
-         strength:        55,
-         shade:           0,
+         tint:            MOCHA,
+         // Measured on a live window against the caption: a heavier tint
+         // reads darker than the titlebar, a lighter one lighter.
+         strength:        25,
+         shade:           50,
          unfocused:       Unfocused::Keep,
          battery_glass:   false,
          corners:         Corners::Round,
