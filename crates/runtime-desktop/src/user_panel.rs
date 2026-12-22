@@ -262,21 +262,42 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
       }
    }
    let cards = if ours { CARDS.take() } else { Vec::new() };
-   if !cards.is_empty() && !stack.is_null() {
+   let below = if ours { below_name() } else { None };
+   if (!cards.is_empty() || below.is_some()) && !stack.is_null() {
       // SAFETY: `stack` is the render's finished stack `Div`, which the locator
       // checked the wrap call takes, and gets back the div it becomes. Appended
       // after Discord's children, the panels paint over the account area's
       // background.
       // Discord's local need not be as aligned as `RawDiv`'s scratch buffer.
       unsafe {
-         let div = cards
+         let mut div = cards
             .into_iter()
             .fold(stack.cast::<RawDiv>().read_unaligned(), push_div);
+         if let Some(below) = below {
+            div = push_div(div, below);
+         }
          stack.cast::<RawDiv>().write_unaligned(div);
       }
    }
    // SAFETY: forwards the wrap call's own arguments.
    unsafe { wrap(slot, stack, rc) }
+}
+
+/// Where a name starts in the account row: its padding, the avatar and the
+/// gap after it, at 100% zoom.
+const NAME_LEAD_PX: f32 = 51.0;
+
+/// The account panel's `after` rows (`phoenix.ui.patchView` on `PanelView`)
+/// as the stack's last child, under the account row and lined up with the
+/// name.
+fn below_name() -> Option<RawDiv> {
+   let mut row = crate::views::panel_after()?;
+   let mut holder = raw_div()?;
+   style_div(&mut holder, |s| {
+      s.length(s.at.padding[3], zoomed(NAME_LEAD_PX));
+      s.length(s.at.padding[2], zoomed(4.0));
+   });
+   push_any(&mut holder, &mut row).then_some(holder)
 }
 
 /// Whether the user panel render is hooked, so panels draw.

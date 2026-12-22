@@ -58,12 +58,24 @@ pub struct Spec {
 static FOUND: OnceLock<Vec<ViewEntry>> = OnceLock::new();
 static PATCHES: Mutex<Vec<Patch>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
+/// The account panel's render entry. Its root is the user area's outer holder,
+/// where an `after` row lands at the holder's top left corner over the server
+/// rail, so the user panel takes those rows into its stack instead, under the
+/// account row.
+static PANEL_ENTRY: AtomicUsize = AtomicUsize::new(0);
 
 /// The views of this build, from `prepare`.
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
    match crate::located::VIEWS.get(ix) {
       Ok(found) => {
          log::info!("views: {} named render entries", found.entries.len());
+         if let Some(panel) = found
+            .entries
+            .iter()
+            .find(|entry| entry.name.ends_with("::user_panel_view::PanelView"))
+         {
+            PANEL_ENTRY.store(panel.render, Ordering::Release);
+         }
          let _ = FOUND.set(found.entries);
       },
       Err(err) => log::warn!("views: {err}, phoenix.ui.patchView stays off"),
@@ -260,11 +272,35 @@ fn wrap(entry: usize, out: *mut RawAnyElement) {
    if !any {
       return;
    }
+   // The user panel draws the account panel's `after` rows in its stack.
+   if entry != 0 && entry == PANEL_ENTRY.load(Ordering::Acquire) && crate::user_panel::hooked() {
+      after.clear();
+      if before.is_empty() && !hidden {
+         return;
+      }
+   }
    let (Some(before), Some(after)) = (row(&before), row(&after)) else {
       return;
    };
    // SAFETY: `out` holds the element the render entry just wrote.
    unsafe { insert(out, before, after, hidden) };
+}
+
+/// The account panel's `after` rows as one row for the user panel's stack,
+/// none when no patch adds any.
+pub fn panel_after() -> Option<RawAnyElement> {
+   let entry = PANEL_ENTRY.load(Ordering::Acquire);
+   if entry == 0 {
+      return None;
+   }
+   let after: Vec<Piece> = PATCHES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .filter(|patch| patch.entries.contains(&entry))
+      .flat_map(|patch| patch.after.iter().cloned())
+      .collect();
+   row(&after)?.pop()
 }
 
 /// Draws `before` first and `after` last around the element at `out`, into the
