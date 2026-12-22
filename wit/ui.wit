@@ -369,7 +369,9 @@ interface ui {
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
    /// At `message-content-markup`, a piece's text is Discord markup (mentions, emojis, timestamps
    /// and markdown) drawn like a message in the message's server and channel, and phones show it
-   /// as plain text.
+   /// as plain text. The profile places (`profile-banner`, `profile-joined`,
+   /// `profile-connections`) draw in the profile popout on Desktop, keyed by the profile's user
+   /// id, and `profile-banner` draws its content in place of Discord's banner.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
@@ -382,8 +384,8 @@ interface ui {
    /// of at most 2048 bytes. The host can also refuse rows when its shared list is full.
    add-completions: func(rows: list<completion>) -> result<completions, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
-   /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
-   /// Desktop draws none.
+   /// A section headed `title` on profiles, drawn through `ui-handler.render` per user id.
+   /// Phones draw it on the profile page and Desktop in the profile popout.
    add-profile-section: func(tag: u32, title: string, priority: s32) -> result<decorator, ui-error>;
    /// Without `message`, a list of `options` like Discord's message menu. With it, a dialog
    /// with the text and up to three buttons, the first the main one. The index picked, or

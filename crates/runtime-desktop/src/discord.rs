@@ -1640,6 +1640,7 @@ fn observe(
    // The account switched to starts sending requests at once, whatever page
    // it opens on.
    phoenix_runtime::account::nudge();
+   crate::profile::note_request(method, url);
    let path = api_path(url);
    let channel = path
       .filter(|_| method.eq_ignore_ascii_case("POST"))

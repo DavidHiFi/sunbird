@@ -77,6 +77,14 @@ pub enum Place {
    Headers,
    /// Before channel names in the channel list, keyed by channel id.
    Channels,
+   /// A section in a profile popout.
+   ProfileSection,
+   /// The banner of a profile popout, in place of Discord's.
+   ProfileBanner,
+   /// Under the joined date of a profile popout.
+   ProfileJoined,
+   /// Under the connections of a profile popout.
+   ProfileConnections,
 }
 
 impl Place {
@@ -90,6 +98,10 @@ impl Place {
          },
          Self::Headers => crate::accessories::redraw(),
          Self::Channels => crate::channels::redraw_soon(),
+         Self::ProfileSection
+         | Self::ProfileBanner
+         | Self::ProfileJoined
+         | Self::ProfileConnections => crate::accessories::invalidate_discord_windows(),
       }
    }
 
@@ -101,6 +113,10 @@ impl Place {
          Self::Channels => {
             &[(Decoration::ChannelStart, Side::Start), (Decoration::ChannelEnd, Side::End)]
          },
+         Self::ProfileSection => &[(Decoration::ProfileSection, Side::Start)],
+         Self::ProfileBanner => &[(Decoration::ProfileBanner, Side::Start)],
+         Self::ProfileJoined => &[(Decoration::ProfileJoined, Side::Start)],
+         Self::ProfileConnections => &[(Decoration::ProfileConnections, Side::Start)],
       }
    }
 
@@ -110,12 +126,15 @@ impl Place {
          Decoration::MemberName => Some(Self::Members),
          Decoration::AuthorName => Some(Self::Headers),
          Decoration::ChannelStart | Decoration::ChannelEnd => Some(Self::Channels),
+         Decoration::ProfileSection => Some(Self::ProfileSection),
+         Decoration::ProfileBanner => Some(Self::ProfileBanner),
+         Decoration::ProfileJoined => Some(Self::ProfileJoined),
+         Decoration::ProfileConnections => Some(Self::ProfileConnections),
          Decoration::MessageContent
          | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
          | Decoration::MessageText
-         | Decoration::ServerTooltip
-         | Decoration::ProfileSection => None,
+         | Decoration::ServerTooltip => None,
       }
    }
 
@@ -124,6 +143,10 @@ impl Place {
          Self::Members => &MEMBERS,
          Self::Headers => &HEADERS,
          Self::Channels => &CHANNELS,
+         Self::ProfileSection => &PROFILE_SECTION,
+         Self::ProfileBanner => &PROFILE_BANNER,
+         Self::ProfileJoined => &PROFILE_JOINED,
+         Self::ProfileConnections => &PROFILE_CONNECTIONS,
       }
    }
 }
@@ -142,6 +165,10 @@ pub struct Decorations {
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
 pub static HEADERS: Decorations = Decorations::new(Place::Headers);
 pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
+pub static PROFILE_SECTION: Decorations = Decorations::new(Place::ProfileSection);
+pub static PROFILE_BANNER: Decorations = Decorations::new(Place::ProfileBanner);
+pub static PROFILE_JOINED: Decorations = Decorations::new(Place::ProfileJoined);
+pub static PROFILE_CONNECTIONS: Decorations = Decorations::new(Place::ProfileConnections);
 
 impl Decorations {
    const fn new(place: Place) -> Self {
@@ -232,6 +259,10 @@ impl Decorations {
             Place::Members => "sunbird-members",
             Place::Headers => "sunbird-headers",
             Place::Channels => "sunbird-channels",
+            Place::ProfileSection => "sunbird-profile-section",
+            Place::ProfileBanner => "sunbird-profile-banner",
+            Place::ProfileJoined => "sunbird-profile-joined",
+            Place::ProfileConnections => "sunbird-profile-connections",
          };
          let _ = std::thread::Builder::new()
             .name(name.to_owned())
