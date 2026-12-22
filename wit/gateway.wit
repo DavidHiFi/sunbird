@@ -55,6 +55,24 @@ interface gateway {
       activities: list<activity>,
    }
 
+   /// A `VOICE_STATE_UPDATE`, resources/voice-state.
+   record voice-state {
+      /// The user whose voice state this is.
+      user: snowflake,
+      guild: option<snowflake>,
+      /// The channel they are in, none when they left voice.
+      channel: option<snowflake>,
+      self-mute: bool,
+      self-deaf: bool,
+      /// Muted or deafened by a moderator.
+      mute: bool,
+      deaf: bool,
+      self-video: bool,
+      self-stream: bool,
+      /// A moderator suppressed them, as in a stage.
+      suppress: bool,
+   }
+
    /// Parsed once by the host and shared by every plugin it reaches.
    resource payload {
       /// The event's dispatch name, like `MESSAGE_CREATE`.
@@ -67,6 +85,11 @@ interface gateway {
       content: func() -> option<string>;
       /// The user, status and activities a `PRESENCE_UPDATE` carries.
       presence: func() -> option<presence>;
+      /// The voice state a `VOICE_STATE_UPDATE` carries.
+      voice-state: func() -> option<voice-state>;
+      /// The voice states a `VOICE_STATE_UPDATE_BATCH` carries, the updated
+      /// ones first and then those that left, whose channel is none.
+      voice-states: func() -> list<voice-state>;
       /// The message a message event carries.
       message: func() -> option<message>;
       /// The channels the event carries: a channel event's own, a guild's, and READY's guilds' and
