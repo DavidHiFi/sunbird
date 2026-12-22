@@ -283,43 +283,6 @@ pub mod buttons {
             .is_empty()
    }
 
-   /// [`account_row`]'s boxes and gaps with nothing drawn or clickable, so
-   /// the room made for the row wraps exactly as the row does.
-   pub fn account_shape() -> Option<RawDiv> {
-      let buttons = ACCOUNT.lock().unwrap_or_else(PoisonError::into_inner);
-      if buttons.is_empty() {
-         return None;
-      }
-      let mut row = h_row(0.0, false)?;
-      style_div(&mut row, |s| {
-         s.lengths(&s.at.gap, gpui_rems(ACCOUNT_GAP_REMS));
-      });
-      for button in buttons.iter() {
-         let mut cell = h_row(0.0, false)?;
-         style_div(&mut cell, |s| {
-            s.lengths(&s.at.padding, gpui_rems(ACCOUNT_PAD_REMS));
-         });
-         let mut inner = raw_div()?;
-         if button.icon.is_some() {
-            style_div(&mut inner, |s| {
-               s.length(s.at.size[0], gpui_rems(ICON_REMS));
-               s.length(s.at.size[1], gpui_rems(ICON_REMS));
-            });
-         } else {
-            style_div(&mut inner, |s| {
-               s.length(s.at.font_size, gpui_px(13.0));
-               s.length(s.at.line_height, gpui_px(18.0));
-               s.hsla(s.at.text_color, [0.0; 4]);
-            });
-            let mut text = str_to_any(&button.label)?;
-            push_any(&mut inner, &mut text);
-         }
-         row = push_div(row, push_div(cell, inner));
-      }
-      drop(buttons);
-      Some(row)
-   }
-
    /// Stops drawing the buttons `ids`, wherever they are.
    pub fn remove(ids: &[u64]) {
       let [composer_changed, account_changed] = [Place::Composer, Place::Account].map(|place| {
@@ -491,10 +454,11 @@ pub mod buttons {
          // SAFETY: `out` holds the div `Div::id` just returned.
          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
       }
+      #[cfg(x86_desktop)]
+      crate::voice_panel::note(id, out);
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
-      if in_panel
-         && CHEVRONS_HIDDEN.load(Ordering::Acquire)
+      if CHEVRONS_HIDDEN.load(Ordering::Acquire)
          && (id == b"account-input-menu" || id == b"account-output-menu")
       {
          // SAFETY: `out` holds the div `Div::id` just returned.

@@ -1727,16 +1727,103 @@ pub fn hover_style(div: &mut RawDiv, id: &str, f: impl FnOnce(&Style)) -> bool {
       if !slot.read_unaligned().is_null() {
          return false;
       }
-      let hover = (sym.alloc_or_oom)(8, sym.layout.style.bytes);
-      if let Some(init) = init {
-         init(hover);
-      } else if let Some(unset) = unset {
-         std::ptr::copy_nonoverlapping(unset.as_ptr(), hover, unset.len());
-      }
+      let hover = fresh_refinement(sym, init, unset);
       f(&Style { ptr: hover, at: &sym.layout.style });
       slot.write_unaligned(hover);
    }
    true
+}
+
+/// A new unset `StyleRefinement` on Discord's heap, which the `Div` whose
+/// slot takes it owns and drops.
+///
+/// # Safety
+///
+/// `init` or `unset` builds a `StyleRefinement` of `style.bytes` bytes.
+#[cfg(x86_desktop)]
+unsafe fn fresh_refinement(
+   sym: &GpuiSymbols,
+   init: Option<StyleDefaultFn>,
+   unset: Option<&[u8]>,
+) -> *mut u8 {
+   // SAFETY: Discord's allocator, sized and aligned for a `StyleRefinement`,
+   // which `init` or the unset copy fills.
+   unsafe {
+      let style = (sym.alloc_or_oom)(8, sym.layout.style.bytes);
+      if let Some(init) = init {
+         init(style);
+      } else if let Some(unset) = unset {
+         std::ptr::copy_nonoverlapping(unset.as_ptr(), style, unset.len());
+      }
+      style
+   }
+}
+
+/// Where a built `Div` keeps its styles: its boxed base `StyleRefinement`,
+/// and the `Interactivity` that holds its hover style. Both stay put while
+/// the `Div` moves on into its parent, so [`restyle`] can style it after the
+/// render that built it has set everything else.
+#[cfg(x86_desktop)]
+#[derive(Clone, Copy)]
+pub struct Styled {
+   base:  *mut u8,
+   inter: *mut u8,
+}
+
+/// The [`Styled`] of the `Div` at `div`.
+///
+/// # Safety
+///
+/// `div` is a live `Div`.
+#[cfg(x86_desktop)]
+pub unsafe fn styled(div: *mut RawDiv) -> Option<Styled> {
+   let sym = SYMBOLS.get()?;
+   // SAFETY: the caller's live `Div`, which `div_style_mut` takes and which
+   // holds its `Interactivity` pointer at the decoded offset.
+   unsafe {
+      let inter = (*div)
+         .as_ptr()
+         .add(sym.layout.div.interactivity)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      let base = (sym.div_style_mut)(div);
+      (!inter.is_null() && !base.is_null()).then_some(Styled { base, inter })
+   }
+}
+
+/// Styles a `Div` noted by [`styled`] through `base`, and its hover style
+/// through `hover`, made when the `Div` has none.
+///
+/// # Safety
+///
+/// The `Div` behind `styled` is still alive, not dropped, and no one else
+/// touches it during the call.
+#[cfg(x86_desktop)]
+pub unsafe fn restyle(styled: Styled, base: impl FnOnce(&Style), hover: impl FnOnce(&Style)) {
+   let Some(sym) = SYMBOLS.get() else { return };
+   base(&Style {
+      ptr: styled.base,
+      at:  &sym.layout.style,
+   });
+   let Some((slot, init)) = sym.hover_style else { return };
+   let unset = if init.is_some() { None } else { unset_refinement() };
+   if init.is_none() && unset.is_none() {
+      return;
+   }
+   // SAFETY: the caller's live `Interactivity`, with the hover slot the
+   // locator bounded inside it, which owns a fresh box written there.
+   unsafe {
+      let slot = styled.inter.add(slot).cast::<*mut u8>();
+      let mut hover_box = slot.read_unaligned();
+      if hover_box.is_null() {
+         hover_box = fresh_refinement(sym, init, unset);
+         slot.write_unaligned(hover_box);
+      }
+      hover(&Style {
+         ptr: hover_box,
+         at:  &sym.layout.style,
+      });
+   }
 }
 
 pub fn v_stack(gap_px: f32) -> Option<RawDiv> {
@@ -1941,6 +2028,64 @@ pub fn push_child(children: *mut c_void, element: &mut RawAnyElement) -> bool {
    // SAFETY: the caller hands a live `Div`'s children; `push` moves the
    // element into them.
    unsafe { push(children, element) };
+   true
+}
+
+/// Adds `child` to `div` before its last `after` children, or first when it
+/// has fewer. False when `child` was not added, or was left last.
+pub fn insert_child(div: &mut RawDiv, child: RawDiv, after: usize) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   let Some(mut any) = div_any(child) else {
+      return false;
+   };
+   let pushed = any.0;
+   if !push_any(div, &mut any) {
+      return false;
+   }
+   // SAFETY: `children` is the `Div`'s `SmallVec<[AnyElement; 2]>`, decoded
+   // from `div_child_div` and inside the `Div`.
+   unsafe {
+      let children = div.as_mut_ptr().cast::<u8>().add(sym.layout.div.children);
+      move_last_before(children, &pushed, after)
+   }
+}
+
+/// Moves the last element of the `SmallVec<[AnyElement; 2]>` at `vec` before
+/// the `after` elements ahead of it. `last` is what that element must hold, so
+/// a build that lays the vector out differently is left as it was.
+///
+/// The vector is its data, then its capacity; up to two elements the data
+/// holds them and the capacity is their count, else it is a pointer and count.
+///
+/// # Safety
+/// `vec` points at a live `SmallVec<[AnyElement; 2]>`.
+unsafe fn move_last_before(
+   vec: *mut u8,
+   last: &[u8; layout::ANY_ELEMENT],
+   after: usize,
+) -> bool {
+   const INLINE: usize = 2;
+   type Element = [u8; layout::ANY_ELEMENT];
+   // SAFETY: the caller's vector, read as the layout above.
+   unsafe {
+      let word = |at: usize| vec.add(at).cast::<usize>().read_unaligned();
+      let capacity = word(INLINE * layout::ANY_ELEMENT);
+      let (data, len) = if capacity <= INLINE {
+         (vec.cast::<Element>(), capacity)
+      } else {
+         (ptr::with_exposed_provenance_mut::<Element>(word(0)), word(size_of::<usize>()))
+      };
+      if data.is_null() || len == 0 || len > capacity.max(INLINE) {
+         return false;
+      }
+      let elements = std::slice::from_raw_parts_mut(data, len);
+      if elements[len - 1] != *last {
+         return false;
+      }
+      elements[len - 1 - after.min(len - 1)..].rotate_right(1);
+   }
    true
 }
 
@@ -3095,9 +3240,61 @@ mod tests {
       developer_of,
       display_title,
       humanize,
+      layout,
       matches_query,
+      move_last_before,
       source_of,
    };
+
+   /// A `SmallVec<[AnyElement; 2]>` holding `elements`, as Discord lays it out.
+   fn small_vec(elements: &mut [[u8; layout::ANY_ELEMENT]]) -> [usize; 9] {
+      let mut vec = [0usize; 9];
+      let len = elements.len();
+      if len <= 2 {
+         for (at, element) in elements.iter().enumerate() {
+            // SAFETY: two elements fit in the vector's first eight words.
+            unsafe {
+               vec.as_mut_ptr()
+                  .cast::<[u8; layout::ANY_ELEMENT]>()
+                  .add(at)
+                  .write(*element);
+            }
+         }
+         vec[8] = len;
+      } else {
+         vec[0] = elements.as_mut_ptr().expose_provenance();
+         vec[1] = len;
+         vec[8] = len;
+      }
+      vec
+   }
+
+   #[test]
+   fn the_last_child_moves_before_the_ones_ahead_of_it() {
+      let element = |n: u8| [n; layout::ANY_ELEMENT];
+      let mut heap = [1, 2, 3, 4, 5].map(element);
+      let mut vec = small_vec(&mut heap);
+      // SAFETY: `vec` is laid out as Discord's.
+      assert!(unsafe { move_last_before(vec.as_mut_ptr().cast(), &element(5), 2) });
+      assert_eq!(heap, [1, 2, 5, 3, 4].map(element));
+
+      let mut inline = [1, 2].map(element);
+      let mut vec = small_vec(&mut inline);
+      // SAFETY: as above.
+      assert!(unsafe { move_last_before(vec.as_mut_ptr().cast(), &element(2), 2) });
+      assert_eq!(vec[0].to_ne_bytes(), [2; 8]);
+      assert_eq!(vec[4].to_ne_bytes(), [1; 8]);
+   }
+
+   #[test]
+   fn an_unexpected_last_child_stays_put() {
+      let element = |n: u8| [n; layout::ANY_ELEMENT];
+      let mut heap = [1, 2, 3].map(element);
+      let mut vec = small_vec(&mut heap);
+      // SAFETY: `vec` is laid out as Discord's.
+      assert!(!unsafe { move_last_before(vec.as_mut_ptr().cast(), &element(9), 2) });
+      assert_eq!(heap, [1, 2, 3].map(element));
+   }
 
    #[test]
    fn staged_update_covers_only_the_same_release_and_plugin_contents() {
