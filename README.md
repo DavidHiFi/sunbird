@@ -309,7 +309,7 @@ If you are changing code, read [CONTRIBUTING.md](CONTRIBUTING.md) for how change
 
 ## Stereo voice
 
-This fork adds a Stereo voice section to Discord's own Voice & Video settings page, just above Mic Test. It sends your mic in true stereo at a bitrate you pick (up to 510 kbps), with switches for constant bitrate, music mode, full bandwidth, silence skipping, encoder effort, sample depth and a gain boost with a soft limiter. Every control has its own reset and there is a Reset all button. Changes apply to a live call where the encoder allows; the stereo switch applies on the next call.
+This fork adds a Voice section to Discord's own Voice & Video settings page, just above Mic Test. Four switches cover the common choices: Stereo sound sends your mic in two channels, Lossless audio holds 510 kbps (constant, music tuned, full band, quiet parts kept), Unfiltered mic turns Discord's noise suppression, echo cancelling, auto gain and Krisp off, and Mic Test plays your own mic back so you hear yourself. Bitrate, mic gain, the account row buttons, log stats and Reset all sit under More options. Stereo and Lossless also show as buttons beside Mute and Deafen at the bottom left.
 
 The encoder settings and the limiter come from [Phoenix Stereo](https://github.com/99f9) by Zak ([99f9](https://github.com/99f9)). The Sunbird port finds the encoder in each Discord build by its code, not by fixed offsets, and turns itself off when it cannot.
 
