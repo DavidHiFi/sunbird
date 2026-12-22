@@ -3,11 +3,11 @@
 //! `discord-desktop/src/ui/user_panel.rs` renders the stack that holds the
 //! voice, activity and account panels above the channel list's foot, a div it
 //! names `user-panels` (labelled "User status and settings"). The runtime marks
-//! that render and catches the name through its `Div::id` detour, which puts
-//! the plugin panels first among the stack's children. The stack's background
-//! is a later child that would paint over them, so the runtime also takes the
-//! render's last call, which wraps the finished stack into the element it
-//! returns, and moves them to just before the account row there.
+//! that render and catches the name through its `Div::id` detour, which makes
+//! room for the plugin panels just above the account row. The stack's
+//! background is a later child that would paint over them, so the runtime also
+//! takes the render's last call, which wraps the finished stack into the
+//! element it returns, and appends them there.
 
 use crate::{
    Found,

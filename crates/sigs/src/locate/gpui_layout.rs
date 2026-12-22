@@ -80,6 +80,10 @@ pub struct StyleOffsets {
    pub border_widths:   [usize; 4],
    pub corner_radii:    [usize; 4],
    pub padding:         [usize; 4],
+   /// Zero where this build's `StyleRefinement` prints no `margin` (or a saved
+   /// result from before it was decoded), so callers leave margins alone.
+   #[serde(default)]
+   pub margin:          [usize; 4],
    pub inset:           [usize; 4],
    pub gap:             [usize; 2],
    pub size:            [usize; 2],
@@ -771,6 +775,12 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
          get("corner_radii.bottom_left")?,
       ],
       padding: edges("padding")?,
+      margin: [
+         fields.get("margin.top").copied().unwrap_or_default(),
+         fields.get("margin.right").copied().unwrap_or_default(),
+         fields.get("margin.bottom").copied().unwrap_or_default(),
+         fields.get("margin.left").copied().unwrap_or_default(),
+      ],
       inset: edges("inset")?,
       gap: axes("gap")?,
       size: axes("size")?,
@@ -805,6 +815,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       &style.border_widths[..],
       &style.corner_radii,
       &style.padding,
+      &style.margin,
       &style.inset,
       &style.gap,
       &style.size,

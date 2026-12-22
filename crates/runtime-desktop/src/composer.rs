@@ -466,6 +466,8 @@ pub mod buttons {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
       } else if in_panel && id == crate::user_panel::ANCHOR {
          crate::user_panel::join(out);
+      } else if in_panel && id == crate::user_panel::ACCOUNT_ANCHOR {
+         let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::user_panel::account_join(out)));
       } else if in_panel && id == ACCOUNT_ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
       }

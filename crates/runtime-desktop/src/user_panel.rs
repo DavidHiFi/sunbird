@@ -4,11 +4,14 @@
 //!
 //! The detour on the user panel render only marks the thread while the render
 //! runs. The render names its panel stack `user-panels` through `Div::id`, and
-//! the composer's `Div::id` detour hands that div to [`join`], which puts a
-//! spacer per panel first in it. The account area's background is a later
-//! child that paints over the whole stack, so the panels themselves go in at
-//! the render's last call, which wraps the finished stack: [`wrap_detour`]
-//! appends them there, laid over their spacers.
+//! the composer's `Div::id` detour hands that div to [`join`]. The account
+//! area's background is a later child that paints over the whole stack, so
+//! the panels themselves go in at the render's last call, which wraps the
+//! finished stack: [`wrap_detour`] appends them there. They sit just above
+//! the account row, below Discord's own voice and activity panels, in room
+//! [`account_join`]'s margin over that row makes for them; where no margin
+//! can be written, [`join`] puts a spacer per panel first in the stack and
+//! they lay over those at its top, as before.
 
 use std::{
    cell::{
@@ -58,6 +61,9 @@ use crate::{
 
 /// The id the user panel render gives its panel stack.
 pub const ANCHOR: &[u8] = b"user-panels";
+/// The id the render gives the account row at the stack's foot, whose top
+/// margin [`account_join`] makes room in.
+pub const ACCOUNT_ANCHOR: &[u8] = b"user-panel-account";
 
 /// A button on a plugin panel: its icon, else its label.
 pub struct Button {
@@ -111,6 +117,9 @@ thread_local! {
    /// The panels [`join`] made room for in this render, which [`wrap_detour`]
    /// appends once Discord's children are in.
    static CARDS: RefCell<Vec<RawDiv>> = const { RefCell::new(Vec::new()) };
+   /// Whether [`account_join`] made room above the account row in this
+   /// render, so [`join`] anchors its cards there instead of at the top.
+   static ABOVE_ACCOUNT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Buttons sit 1.25rem wide with 1.25rem between them, like the chat bar's.
@@ -146,6 +155,11 @@ const PAD_PX: f32 = 8.0;
 /// The row the account buttons take above the account row: its padding
 /// (twice [`PAD_PX`]) and 1 px line around one 2rem (32 px) button box.
 const ACCOUNT_ROW_PX: f32 = 49.0;
+/// How tall Discord's account row is, measured on a live build at 100%
+/// zoom: its 1 px top line, 12 px padding, 2rem (32 px) avatar and 12 px
+/// padding again. Cards anchored to the stack's bottom sit this far above
+/// its foot, in the room [`account_join`] makes over the row.
+const ACCOUNT_H_PX: f32 = 57.0;
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
@@ -224,6 +238,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 unsafe extern "C" fn detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
    let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
    let outer = IN_PANEL.replace(true);
+   let above_account = ABOVE_ACCOUNT.replace(false);
    let cards = CARDS.take();
    // The render's last argument is `&mut App`, which `img` takes on newer
    // builds; keep it on this thread while the render and panel cards build.
@@ -232,6 +247,7 @@ unsafe extern "C" fn detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usiz
       orig(a0, a1, a2, a3, a4)
    });
    IN_PANEL.set(outer);
+   ABOVE_ACCOUNT.set(above_account);
    if !CARDS.replace(cards).is_empty() {
       // A `Div` has no drop of its own here, so cards the wrap call never took leak.
       log::warn!("user panel: the render returned before its wrap call");
@@ -312,46 +328,112 @@ pub fn remove(ids: &[u64]) {
    }
 }
 
-/// Makes room for the plugin panels at the top of the panel stack `stack`
-/// holds, a spacer per panel, and builds the panels to lay over them, which
-/// [`wrap_detour`] appends once Discord's children are in.
+/// How tall the plugin panels and the account buttons' row draw together:
+/// the room [`account_join`] makes over the account row, and the room
+/// [`join`] reserves when it cannot.
+fn cards_height() -> f32 {
+   let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut px: f32 = panels.iter().map(height).sum();
+   drop(panels);
+   if crate::composer::buttons::above() {
+      px += ACCOUNT_ROW_PX;
+   }
+   px
+}
+
+/// Makes room for the panels and the account buttons just above the account
+/// row `row`: a top margin of their height, so Discord's voice and activity
+/// panels stay above them and the account row keeps its own place at the
+/// foot. Discord builds the account row before the panel stack, so the
+/// height is worked out here rather than in [`join`]. Nothing changes where
+/// this build's styles have no margin to write.
+pub fn account_join(row: *mut RawDiv) {
+   let room = cards_height();
+   if room <= 0.0 {
+      return;
+   }
+   // SAFETY: `row` holds the div `Div::id` just returned, and gets back the
+   // div it becomes.
+   let mut div = unsafe { ptr::read(row) };
+   let mut applied = false;
+   style_div(&mut div, |s| {
+      if s.at.margin[0] != 0 {
+         s.length(s.at.margin[0], zoomed(room));
+         applied = true;
+      }
+   });
+   // SAFETY: as above.
+   unsafe { ptr::write(row, div) };
+   if applied {
+      ABOVE_ACCOUNT.set(true);
+   }
+}
+
+/// Makes room for the plugin panels in the panel stack `stack` holds and
+/// builds the panels to lay over that room, which [`wrap_detour`] appends
+/// once Discord's children are in. Where [`account_join`] made the room over
+/// the account row, the cards anchor to the stack's bottom and sit just
+/// above the account row, below Discord's own panels; otherwise they take
+/// spacers at the top of the stack, as before.
 pub fn join(stack: *mut RawDiv) {
    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
       let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
-      let mut top = 0.0;
+      let above = crate::composer::buttons::above();
       let mut room = Vec::new();
       let mut cards = Vec::new();
-      for panel in panels.iter() {
-         let px = height(panel);
-         if let Some(card) = card(panel, top, px) {
-            room.push(px);
+      let mut count = 0;
+      if ABOVE_ACCOUNT.get() {
+         // The account row carries a margin of the cards' height, so they
+         // anchor to the stack's bottom: the account buttons first, then
+         // the panels in reverse, each above the last.
+         let mut below = ACCOUNT_H_PX;
+         if above && let Some(card) = account_card(below, true) {
             cards.push(card);
-            top += px;
+            below += ACCOUNT_ROW_PX;
+         }
+         for panel in panels.iter().rev() {
+            let px = height(panel);
+            if let Some(card) = card(panel, below, px, true) {
+               cards.push(card);
+               count += 1;
+               below += px;
+            }
+         }
+      } else {
+         let mut top = 0.0;
+         for panel in panels.iter() {
+            let px = height(panel);
+            if let Some(card) = card(panel, top, px, false) {
+               room.push(px);
+               cards.push(card);
+               count += 1;
+               top += px;
+            }
+         }
+         if above && let Some(card) = account_card(top, false) {
+            room.push(ACCOUNT_ROW_PX);
+            cards.push(card);
          }
       }
-      let count = cards.len();
       drop(panels);
-      let above = crate::composer::buttons::above();
-      if above && let Some(card) = account_card(top) {
-         room.push(ACCOUNT_ROW_PX);
-         cards.push(card);
-      }
       if cards.is_empty() {
          return;
       }
       TOLD.call_once(|| {
          log::info!("user panel: drew {count} panels, account buttons above: {above}");
       });
-      // SAFETY: `stack` holds the div `Div::id` just returned, and gets back
-      // the div it becomes.
-      let mut div = unsafe { ptr::read(stack) };
-      for px in room {
-         if let Some(spacer) = spacer(px) {
-            div = push_div(div, spacer);
+      if !room.is_empty() {
+         // SAFETY: `stack` holds the div `Div::id` just returned, and gets
+         // back the div it becomes.
+         let mut div = unsafe { ptr::read(stack) };
+         for px in room {
+            if let Some(spacer) = spacer(px) {
+               div = push_div(div, spacer);
+            }
          }
+         // SAFETY: as above.
+         unsafe { ptr::write(stack, div) };
       }
-      // SAFETY: as above.
-      unsafe { ptr::write(stack, div) };
       CARDS.with_borrow_mut(|held| held.extend(cards));
    }));
 }
@@ -368,14 +450,16 @@ fn spacer(px: f32) -> Option<RawDiv> {
 }
 
 /// The account buttons' row, laid over the last spacer, right above the
-/// account row, set off by a line like the panels.
-fn account_card(top: f32) -> Option<RawDiv> {
+/// account row, set off by a line like the panels. `at` is its distance
+/// from the stack's top, or from its bottom (`from_bottom`) where
+/// [`account_join`] made the room over the account row.
+fn account_card(at: f32, from_bottom: bool) -> Option<RawDiv> {
    let row = crate::composer::buttons::account_row()?;
    let line = mana_theme::color_to_hsla(mana_theme::sunbird_palette().border, None);
    let mut card = h_row(0.0, false)?;
    style_div(&mut card, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], zoomed(top));
+      s.length(s.at.inset[usize::from(from_bottom) * 2], zoomed(at));
       s.length(s.at.inset[1], gpui_px(0.0));
       s.length(s.at.inset[3], gpui_px(0.0));
       s.length(s.at.size[1], zoomed(ACCOUNT_ROW_PX));
@@ -390,8 +474,10 @@ fn account_card(top: f32) -> Option<RawDiv> {
 
 /// Panel `index`: its title over its subtitle, then its buttons spread across
 /// the width, set off from what follows by a line in the theme's border color.
-/// It has no background of its own, so it shows the account area's.
-fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
+/// It has no background of its own, so it shows the account area's. `at` is
+/// the panel's distance from the stack's top, or from its bottom
+/// (`from_bottom`) where [`account_join`] made the room over the account row.
+fn card(panel: &Panel, at: f32, px: f32, from_bottom: bool) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let line = mana_theme::color_to_hsla(palette.border, None);
    let icon = mana_theme::color_to_hsla(palette.icon, None);
@@ -400,7 +486,7 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let mut card = v_stack(GAP_PX)?;
    style_div(&mut card, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], zoomed(top));
+      s.length(s.at.inset[usize::from(from_bottom) * 2], zoomed(at));
       s.length(s.at.inset[1], gpui_px(0.0));
       s.length(s.at.inset[3], gpui_px(0.0));
       s.length(s.at.size[1], zoomed(px));
