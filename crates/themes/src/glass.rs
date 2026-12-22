@@ -3,9 +3,10 @@
 //!
 //! The backdrop carries the whole tint, so the titlebar and the body read as
 //! one sheet. Surfaces that sit only on the window (the server rail, channel
-//! list, chat, cards) draw at most `shade` over it; the window's lowest
-//! background draws nothing. Floating surfaces (menus, pop-ups, modals) keep
-//! their colours, so text behind them never reads through.
+//! list, chat) draw at most `shade` over it; the window's lowest background
+//! draws nothing. Floating surfaces (menus, pop-ups, modals and the cards they
+//! are built from) are never glazed: [`solid`] lays any see-through one on a
+//! solid backing, so text behind them never reads through.
 
 use crate::{
    Color,
@@ -36,9 +37,6 @@ const IN_FLOW: &[&str] = &[
    "background-primary",
    "chat-background-default",
    "home-background",
-   "card-background-default",
-   "card-primary-bg",
-   "card-secondary-bg",
 ];
 
 /// Surfaces drawn over other content.
@@ -51,6 +49,11 @@ const FLOATING: &[&str] = &[
    "bg-surface-raised",
    "modal-background",
    "modal-footer-background",
+   "card-background-default",
+   "card-primary-bg",
+   "card-secondary-bg",
+   "card-secondary-background-default",
+   "card-muted-bg",
 ];
 
 /// The layer of `token`, or `None` for one glass leaves alone (hover fills,
@@ -71,6 +74,26 @@ pub fn layer(token: &str) -> Option<Layer> {
 /// Every token [`glaze`] may change, for callers that walk a colour table.
 pub fn tokens() -> impl Iterator<Item = &'static str> {
    std::iter::once(LOWEST_BACKGROUND).chain(IN_FLOW.iter().copied())
+}
+
+/// Every floating token, for callers that make them solid with [`solid`].
+pub fn floating() -> impl Iterator<Item = &'static str> {
+   FLOATING.iter().copied()
+}
+
+/// A floating surface's `color` laid on `backing`: a see-through colour is
+/// mixed onto the backing's colour, then the result takes the backing's
+/// alpha. An opaque backing makes every floating surface solid.
+#[must_use]
+pub fn solid(color: Color, backing: Color) -> Color {
+   let laid = if color.a == u8::MAX {
+      color
+   } else {
+      backing
+         .with_alpha(u8::MAX)
+         .mix(color.with_alpha(u8::MAX), f32::from(color.a) / 255.0)
+   };
+   laid.with_alpha(backing.a)
 }
 
 /// `color` for `token` on a glass window.
@@ -100,8 +123,10 @@ mod tests {
    use super::{
       Layer,
       accent_tint,
+      floating,
       glaze,
       layer,
+      solid,
       tokens,
    };
    use crate::Color;
@@ -112,6 +137,7 @@ mod tests {
       assert_eq!(layer("chat-background-default"), Some(Layer::InFlow));
       assert_eq!(layer("background-floating"), Some(Layer::Floating));
       assert_eq!(layer("modal-background"), Some(Layer::Floating));
+      assert_eq!(layer("card-background-default"), Some(Layer::Floating));
       assert_eq!(layer("background-modifier-hover"), None);
       assert_eq!(layer("text-normal"), None);
    }
@@ -130,7 +156,20 @@ mod tests {
    #[test]
    fn tokens_never_include_floating() {
       assert!(tokens().all(|token| layer(token) != Some(Layer::Floating)));
-      assert_eq!(tokens().count(), 15);
+      assert_eq!(tokens().count(), 12);
+      assert!(floating().all(|token| layer(token) == Some(Layer::Floating)));
+   }
+
+   #[test]
+   fn solid_never_leaves_floating_see_through() {
+      let base = Color::rgb(0x1e, 0x1e, 0x2e);
+      let surface = Color::rgb(0x31, 0x32, 0x44);
+      assert_eq!(solid(surface, base), surface);
+      assert_eq!(solid(Color::TRANSPARENT, base), base);
+      let half = solid(surface.with_alpha(128), base);
+      assert_eq!(half.a, u8::MAX);
+      assert!(half.r > base.r && half.r < surface.r);
+      assert_eq!(solid(surface, base.with_alpha(230)).a, 230);
    }
 
    #[test]

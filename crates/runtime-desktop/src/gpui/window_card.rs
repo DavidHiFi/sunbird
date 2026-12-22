@@ -21,6 +21,7 @@ use crate::window::{
    Glass,
    Icon,
    MAX_SHADE,
+   MIN_MENU_OPACITY,
    Unfocused,
    WindowConfig,
 };
@@ -36,6 +37,8 @@ pub(super) enum WindowStep {
    Tint,
    Strength,
    Shade,
+   MenuFill,
+   MenuOpacity,
    Reset,
 }
 
@@ -67,6 +70,19 @@ fn glass_rows(b: &Builder, config: &WindowConfig) -> Vec<RawDiv> {
          ),
          config.native_titlebar,
          Action::SetWindowSwitch(|config, on| config.native_titlebar = on),
+      ),
+   );
+   rows.push(
+      b.switch_row(
+         "sunbird-window-hide-title-row",
+         "Hide Discord's title row",
+         Some(
+            "With the native titlebar on, the row under it with back and forward, the inbox, help \
+             and Discord's own window buttons hides, so only one titlebar shows. Off, the row \
+             stays.",
+         ),
+         config.hide_title_row,
+         Action::SetWindowSwitch(|config, on| config.hide_title_row = on),
       ),
    );
    rows.push(
@@ -120,6 +136,37 @@ fn glass_rows(b: &Builder, config: &WindowConfig) -> Vec<RawDiv> {
          BtnVariant::Secondary,
          BtnSize::Medium,
          Action::Window(WindowStep::Shade),
+      ),
+   );
+   rows.push(
+      b.action_row(
+         "sunbird-window-menu-fill",
+         "Menu backing",
+         &format!(
+            "Menus, pop-ups and cards draw over other things in the window. When a theme gives \
+             them a see-through colour, it is laid on this one so text behind never reads \
+             through. Default {}.",
+            window::hex(defaults.menu_fill),
+         ),
+         &window::hex(config.menu_fill),
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::Window(WindowStep::MenuFill),
+      ),
+   );
+   rows.push(
+      b.action_row(
+         "sunbird-window-menu-opacity",
+         "Menu opacity",
+         &format!(
+            "How solid menus, pop-ups and cards draw, {MIN_MENU_OPACITY} to 100 percent. Default \
+             {} percent, where nothing behind them shows.",
+            defaults.menu_opacity,
+         ),
+         &format!("{}%", config.menu_opacity),
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::Window(WindowStep::MenuOpacity),
       ),
    );
    rows.push(
@@ -290,6 +337,20 @@ pub(super) fn run(step: WindowStep) {
       WindowStep::Shade => prompt("Panel shade, 0 to 65 (default 0)", |text| {
          let value = percent(text, MAX_SHADE)?;
          window::update(|config| config.shade = value);
+         Ok(())
+      }),
+      WindowStep::MenuFill => prompt("Menu backing, as #rrggbb (default #1e1e2e)", |text| {
+         let color = phoenix_themes::parse_css_color(text.trim())
+            .ok_or("That is not a colour. Try one like #1e1e2e.")?;
+         window::update(|config| config.menu_fill = color.with_alpha(u8::MAX));
+         Ok(())
+      }),
+      WindowStep::MenuOpacity => prompt("Menu opacity, 80 to 100 (default 100)", |text| {
+         let value = percent(text, 100)?;
+         if value < MIN_MENU_OPACITY {
+            return Err("Below 80 percent, text behind a menu reads through it.");
+         }
+         window::update(|config| config.menu_opacity = value);
          Ok(())
       }),
       WindowStep::Reset => {

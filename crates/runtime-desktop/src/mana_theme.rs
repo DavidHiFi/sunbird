@@ -1339,6 +1339,9 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
    let built = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let Some(base) = &state.base else {
+         // No snapshot of Discord's theme yet (a plugin applying during
+         // start-up): keep the request for a later frame instead of losing it.
+         PENDING_APPLY.store(true, Ordering::Release);
          return;
       };
       let base_mode = base.base_mode;
@@ -1855,6 +1858,23 @@ fn build_active_colors(
                ptr.write(phoenix_themes::glass::glaze(name, color, shade).to_rgba_u32());
             }
             hits += 1;
+         }
+      }
+   }
+   // Menus, pop-ups and cards draw over other content inside the window, so a
+   // see-through one is laid on the menu backing. Only a real change counts,
+   // so an untouched theme stays Discord's own.
+   let backing = crate::window::menu_backing();
+   for name in phoenix_themes::glass::floating() {
+      if let Some(ptr) = lookup_token_mut(hooks.get_mut, &mut table, name) {
+         // SAFETY: `lookup_token_mut` verified `ptr` is 4-aligned and inside `table`.
+         unsafe {
+            let color = Color::from_rgba_u32(ptr.read());
+            let laid = phoenix_themes::glass::solid(color, backing);
+            if laid != color {
+               ptr.write(laid.to_rgba_u32());
+               hits += 1;
+            }
          }
       }
    }

@@ -2,8 +2,8 @@
 //!
 //! On Linux, GPUI's `request_decorations` for Wayland and X11, which the
 //! `native-titlebar` tweak turns to the compositor's own titlebar and frame.
-//! On Windows, the client's titlebar strip, which Sunbird hides when the
-//! window keeps Windows' own caption.
+//! On Windows, the client's titlebar strip, its title row and its window
+//! buttons, which Sunbird hides when the window keeps Windows' own caption.
 
 use crate::{
    Found,
@@ -50,4 +50,38 @@ pub fn strip(ix: &Index<'_>) -> Found<usize> {
       return Err(WINDOWS_ONLY.to_owned());
    }
    Ok(ix.literal(STRIP).one("titlebar strip")?.start)
+}
+
+/// An element id only the title row's render loads: the app icon at its
+/// left end.
+const ROW: &[u8] = b"app-title-app-icon";
+
+/// `AppTitleBar`'s render, the row under the caption with back and forward,
+/// the inbox and help. It writes its `Div` to the slot it is passed and takes
+/// the view, a flag, the window and the context after it.
+pub fn row(ix: &Index<'_>) -> Found<usize> {
+   if ix.image.format != phoenix_hook::image::Format::Pe {
+      return Err(WINDOWS_ONLY.to_owned());
+   }
+   Ok(ix.literal(ROW).one("title row")?.start)
+}
+
+/// The element id of Discord's own minimise, maximise and close buttons.
+const CONTROLS: &[u8] = b"window-controls";
+/// The pop-out window's buttons, whose id ends in [`CONTROLS`].
+const POPOUT_CONTROLS: &[u8] = b"popout-window-controls";
+
+/// The frame's window buttons, which write their `AnyElement` to the slot
+/// they are passed and take the window and the context after it. Pop-outs
+/// keep theirs.
+pub fn controls(ix: &Index<'_>) -> Found<usize> {
+   if ix.image.format != phoenix_hook::image::Format::Pe {
+      return Err(WINDOWS_ONLY.to_owned());
+   }
+   let popout = ix.literal(POPOUT_CONTROLS);
+   Ok(ix
+      .literal(CONTROLS)
+      .filter(|func| popout.iter().all(|them| them.start != func.start))
+      .one("window buttons")?
+      .start)
 }
