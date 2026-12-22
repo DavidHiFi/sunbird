@@ -1,0 +1,10 @@
+[package]
+name        = "halocord-setup"
+description = "HaloCord's setup window: Discord version, install folder, install, repair and uninstall."
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[lints]
+workspace = true

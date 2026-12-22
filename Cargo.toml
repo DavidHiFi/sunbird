@@ -12,6 +12,7 @@ members  = [
   "crates/runtime-mobile",
   "crates/sdk",
   "crates/sdk-macros",
+  "crates/setup",
   "crates/sigs",
   "crates/sigscan",
   "crates/stand-in",
