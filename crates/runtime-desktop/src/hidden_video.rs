@@ -23,9 +23,11 @@ use std::{
 use phoenix_hook::image::Image;
 
 /// `set_app_visible(&mut policy, visible, now) -> changed`. It is Rust ABI,
-/// which on System V x86-64 passes these in `rdi`, `sil` and `rdx` and returns
-/// in `al`; the detour takes every argument register and returns `rax` so
-/// what it forwards is exactly what Discord passed, `visible` aside.
+/// which passes these as the C ABI does: in `rdi`, `sil` and `rdx` on System V
+/// x86-64, in `rcx`, `dl` and `r8` on Win64, and returns in `al`. The detour
+/// takes every argument register and returns `rax` so what it forwards is
+/// exactly what Discord passed, `visible` aside. On Win64 the last two are
+/// caller stack slots the function never reads.
 type SetVisibleFn =
    unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize, usize) -> usize;
 
@@ -83,7 +85,7 @@ unsafe extern "C" fn detour(
    r9: usize,
 ) -> usize {
    let original = *ORIGINAL.wait();
-   // A Rust `bool` in `sil`: the rest of `rsi` is the caller's.
+   // A Rust `bool` in the register's low byte: the rest is the caller's.
    let visible = visible & 0xff != 0;
    let keep = !visible && ON.load(Ordering::Relaxed);
    if keep {
