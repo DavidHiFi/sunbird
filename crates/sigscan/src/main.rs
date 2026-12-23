@@ -310,8 +310,10 @@ fn check(
    );
    report(
       "hidden-app video",
-      locate::video_policy::set_app_visible(ix)
-         .map(|found| format!("{} flag {:#x}", at(found.func), found.flag)),
+      locate::video_policy::set_app_visible(ix).and_then(|found| {
+         let func = locate::hookable(ix, found.func)?;
+         Ok(format!("{func} flag {:#x}", found.flag))
+      }),
    );
    report(
       "handler ok word",

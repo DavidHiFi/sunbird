@@ -253,7 +253,7 @@ impl<T: Serialize + DeserializeOwned> Prefetch for Locator<T> {
 pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix| {
    locate::access_gate(ix).map(|func| func.start)
 });
-#[cfg(all(target_os = "linux", x86_desktop))]
+#[cfg(all(any(target_os = "linux", windows), x86_desktop))]
 pub static APP_VISIBLE: Locator<phoenix_sigs::locate::video_policy::AppVisible> =
    Locator::new("video_policy::set_app_visible", |ix| {
       phoenix_sigs::locate::video_policy::set_app_visible(ix)
